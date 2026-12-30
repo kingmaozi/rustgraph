@@ -9,6 +9,9 @@ use std::{
 use t3_core::{FlockGuard, SafePathGuard, T3Error, VerifiedProjectIdentity as Identity};
 use t3_rustgraph::{CodeGraph, codegraph_dir_for};
 type Result<T = ()> = std::result::Result<T, Box<dyn std::error::Error>>;
+// Only the timed Hook sample needs to run without competing suite I/O.
+static LOAD: std::sync::RwLock<()> = std::sync::RwLock::new(());
+
 struct Fixture {
     root: PathBuf,
     hub: PathBuf,
@@ -88,6 +91,7 @@ fn fingerprint(g: &CodeGraph) -> Result<(u64, std::time::SystemTime)> {
 }
 #[test]
 fn overlay_tombstone_never_resurrects_base_symbol() -> Result {
+    let _load = LOAD.read().map_err(|e| e.to_string())?;
     let f = Fixture::new()?;
     let wt = f.linked()?;
     let base = f.sync()?;
@@ -100,6 +104,7 @@ fn overlay_tombstone_never_resurrects_base_symbol() -> Result {
 }
 #[test]
 fn snapshot_stamp_detects_base_advance_after_wt_sync() -> Result {
+    let _load = LOAD.read().map_err(|e| e.to_string())?;
     let f = Fixture::new()?;
     let wt = f.linked()?;
     let base = f.sync()?;
@@ -118,6 +123,7 @@ fn snapshot_stamp_detects_base_advance_after_wt_sync() -> Result {
 }
 #[test]
 fn inherited_rebinding_maps_base_edge_to_overlay_symbol() -> Result {
+    let _load = LOAD.read().map_err(|e| e.to_string())?;
     let f = Fixture::new()?;
     fs::copy(f.root.join("a.rs"), f.root.join("b.rs"))?;
     let wt = f.linked()?;
@@ -149,6 +155,7 @@ fn inherited_rebinding_maps_base_edge_to_overlay_symbol() -> Result {
 }
 #[test]
 fn first_build_lock_busy_returns_bounded_not_hang() -> Result {
+    let _load = LOAD.read().map_err(|e| e.to_string())?;
     let f = Fixture::new()?;
     let id = Identity::bind(&f.root)?;
     let state = SafePathGuard::open_or_create_dir_no_follow(
@@ -171,6 +178,7 @@ fn first_build_lock_busy_returns_bounded_not_hang() -> Result {
 }
 #[test]
 fn read_snapshot_isolated_from_concurrent_commit() -> Result {
+    let _load = LOAD.read().map_err(|e| e.to_string())?;
     let f = Fixture::new()?;
     let base = f.sync()?;
     let ro = f.ro(&Identity::bind(&f.root)?)?;
@@ -200,6 +208,7 @@ fn read_snapshot_isolated_from_concurrent_commit() -> Result {
 }
 #[test]
 fn stable_key_survives_line_shift_legacy_id_changes() -> Result {
+    let _load = LOAD.read().map_err(|e| e.to_string())?;
     let f = Fixture::new()?;
     let db = Connection::open(f.sync()?.db_path())?;
     let read = || {
@@ -236,11 +245,14 @@ fn hook_summary_fast_path_matches_legacy_skeleton() -> Result {
     assert_eq!(expected, base.project_skeleton(25, 25)?);
     let mut times = Vec::new();
     let before = fingerprint(&base)?;
-    for _ in 0..20 {
-        let start = Instant::now();
-        let actual = f.ro(&id)?.project_skeleton(24, 24)?;
-        times.push(start.elapsed());
-        assert_eq!(actual, expected);
+    {
+        let _quiet = LOAD.write().map_err(|e| e.to_string())?;
+        for _ in 0..20 {
+            let start = Instant::now();
+            let actual = f.ro(&id)?.project_skeleton(24, 24)?;
+            times.push(start.elapsed());
+            assert_eq!(actual, expected);
+        }
     }
     times.sort();
     eprintln!("Hook P50 {:?} P95 {:?}", times[9], times[18]);
@@ -255,6 +267,7 @@ fn hook_summary_fast_path_matches_legacy_skeleton() -> Result {
 }
 #[test]
 fn hook_summary_absent_on_v2_db_falls_back_without_writes() -> Result {
+    let _load = LOAD.read().map_err(|e| e.to_string())?;
     let f = Fixture::new()?;
     let base = f.sync()?;
     let expected = base.project_skeleton(24, 24)?;
@@ -271,6 +284,7 @@ fn hook_summary_absent_on_v2_db_falls_back_without_writes() -> Result {
 }
 #[test]
 fn file_observation_unreadable_and_truncated_never_create_false_tombstones() -> Result {
+    let _load = LOAD.read().map_err(|e| e.to_string())?;
     let f = Fixture::new()?;
     let wt = f.linked()?;
     let base = f.sync()?;

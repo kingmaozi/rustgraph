@@ -18,28 +18,37 @@ fn metadata(path: &Path) -> T3Result<Metadata> {
     }
     Ok(m)
 }
-fn directory(path: &Path, create: bool) -> T3Result<PathBuf> {
+fn directory(path: &Path, create: bool) -> T3Result<(PathBuf, Metadata)> {
     let abs = std::path::absolute(path)?;
+    #[cfg(target_os = "macos")]
+    let abs = {
+        let mut resolved = abs;
+        for alias in ["/var", "/tmp", "/etc"] {
+            let link = Path::new(alias);
+            if let Ok(rest) = resolved.strip_prefix(link)
+                && !rest.as_os_str().is_empty()
+                && let Ok(target) = link.read_link()
+                && Path::new("/").join(target) == Path::new("/private").join(&alias[1..])
+            {
+                resolved = Path::new("/private").join(&alias[1..]).join(rest);
+                break;
+            }
+        }
+        if !create
+            && let Ok(original) = nofollow_directory(&resolved)
+            && let Ok(anchor) = resolved.canonicalize()
+            && anchor == resolved
+        {
+            return Ok((anchor, original));
+        }
+        resolved
+    };
     let mut current = PathBuf::new();
+    let mut last = None;
     for part in abs.components() {
         current.push(part);
         if matches!(part, Component::Prefix(_) | Component::RootDir) {
             continue;
-        }
-        #[cfg(target_os = "macos")]
-        if current != abs
-            && ["/var", "/tmp", "/etc"]
-                .iter()
-                .any(|p| current == Path::new(p))
-        {
-            let real = Path::new("/private").join(part);
-            if current
-                .read_link()
-                .is_ok_and(|p| Path::new("/").join(p) == real)
-            {
-                metadata(Path::new("/private"))?;
-                current = real;
-            }
         }
         let m = match metadata(&current) {
             Err(T3Error::Io(e)) if create && e.kind() == io::ErrorKind::NotFound => {
@@ -55,8 +64,14 @@ fn directory(path: &Path, create: bool) -> T3Result<PathBuf> {
         if !m.is_dir() {
             return Err(io::Error::from(io::ErrorKind::NotADirectory).into());
         }
+        last = Some(m);
     }
-    Ok(current.canonicalize()?)
+    let anchor = current.canonicalize()?;
+    let original = match last {
+        Some(m) if anchor == current => m,
+        _ => metadata(&anchor)?,
+    };
+    Ok((anchor, original))
 }
 pub(crate) fn same(a: &Metadata, b: &Metadata) -> bool {
     #[cfg(unix)]
@@ -100,6 +115,15 @@ fn options() -> OpenOptions {
     opts
 }
 
+#[cfg(target_os = "macos")]
+fn nofollow_directory(path: &Path) -> io::Result<Metadata> {
+    OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_DIRECTORY | libc::O_NOFOLLOW_ANY)
+        .open(path)?
+        .metadata()
+}
+
 #[derive(Debug, Clone)]
 pub struct SafePathGuard {
     anchor: PathBuf,
@@ -107,8 +131,7 @@ pub struct SafePathGuard {
 }
 impl SafePathGuard {
     fn open(path: &Path, create: bool) -> T3Result<Self> {
-        let anchor = directory(path, create)?;
-        let original = metadata(&anchor)?;
+        let (anchor, original) = directory(path, create)?;
         Ok(Self { anchor, original })
     }
     pub fn open_existing_dir_no_follow(path: &Path) -> T3Result<Self> {
@@ -121,6 +144,16 @@ impl SafePathGuard {
         &self.anchor
     }
     pub(crate) fn verify(&self) -> T3Result<()> {
+        // macOS can reject symlinks in every component during a single lookup.
+        // Fall back to the component walk for precise errors and search-only dirs.
+        #[cfg(target_os = "macos")]
+        if let Ok(current) = nofollow_directory(&self.anchor) {
+            return if same(&self.original, &current) {
+                Ok(())
+            } else {
+                Err(outside(&self.anchor))
+            };
+        }
         for p in self.anchor.ancestors() {
             let m = metadata(p)?;
             #[cfg(unix)]
@@ -133,19 +166,7 @@ impl SafePathGuard {
         }
         Ok(())
     }
-    fn check_file(&self, path: &Path, file: &File) -> T3Result<()> {
-        let m = file.metadata()?;
-        if !m.is_file()
-            || !same(&m, &metadata(path)?)
-            || !path.canonicalize()?.starts_with(&self.anchor)
-        {
-            return Err(outside(path));
-        }
-        self.verify()
-    }
-    pub fn open_regular_nofollow(&self, rel: impl AsRef<Path>) -> T3Result<File> {
-        let rel = rel.as_ref();
-        self.verify()?;
+    fn check_relative(&self, rel: &Path) -> T3Result<()> {
         if rel.file_name().is_none()
             || rel
                 .components()
@@ -153,18 +174,44 @@ impl SafePathGuard {
         {
             return Err(outside(rel));
         }
-        let mut path = self.anchor.clone();
-        let mut parts = rel.components().peekable();
-        while let Some(part) = parts.next() {
-            path.push(part);
-            if parts.peek().is_some() {
-                metadata(&path)?;
+        if let Some(parent) = rel.parent().filter(|p| !p.as_os_str().is_empty()) {
+            let mut dir = self.anchor.clone();
+            for part in parent.components() {
+                dir.push(part);
+                if !metadata(&dir)?.is_dir() {
+                    return Err(outside(&dir));
+                }
             }
         }
-        if !metadata(&path)?.is_file() {
-            return Err(outside(&path));
+        Ok(())
+    }
+    fn check_file(&self, path: &Path, file: &File) -> T3Result<()> {
+        let rel = path.strip_prefix(&self.anchor).map_err(|_| outside(path))?;
+        self.check_relative(rel)?;
+        let m = file.metadata()?;
+        if !m.is_file() || !same(&m, &metadata(path)?) {
+            return Err(outside(path));
         }
-        let file = options().read(true).open(&path)?;
+        self.verify()
+    }
+    pub fn open_regular_nofollow(&self, rel: impl AsRef<Path>) -> T3Result<File> {
+        let rel = rel.as_ref();
+        let path = self.anchor.join(rel);
+        let open = || -> T3Result<File> {
+            self.check_relative(rel)?;
+            if !metadata(&path)?.is_file() {
+                return Err(outside(&path));
+            }
+            let mut opts = options();
+            #[cfg(target_os = "macos")]
+            opts.custom_flags(libc::O_NOFOLLOW_ANY | libc::O_NONBLOCK);
+            Ok(opts.read(true).open(&path)?)
+        };
+        // Verify ancestors once on success, and prioritize a replaced anchor on failure.
+        let file = open().or_else(|err| {
+            self.verify()?;
+            Err(err)
+        })?;
         self.check_file(&path, &file)?;
         Ok(file)
     }
@@ -224,10 +271,15 @@ impl SafePathGuard {
     }
 }
 
-/// Closing the last handle releases the kernel lock.
+/// Explicitly unlock on drop even when a child still holds a duplicate descriptor.
 #[derive(Debug)]
 pub struct FlockGuard {
-    _file: File,
+    file: File,
+}
+impl Drop for FlockGuard {
+    fn drop(&mut self) {
+        let _ = self.file.unlock();
+    }
 }
 impl FlockGuard {
     fn acquire(guard: &SafePathGuard, name: &Path, blocking: bool) -> T3Result<Self> {
@@ -246,8 +298,9 @@ impl FlockGuard {
                 Err(TryLockError::Error(e)) => return Err(e.into()),
             }
         }
-        guard.check_file(&path, &file)?;
-        Ok(Self { _file: file })
+        let lock = Self { file };
+        guard.check_file(&path, &lock.file)?;
+        Ok(lock)
     }
     pub fn lock_exclusive_in_guard(
         guard: &SafePathGuard,
@@ -287,5 +340,98 @@ impl SafePathGuard {
         dirs.sort();
         dirs.truncate(limit);
         Ok(dirs)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn with_guard(name: &str, run: impl FnOnce(&SafePathGuard) -> T3Result<()>) -> T3Result<()> {
+        let dir = std::env::temp_dir()
+            .canonicalize()?
+            .join(format!("{name}-{}", std::process::id()));
+        fs::create_dir(&dir)?;
+        let result = SafePathGuard::open_existing_dir_no_follow(&dir).and_then(|g| run(&g));
+        fs::remove_dir_all(dir)?;
+        result
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn reject_replaced_parent_even_if_file_inode_is_the_same() -> T3Result<()> {
+        with_guard("replaced-parent", |g| {
+            let dir = g.anchor().join("nested");
+            fs::create_dir(&dir)?;
+            fs::write(dir.join("data"), b"data")?;
+            let file = g.open_regular_nofollow("nested/data")?;
+            let nested = SafePathGuard::open_existing_dir_no_follow(&dir)?;
+            fs::rename(&dir, g.anchor().join("old"))?;
+            std::os::unix::fs::symlink("old", &dir)?;
+            assert!(matches!(
+                g.check_file(&dir.join("data"), &file),
+                Err(T3Error::SymlinkEscape { .. })
+            ));
+            assert!(matches!(
+                nested.open_regular_nofollow("missing"),
+                Err(T3Error::SymlinkEscape { .. })
+            ));
+            assert!(SafePathGuard::open_existing_dir_no_follow(&dir).is_err());
+            assert!(nested.open_regular_nofollow("data").is_err());
+            Ok(())
+        })
+    }
+
+    #[test]
+    fn drop_unlocks_even_with_cloned_descriptor() -> T3Result<()> {
+        with_guard("cloned-fd", |g| {
+            let lock = FlockGuard::try_lock_exclusive_in_guard(g, "rustgraph.lock")?;
+            let dup = lock.file.try_clone()?;
+            drop(lock);
+            let _next = FlockGuard::try_lock_exclusive_in_guard(g, "rustgraph.lock")?;
+            drop(dup);
+            Ok(())
+        })
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn concurrent_subprocess_spawn_does_not_leak_flock() -> T3Result<()> {
+        use std::{
+            process::Command,
+            sync::{
+                Barrier,
+                atomic::{AtomicBool, Ordering},
+            },
+            thread,
+        };
+        with_guard("spawn-fd", |g| {
+            let stop = AtomicBool::new(false);
+            let ready = Barrier::new(3);
+            thread::scope(|scope| {
+                for _ in 0..2 {
+                    scope.spawn(|| {
+                        ready.wait();
+                        loop {
+                            assert!(
+                                Command::new("sh")
+                                    .args(["-c", ":"])
+                                    .status()
+                                    .is_ok_and(|s| s.success())
+                            );
+                            if stop.load(Ordering::Acquire) {
+                                break;
+                            }
+                        }
+                    });
+                }
+                ready.wait();
+                let result = (0..100).try_for_each(|_| {
+                    FlockGuard::try_lock_exclusive_in_guard(g, "rustgraph.lock").map(drop)
+                });
+                stop.store(true, Ordering::Release);
+                result
+            })
+        })
     }
 }

@@ -421,3 +421,91 @@ fn pure_deletion_hunk_does_not_wildcard_file_or_swallow_obligations() -> Result 
     );
     Ok(())
 }
+
+#[test]
+fn compact_formats_and_cli() -> Result {
+    let f = Fixture::new("formats")?;
+    let mut client = Client::new(&f, false)?;
+    let list = client.request("tools/list", json!({}))?;
+    for (name, mut args, marker, cli) in [
+        (
+            "skeleton",
+            json!({}),
+            "# Skeleton ·",
+            &["skeleton", "--max-modules", "2", "--max-hubs", "1"][..],
+        ),
+        (
+            "search",
+            json!({"query":"leaf"}),
+            "- lib.rs:1-1",
+            &["search", "leaf"],
+        ),
+        (
+            "callers",
+            json!({"symbol":"leaf"}),
+            "caller -> leaf",
+            &["callers", "leaf"],
+        ),
+        (
+            "callees",
+            json!({"symbol":"caller"}),
+            "caller -> leaf",
+            &["callees", "caller"],
+        ),
+        (
+            "impact",
+            json!({"symbol":"leaf"}),
+            "# Impact · leaf",
+            &["impact", "leaf"],
+        ),
+        (
+            "blast_siblings",
+            json!({"targets":["leaf","caller"]}),
+            "targets: leaf, caller",
+            &[
+                "blast-siblings",
+                "--target",
+                "leaf",
+                "--target",
+                "caller",
+                "--max-siblings",
+                "2",
+            ],
+        ),
+        (
+            "cochange_peers",
+            json!({"paths":["lib.rs","a.rs"]}),
+            "No co-change peers found.",
+            &["cochange-peers", "--path", "lib.rs", "--path", "a.rs"],
+        ),
+        (
+            "select_tests",
+            json!({"changed_files":["lib.rs"]}),
+            "# Test Plan · mode:",
+            &["select-tests", "--file", "lib.rs"],
+        ),
+    ] {
+        let tool = list["result"]["tools"]
+            .as_array()
+            .ok_or("tools")?
+            .iter()
+            .find(|v| v["name"] == format!("rustgraph_{name}"))
+            .ok_or("missing tool")?;
+        assert_eq!(
+            tool["inputSchema"]["properties"]["format"]["enum"],
+            json!(["markdown", "json"])
+        );
+        let default = client.call(name, args.clone())?;
+        let _: Value = serde_json::from_str(&default)?;
+        args["format"] = json!("json");
+        assert_eq!(client.call(name, args.clone())?, default);
+        args["format"] = json!("markdown");
+        let md = client.call(name, args.clone())?;
+        assert!(md.contains(marker), "{name}: {md}");
+        args["format"] = json!("html");
+        assert_eq!(client.tool(name, args)?["error"]["code"], -32602);
+        let output = f.cli(&[cli, &["--format", "markdown"]].concat())?;
+        assert!(output.contains(marker), "{name}: {output}");
+    }
+    client.finish()
+}

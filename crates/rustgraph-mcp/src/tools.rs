@@ -1,5 +1,5 @@
 use crate::storage::{self, Database, WorkspaceStamp};
-use crate::{Result, diff};
+use crate::{Result, diff, format};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::{collections::BTreeMap, path::PathBuf};
@@ -15,39 +15,39 @@ const TOOLS: [(&str, &str, &[&str], &[&str]); 12] = [
     ("status", "Show index statistics", &[], &["sync"]),
     (
         "skeleton",
-        "Summarize modules and hubs",
+        "Summarize modules and hubs. Use format markdown for compact output or json (default)",
         &[],
-        &["max_modules", "max_hubs"],
+        &["max_modules", "max_hubs", "format"],
     ),
     (
         "search",
-        "Find symbols by name",
+        "Find symbols by name. Use format markdown for compact output or json (default)",
         &["query"],
-        &["lang", "kind", "limit"],
+        &["lang", "kind", "limit", "format"],
     ),
     (
         "callers",
-        "Trace incoming calls",
+        "Trace incoming calls. Use format markdown for compact output or json (default)",
         &["symbol"],
-        &["depth", "limit"],
+        &["depth", "limit", "format"],
     ),
     (
         "callees",
-        "Trace outgoing calls",
+        "Trace outgoing calls. Use format markdown for compact output or json (default)",
         &["symbol"],
-        &["depth", "limit"],
+        &["depth", "limit", "format"],
     ),
     (
         "impact",
-        "Estimate affected symbols and files",
+        "Estimate affected symbols and files. Use format markdown for compact output or json (default)",
         &["symbol"],
-        &["depth"],
+        &["depth", "format"],
     ),
     (
         "blast_siblings",
-        "Explore impact, siblings and tests",
+        "Explore impact, siblings and tests. Use format markdown for compact output or json (default)",
         &["targets"],
-        &["depth", "max_siblings", "max_tests"],
+        &["depth", "max_siblings", "max_tests", "format"],
     ),
     (
         "context_pack",
@@ -86,21 +86,23 @@ const TOOLS: [(&str, &str, &[&str], &[&str]); 12] = [
     ),
     (
         "cochange_peers",
-        "Find files frequently changed together",
+        "Find files frequently changed together. Use format markdown for compact output or json (default)",
         &["paths"],
-        &["limit"],
+        &["limit", "format"],
     ),
     (
         "select_tests",
-        "Plan tests for changed files",
+        "Plan tests for changed files. Use format markdown for compact output or json (default)",
         &["changed_files"],
-        &["max_tests"],
+        &["max_tests", "format"],
     ),
 ];
 fn schema(key: &str) -> Value {
     match key {
         "sync" => json!({"type":"boolean"}),
-        "format" => json!({"type":"string","enum":["markdown","json"]}),
+        "format" => {
+            json!({"type":"string","enum":["markdown","json"],"description":"Compact Markdown saves tokens. JSON returns structured data."})
+        }
         "query" | "lang" | "symbol" | "kind" | "base_ref" => json!({"type":"string","minLength":1}),
         "targets" | "files" | "symbols" | "paths" | "changed_files" => {
             json!({"type":"array","items":{"type":"string","minLength":1}})
@@ -226,9 +228,21 @@ pub struct Session {
     database: Option<Database>,
     workspace: Option<WorkspaceStamp>,
     pool: ResidentGraphPool,
+    stamp_limit: usize,
 }
 fn encode(v: impl Serialize) -> Result<String> {
     Ok(serde_json::to_string(&v)?)
+}
+fn render<T: Serialize + ?Sized>(
+    markdown: bool,
+    formatter: fn(&T) -> String,
+    value: &T,
+) -> Result<String> {
+    if markdown {
+        Ok(formatter(value))
+    } else {
+        encode(value)
+    }
 }
 fn size(n: Option<u32>, default: usize) -> usize {
     n.map_or(default, |n| n as usize)
@@ -243,8 +257,14 @@ impl Session {
             reader: None,
             database: None,
             workspace: None,
+            stamp_limit: storage::DEFAULT_STAT_LIMIT,
             pool: ResidentGraphPool::default(),
         }
+    }
+    #[cfg(test)]
+    pub(crate) fn with_stamp_limit(mut self, limit: usize) -> Self {
+        self.stamp_limit = limit;
+        self
     }
     pub fn call(&mut self, name: &str, mut a: Args) -> Result<String> {
         if self.identity.is_none() {
@@ -278,7 +298,11 @@ impl Session {
             self.workspace = if report.skipped_lock_busy {
                 None
             } else {
-                Some(WorkspaceStamp::capture(root)?)
+                Some(if self.stamp_limit == storage::DEFAULT_STAT_LIMIT {
+                    WorkspaceStamp::capture(root)?
+                } else {
+                    WorkspaceStamp::capture_with_limit(root, self.stamp_limit)?
+                })
             };
         }
         if self.reader.is_none() {
@@ -295,6 +319,7 @@ impl Session {
         let limit = size(a.limit, 20);
         let depth = a.depth.unwrap_or(2);
         let tests = size(a.max_tests, 10);
+        let markdown = a.format == "markdown";
         match name {
             "status" => encode(match view {
                 ContextView::Resident(g) => g.status(),
@@ -303,40 +328,64 @@ impl Session {
             "skeleton" => {
                 let modules = size(a.max_modules, 12);
                 let hubs = size(a.max_hubs, 10);
-                encode(match view {
-                    ContextView::Resident(g) => g.project_skeleton(modules, hubs),
-                    ContextView::Store(g) => g.project_skeleton(modules, hubs)?,
-                })
+                render(
+                    markdown,
+                    format::skeleton,
+                    &match view {
+                        ContextView::Resident(g) => g.project_skeleton(modules, hubs),
+                        ContextView::Store(g) => g.project_skeleton(modules, hubs)?,
+                    },
+                )
             }
             "search" => {
                 let lang = a.lang.as_deref();
                 let kind = a.kind.as_deref();
-                encode(match view {
-                    ContextView::Resident(g) => g.search(&a.query, lang, kind, limit),
-                    ContextView::Store(g) => g.search(&a.query, lang, kind, limit)?,
-                })
+                render(
+                    markdown,
+                    format::search,
+                    &match view {
+                        ContextView::Resident(g) => g.search(&a.query, lang, kind, limit),
+                        ContextView::Store(g) => g.search(&a.query, lang, kind, limit)?,
+                    },
+                )
             }
-            "callers" => encode(match view {
-                ContextView::Resident(g) => g.callers(&a.symbol, depth as usize, limit),
-                ContextView::Store(g) => g.callers(&a.symbol, depth, limit)?,
-            }),
-            "callees" => encode(match view {
-                ContextView::Resident(g) => g.callees(&a.symbol, depth as usize, limit),
-                ContextView::Store(g) => g.callees(&a.symbol, depth, limit)?,
-            }),
-            "impact" => encode(match view {
-                ContextView::Resident(g) => g.impact(&a.symbol, depth as usize),
-                ContextView::Store(g) => g.impact(&a.symbol, depth)?,
-            }),
-            "blast_siblings" => encode(context::blast_radius_and_siblings(
-                view,
-                &context::BlastRequest {
-                    targets: a.targets,
-                    depth: depth as usize,
-                    max_siblings: size(a.max_siblings, 5),
-                    max_tests: tests,
+            "callers" => render(
+                markdown,
+                format::callers,
+                &match view {
+                    ContextView::Resident(g) => g.callers(&a.symbol, depth as usize, limit),
+                    ContextView::Store(g) => g.callers(&a.symbol, depth, limit)?,
                 },
-            )?),
+            ),
+            "callees" => render(
+                markdown,
+                format::callees,
+                &match view {
+                    ContextView::Resident(g) => g.callees(&a.symbol, depth as usize, limit),
+                    ContextView::Store(g) => g.callees(&a.symbol, depth, limit)?,
+                },
+            ),
+            "impact" => render(
+                markdown,
+                format::impact,
+                &match view {
+                    ContextView::Resident(g) => g.impact(&a.symbol, depth as usize),
+                    ContextView::Store(g) => g.impact(&a.symbol, depth)?,
+                },
+            ),
+            "blast_siblings" => render(
+                markdown,
+                format::blast,
+                &context::blast_radius_and_siblings(
+                    view,
+                    &context::BlastRequest {
+                        targets: a.targets,
+                        depth: depth as usize,
+                        max_siblings: size(a.max_siblings, 5),
+                        max_tests: tests,
+                    },
+                )?,
+            ),
             "context_pack" => pack(view, a),
             "read_evidence" => encode(graph::read_evidence_fair(
                 id.canonical_root(),
@@ -346,14 +395,16 @@ impl Session {
                 size(a.max_bytes_per_snippet, 4096),
             )?),
             "review_brief" => review(view, a),
-            "cochange_peers" => encode(graph::cochange_peers(view, &a.paths, limit)?),
-            "select_tests" => encode(graph::select_minimal_tests(
-                view,
-                &[],
-                &a.changed_files,
-                None,
-                tests,
-            )?),
+            "cochange_peers" => render(
+                markdown,
+                format::peers,
+                &graph::cochange_peers(view, &a.paths, limit)?,
+            ),
+            "select_tests" => render(
+                markdown,
+                format::tests,
+                &graph::select_minimal_tests(view, &[], &a.changed_files, None, tests)?,
+            ),
             _ => Err("unknown tool".into()),
         }
     }
@@ -447,6 +498,110 @@ mod tests {
             let text = session.call(name, validate(name, args)?)?;
             assert!(text.contains(expected), "{name}: {text}");
         }
+        Ok(())
+    }
+    #[test]
+    fn over_limit_refreshes_git_and_plain_workspaces() -> Result<()> {
+        for git in [false, true] {
+            let dir = std::env::temp_dir().join(format!("rg-stamp-{git}-{}", std::process::id()));
+            std::fs::create_dir(&dir)?;
+            let result = refresh_sequence(&dir, git);
+            std::fs::remove_dir_all(dir)?;
+            result?;
+        }
+        Ok(())
+    }
+
+    fn refresh_sequence(dir: &std::path::Path, git: bool) -> Result<()> {
+        use std::fs;
+        let root = dir.join("repo");
+        fs::create_dir(&root)?;
+        for i in 0..4 {
+            fs::write(
+                root.join(format!("file{i}.rs")),
+                format!("pub fn original{i}() {{}}"),
+            )?;
+        }
+        if git {
+            for i in 0..32 {
+                fs::create_dir(root.join(format!("empty{i}")))?;
+            }
+            for args in [
+                &["init", "-q"][..],
+                &["add", "."],
+                &[
+                    "-c",
+                    "user.name=Test",
+                    "-c",
+                    "user.email=test@example.invalid",
+                    "commit",
+                    "-qm",
+                    "init",
+                ],
+            ] {
+                assert!(diff::git(&root).args(args).status()?.success());
+            }
+        }
+        let mut session = Session::new(root.clone(), dir.join("data"), false).with_stamp_limit(2);
+        let search = |session: &mut Session, query: &str| -> Result<bool> {
+            let output = session.call("search", validate("search", json!({"query":query}))?)?;
+            let hits: Vec<graph::SymbolHit> = serde_json::from_str(&output)?;
+            Ok(hits.iter().any(|h| h.name == query))
+        };
+        assert!(search(&mut session, "original0")?);
+        for (file, symbol, delete) in [
+            ("file0.rs", "modified", false),
+            ("file0.rs", "modified_again", false),
+            ("new file.rs", "added", false),
+            ("new file.rs", "added_again", false),
+            ("file1.rs", "original1", true),
+            ("new file.rs", "added_again", true),
+        ] {
+            let snapshot = session.workspace.as_ref().ok_or("no snapshot")?;
+            assert!(!snapshot.dirty(&root, &[]));
+            if delete {
+                fs::remove_file(root.join(file))?;
+            } else {
+                fs::write(root.join(file), format!("pub fn {symbol}() {{}}"))?;
+            }
+            assert!(snapshot.dirty(&root, &[]), "{git} {file} {symbol}");
+            assert_eq!(search(&mut session, symbol)?, !delete);
+        }
+        if git {
+            let nested = root.join("nested");
+            fs::create_dir(&nested)?;
+            let source = nested.join("child.rs");
+            let ignore = nested.join(".gitignore");
+            fs::write(&source, "pub fn nested_first() {}")?;
+            assert!(search(&mut session, "nested_first")?);
+            fs::write(&source, "pub fn nested_second() {}")?;
+            assert!(search(&mut session, "nested_second")?);
+            for (rule, visible) in [("child.rs\n", false), ("# visible\n", true)] {
+                fs::write(&ignore, rule)?;
+                assert!(
+                    session
+                        .workspace
+                        .as_ref()
+                        .ok_or("snapshot")?
+                        .dirty(&root, &[])
+                );
+                assert_eq!(search(&mut session, "nested_second")?, visible);
+                assert!(session.workspace.as_ref().ok_or("snapshot")?.watch_count() <= 12);
+            }
+            fs::remove_dir_all(nested)?;
+            assert!(!search(&mut session, "nested_second")?);
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn depth_overflow_is_dirty() -> Result<()> {
+        let root = std::env::temp_dir().join(format!("rg-depth-{}", std::process::id()));
+        let deep = root.join("d/".repeat(17));
+        std::fs::create_dir_all(&deep)?;
+        let dirty = WorkspaceStamp::capture(&root)?.dirty(&root, &[]);
+        std::fs::remove_dir_all(root)?;
+        assert!(dirty);
         Ok(())
     }
 }

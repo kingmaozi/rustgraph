@@ -3135,3 +3135,58 @@ fn regression_legacy_search_filters() -> T3Result<()> {
 }
 
 mod r1_1;
+
+#[test]
+fn closed_wal_header_refused_without_writes() -> Result<(), Box<dyn std::error::Error>> {
+    let ws = TempWorkspace::new("closed-wal-header")?;
+    ws.write("lib.rs", "pub fn leaf() {}")?;
+    let id = VerifiedProjectIdentity::bind(&ws.root)?;
+    drop(RustGraph::open_or_sync(&ws.hub, &id)?);
+    let path = rustgraph_dir_for(&ws.hub, &id).join("graph.sqlite");
+    let conn = rusqlite::Connection::open(&path)?;
+    assert_eq!(
+        conn.query_row("PRAGMA journal_mode=WAL", [], |row| row.get::<_, String>(0))?,
+        "wal"
+    );
+    conn.close().map_err(|(_, e)| e)?;
+    let snapshot = || -> std::io::Result<_> {
+        for suffix in ["wal", "shm", "journal"] {
+            assert!(
+                !path
+                    .with_extension(format!("sqlite-{suffix}"))
+                    .try_exists()?
+            );
+        }
+        let meta = fs::metadata(&path)?;
+        Ok((
+            meta.len(),
+            meta.modified()?,
+            t3_core::sha256_hex(&fs::read(&path)?),
+        ))
+    };
+    let before = snapshot()?;
+    assert!(
+        RustGraph::open_readonly_offline(&ws.hub, &id)
+            .is_err_and(|e| e.to_string().contains("WAL"))
+    );
+    assert_eq!(before, snapshot()?);
+    assert!(
+        crate::schema::open_readonly_offline(&path).is_err_and(|e| e.to_string().contains("WAL"))
+    );
+    assert_eq!(before, snapshot()?);
+    Ok(())
+}
+
+#[test]
+fn short_header_is_not_a_wal_diagnosis() -> T3Result<()> {
+    let ws = TempWorkspace::new("short-header")?;
+    let path = ws.hub.join("graph.sqlite");
+    for bytes in [b"".as_slice(), b"SQLite format 3\0\x10\0\x02"] {
+        fs::write(&path, bytes)?;
+        if let Err(e) = crate::schema::open_readonly_offline(&path) {
+            assert!(!e.to_string().contains("WAL"), "{e}");
+            assert!(!matches!(e, t3_core::T3Error::Io(_)));
+        }
+    }
+    Ok(())
+}

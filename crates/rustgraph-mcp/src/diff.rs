@@ -5,58 +5,66 @@ use t3_rustgraph::context::{ChangedRange, DiffChangeKind as Kind};
 pub(crate) fn validate_base(base: &str) -> bool {
     !base.is_empty() && !base.starts_with('-') && !base.contains(['\0', '\n', '\r'])
 }
+pub(crate) fn git(root: &Path) -> Command {
+    let mut cmd = Command::new("git");
+    for (key, _) in std::env::vars_os() {
+        if key.as_encoded_bytes().starts_with(b"GIT_") {
+            cmd.env_remove(key);
+        }
+    }
+    cmd.args([
+        "--no-optional-locks",
+        "-c",
+        "core.quotePath=false",
+        "-c",
+        "core.fsmonitor=false",
+        "-c",
+        "core.untrackedCache=false",
+        "-C",
+    ])
+    .arg(root);
+    cmd
+}
 pub(crate) fn changes(root: &Path, base: Option<&str>) -> Result<Vec<ChangedRange>> {
     if base.is_some_and(|b| !validate_base(b)) {
         return Err("invalid base_ref".into());
     }
-    let git = || {
-        let mut cmd = Command::new("git");
-        for (key, _) in std::env::vars_os() {
-            if key.as_encoded_bytes().starts_with(b"GIT_") {
-                cmd.env_remove(key);
-            }
-        }
-        cmd.arg("-C").arg(root).args([
-            "--no-optional-locks",
-            "-c",
-            "core.quotePath=false",
-            "-c",
-            "core.fsmonitor=false",
-        ]);
-        cmd
+    let diff = |revision: &str| {
+        git(root)
+            .args([
+                "diff",
+                "--unified=0",
+                "--no-color",
+                "--no-ext-diff",
+                "--no-textconv",
+                "--relative",
+                "--src-prefix=a/",
+                "--dst-prefix=b/",
+                "-M",
+                revision,
+                "--",
+            ])
+            .output()
     };
-    let mut cmd = git();
-    cmd.args([
-        "diff",
-        "--unified=0",
-        "--no-color",
-        "--no-ext-diff",
-        "--no-textconv",
-        "--relative",
-        "--src-prefix=a/",
-        "--dst-prefix=b/",
-        "-M",
-    ]);
-    if let Some(b) = base {
-        cmd.arg(b);
-    } else if git()
-        .args(["rev-parse", "--verify", "HEAD"])
-        .output()?
-        .status
-        .success()
+    let mut output = diff(base.unwrap_or("HEAD"))?;
+    if base.is_none()
+        && !output.status.success()
+        && !git(root)
+            .args(["rev-parse", "--verify", "HEAD"])
+            .output()?
+            .status
+            .success()
     {
-        cmd.arg("HEAD");
-    } else {
-        let tree = git()
+        let tree = git(root)
             .args(["hash-object", "-t", "tree", "--stdin"])
             .stdin(std::process::Stdio::null())
             .output()?;
         if !tree.status.success() {
             return Err("cannot compute empty Git tree".into());
         }
-        cmd.arg(std::str::from_utf8(&tree.stdout)?.trim());
+        output = diff(std::str::from_utf8(&tree.stdout)?.trim())?;
     }
-    let output = cmd.arg("--").output()?;
+
     if !output.status.success() {
         return Err(String::from_utf8_lossy(&output.stderr).into_owned().into());
     }

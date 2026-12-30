@@ -2,8 +2,7 @@ use crate::Result;
 #[cfg(unix)]
 use std::os::unix::fs::MetadataExt;
 use std::{
-    fs,
-    io::{self, Read},
+    fs, io,
     path::{Path, PathBuf},
     time::{Duration, SystemTime},
 };
@@ -44,15 +43,6 @@ pub fn readonly(data: &Path, id: &Identity) -> Result<(Option<RustGraph>, Option
     let Some(db) = probe(data, id)? else {
         return Ok((None, None));
     };
-    let guard =
-        SafePathGuard::open_existing_dir_no_follow(db.path.parent().ok_or("missing parent")?)?;
-    let mut header = [0; 20];
-    guard
-        .open_regular_nofollow("graph.sqlite")?
-        .read_exact(&mut header)?;
-    if header.starts_with(b"SQLite format 3\0") && header[18..20].contains(&2) {
-        return Err("WAL database refused: read-only access requires DELETE journal mode".into());
-    }
     let graph = RustGraph::open_readonly_offline(data, id)?;
     if probe(data, id)?.as_ref() != Some(&db) {
         return Err("database replaced during open".into());
@@ -65,46 +55,197 @@ fn stamp(path: &Path) -> Stamp {
     let m = fs::symlink_metadata(path).ok()?;
     Some((m.modified().ok()?, m.len()))
 }
+// Keep aligned with the private depth bound in t3_rustgraph::census.
+const MAX_WALK_DEPTH: usize = 16;
+pub(crate) const DEFAULT_STAT_LIMIT: usize = 2048;
 pub struct WorkspaceStamp {
     paths: Vec<(PathBuf, Stamp)>,
     synced: SystemTime,
+    status_digest: Option<String>,
+    overflow: bool,
 }
+
+fn status(root: &Path) -> Option<Vec<u8>> {
+    let out = crate::diff::git(root)
+        .args([
+            "status",
+            "--porcelain=v2",
+            "--branch",
+            "--no-ahead-behind",
+            "-z",
+            "--untracked-files=all",
+            "--",
+            ".",
+        ])
+        .output()
+        .ok()?;
+    out.status.success().then_some(out.stdout)
+}
+
+fn linked_git_dir(root: &Path) -> Option<PathBuf> {
+    let bytes = SafePathGuard::open_existing_dir_no_follow(root)
+        .ok()?
+        .read_regular_limited(Path::new(".git"), 8192)
+        .ok()?;
+    let dir = std::str::from_utf8(&bytes)
+        .ok()?
+        .trim_end()
+        .strip_prefix("gitdir: ")?;
+    if dir.is_empty() || dir.contains(['\n', '\r', '\0']) {
+        return None;
+    }
+    Some(
+        SafePathGuard::open_existing_dir_no_follow(&root.join(dir))
+            .ok()?
+            .anchor()
+            .to_owned(),
+    )
+}
+
 impl WorkspaceStamp {
-    pub fn capture(root: &Path) -> Result<Self> {
-        let synced = SystemTime::now();
-        let files = census::discover_source_files(root)?;
-        let mut paths = vec![];
-        let mut watch = |p: PathBuf| {
-            let s = stamp(&p);
-            paths.push((p, s));
-        };
-        if files.len() <= 2048 {
-            for file in files.keys() {
-                watch(root.join(file));
+    #[cfg(test)]
+    pub(crate) fn watch_count(&self) -> usize {
+        self.paths.len()
+    }
+    fn watch(&mut self, path: PathBuf) {
+        let value = stamp(&path);
+        self.paths.push((path, value));
+    }
+    fn metadata(&mut self, root: &Path) {
+        for name in [".git", ".gitignore", ".rustgraphignore"] {
+            self.watch(root.join(name));
+        }
+        let git = root.join(".git");
+        if let Ok(m) = git.symlink_metadata() {
+            if m.is_dir() {
+                for name in ["HEAD", "index", "info/exclude"] {
+                    self.watch(git.join(name));
+                }
+            } else if m.is_file()
+                && let Some(dir) = linked_git_dir(root)
+            {
+                self.watch(dir.join("HEAD"));
+                self.watch(dir.join("index"));
             }
         }
-        for name in [".git/HEAD", ".git/index", ".rustgraphignore", ".gitignore"] {
-            watch(root.join(name));
-        }
-        // Include empty directories, so a first source file also invalidates the snapshot.
-        let mut dirs = vec![root.to_owned()];
-        while let Some(dir) = dirs.pop() {
-            watch(dir.clone());
-            let Ok(entries) = fs::read_dir(dir) else {
+    }
+    pub fn capture(root: &Path) -> Result<Self> {
+        Self::capture_with_limit(root, DEFAULT_STAT_LIMIT)
+    }
+    pub(crate) fn capture_with_limit(root: &Path, limit: usize) -> Result<Self> {
+        let mut result = Self {
+            paths: vec![],
+            synced: SystemTime::now(),
+            status_digest: None,
+            overflow: false,
+        };
+        result.metadata(root);
+        let metadata_len = result.paths.len();
+        let mut dirs = vec![(root.to_owned(), 0)];
+        let mut sources = Vec::new();
+        while let Some((dir, depth)) = dirs.pop() {
+            result.watch(dir.clone());
+            let Ok(entries) = fs::read_dir(&dir) else {
+                result.overflow = true;
                 continue;
             };
-            for entry in entries.flatten() {
-                if entry.file_type().is_ok_and(|t| t.is_dir())
-                    && !census::is_ignored_rel_path(&entry.file_name().to_string_lossy())
-                {
-                    dirs.push(entry.path());
+            for entry in entries {
+                let Ok((path, ty)) = entry.and_then(|e| Ok((e.path(), e.file_type()?))) else {
+                    result.overflow = true;
+                    continue;
+                };
+                let rel = path.strip_prefix(root)?.to_string_lossy();
+                if ty.is_dir() && !census::is_ignored_rel_path(&rel) {
+                    if depth < MAX_WALK_DEPTH {
+                        dirs.push((path, depth + 1));
+                    } else {
+                        result.overflow = true;
+                    }
+                } else if ty.is_file() {
+                    if matches!(
+                        path.file_name().and_then(|s| s.to_str()),
+                        Some(".gitignore" | ".rustgraphignore")
+                    ) {
+                        if depth > 0 {
+                            result.watch(path);
+                        }
+                    } else if census::classify_source_path(&rel).is_some()
+                        && sources.len() <= census::MAX_INDEXED_FILES
+                    {
+                        sources.push(path);
+                        // The first file beyond the limit triggers the only Git probe.
+                        if sources.len() == limit.saturating_add(1)
+                            && let Some(bytes) = status(root)
+                        {
+                            result.paths.truncate(metadata_len);
+                            result.overflow = false;
+                            result.status_digest = Some(t3_core::sha256_hex(&bytes));
+                            if result.watch_status(root, &bytes).is_none() {
+                                result.overflow = true;
+                            }
+                            return Ok(result);
+                        }
+                    }
                 }
             }
         }
-        Ok(Self { paths, synced })
+        result.overflow |= sources.len() > census::MAX_INDEXED_FILES;
+        for path in sources.into_iter().take(census::MAX_INDEXED_FILES) {
+            result.watch(path);
+        }
+        Ok(result)
+    }
+    // Porcelain v2 reports repository-relative names, even for a scoped pathspec.
+    fn watch_status(&mut self, root: &Path, bytes: &[u8]) -> Option<()> {
+        let prefix = if root.join(".git").exists() {
+            String::new()
+        } else {
+            let out = crate::diff::git(root)
+                .args(["rev-parse", "--show-prefix"])
+                .output()
+                .ok()?;
+            if !out.status.success() {
+                return None;
+            }
+            String::from_utf8(out.stdout)
+                .ok()?
+                .trim_end_matches('\n')
+                .to_owned()
+        };
+        let mut records = std::str::from_utf8(bytes).ok()?.split_terminator('\0');
+        let mut count = 0;
+        while let Some(record) = records.next() {
+            let fields = match record.as_bytes().first()? {
+                b'#' | b'!' => continue,
+                b'1' => 9,
+                b'2' => {
+                    records.next()?;
+                    10
+                } // original path follows in a separate record
+                b'u' => 11,
+                b'?' => 2,
+                _ => return None,
+            };
+            let rel = record
+                .splitn(fields, ' ')
+                .nth(fields - 1)?
+                .strip_prefix(&prefix)?;
+            count += 1;
+            if count > census::MAX_INDEXED_FILES
+                || rel.is_empty()
+                || !Path::new(rel)
+                    .components()
+                    .all(|c| matches!(c, std::path::Component::Normal(_)))
+            {
+                return None;
+            }
+            self.watch(root.join(rel));
+        }
+        Some(())
     }
     pub fn dirty(&self, root: &Path, changes: &[ChangedRange]) -> bool {
-        self.paths.iter().any(|(p, s)| stamp(p) != *s)
+        self.overflow
+            || self.paths.iter().any(|(p, s)| stamp(p) != *s)
             || changes.iter().any(|c| {
                 if census::is_ignored_rel_path(&c.rel_path) {
                     return false;
@@ -112,6 +253,9 @@ impl WorkspaceStamp {
                 stamp(&root.join(&c.rel_path)).is_none_or(|(mtime, _)| {
                     self.synced.duration_since(mtime).unwrap_or_default() < Duration::from_secs(2)
                 })
+            })
+            || self.status_digest.as_ref().is_some_and(|digest| {
+                status(root).is_none_or(|bytes| t3_core::sha256_hex(&bytes) != *digest)
             })
     }
 }

@@ -1,6 +1,7 @@
 #![forbid(unsafe_code)]
 mod cli;
 mod diff;
+mod format;
 mod storage;
 mod tools;
 pub use cli::run;

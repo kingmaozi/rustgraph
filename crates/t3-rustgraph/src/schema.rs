@@ -655,6 +655,35 @@ pub fn open_readonly_offline(db_path: &Path) -> T3Result<Connection> {
         )));
     }
 
+    // A cleanly closed WAL database can have no sidecars at all.
+    use std::io::{ErrorKind, Read};
+    let parent = db_path
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or(Path::new("."));
+    let name = db_path
+        .file_name()
+        .ok_or_else(|| T3Error::Sqlite("missing database filename".into()))?;
+    let guard = t3_core::SafePathGuard::open_existing_dir_no_follow(parent)?;
+    let mut file = guard.open_regular_nofollow(name)?;
+    let mut header = [0; 20];
+    let mut n = 0;
+    while n < header.len() {
+        match file.read(&mut header[n..]) {
+            Ok(0) => break,
+            Ok(count) => n += count,
+            Err(e) if e.kind() == ErrorKind::Interrupted => continue,
+            Err(e) => return Err(e.into()),
+        }
+    }
+    drop(file);
+    if n == header.len() && header.starts_with(b"SQLite format 3\0") && header[18..20].contains(&2)
+    {
+        return Err(T3Error::Sqlite(
+            "WAL database refused: read-only access requires DELETE journal mode".into(),
+        ));
+    }
+
     ensure_strict_ro_vfs_registered()?;
     let uri = encode_sqlite_uri_with_query(db_path, "mode=ro&readonly_shm=1");
     let flags = OpenFlags::SQLITE_OPEN_READ_ONLY
