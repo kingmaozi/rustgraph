@@ -1051,27 +1051,44 @@ fn cycles(conn: &Connection, wt: &str) -> T3Result<Vec<ModuleCycle>> {
 }
 
 fn cached_skeleton(conn: &Connection, wt: &str) -> T3Result<Option<ProjectSkeleton>> {
-    let row = conn.query_row(
+    const SUMMARY: &str =
         "SELECT total_files,total_symbols,total_edges,cycle_count,top_modules_json,hub_symbols_json
          FROM cg_hook_summary WHERE worktree_id=?1
          AND (SELECT value FROM cg_meta WHERE key='schema_version')=?2
-         AND EXISTS(SELECT 1 FROM cg_meta WHERE key=?3 AND value<>'')
-         AND (?1='' OR (SELECT value FROM cg_meta WHERE key=?4)=
-                        (SELECT value FROM cg_meta WHERE key='base_sync_gen'))",
-        params![wt,crate::schema::SCHEMA_VERSION.to_string(),crate::store::scope_key("pagerank_version",wt),format!("wt_base_sync_gen:{wt}")],
-        |r| {
-            let modules:String=r.get(4)?;
-            let hubs:String=r.get(5)?;
-            let result=ProjectSkeleton{
-                total_files:r.get(0)?,
-                total_symbols:r.get(1)?,
-                total_edges:r.get(2)?,
-                cycle_count:usize::try_from(r.get::<_,u32>(3)?).unwrap_or(usize::MAX),
-                ..ProjectSkeleton::default()
-            };
-            Ok((result,modules,hubs))
-        }
-    ).optional();
+         AND EXISTS(SELECT 1 FROM cg_meta WHERE key=?3 AND value<>'')";
+    let decode = |r: &rusqlite::Row<'_>| {
+        let modules: String = r.get(4)?;
+        let hubs: String = r.get(5)?;
+        let result = ProjectSkeleton {
+            total_files: r.get(0)?,
+            total_symbols: r.get(1)?,
+            total_edges: r.get(2)?,
+            cycle_count: usize::try_from(r.get::<_, u32>(3)?).unwrap_or(usize::MAX),
+            ..ProjectSkeleton::default()
+        };
+        Ok((result, modules, hubs))
+    };
+    let version = crate::schema::SCHEMA_VERSION.to_string();
+    // Only overlays depend on the generation recorded by the base writer.
+    let row = if wt.is_empty() {
+        conn.query_row(SUMMARY, params![wt, version, "pagerank_version"], decode)
+    } else {
+        let sql = format!(
+            "{SUMMARY} AND (SELECT value FROM cg_meta WHERE key=?4)=
+                        (SELECT value FROM cg_meta WHERE key='base_sync_gen')"
+        );
+        conn.query_row(
+            &sql,
+            params![
+                wt,
+                version,
+                crate::store::scope_key("pagerank_version", wt),
+                format!("wt_base_sync_gen:{wt}")
+            ],
+            decode,
+        )
+    }
+    .optional();
     // A long-lived reader may see a table dropped by a legacy writer.
     let (mut result, modules, hubs) = match row {
         Ok(Some(row)) => row,
@@ -1589,11 +1606,9 @@ pub(crate) fn hydrate_symbols(
     ids: &[String],
     wt: &str,
     has_q: bool,
+    scope: bool,
     rebindings: &InheritedRebindings,
 ) -> T3Result<HashMap<String, SymbolHit>> {
-    let scope = crate::schema::edge_columns(conn)?
-        .iter()
-        .any(|col| col == "dst_scope_rel");
     hydrate_with_columns(
         conn,
         ids,

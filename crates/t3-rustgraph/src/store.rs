@@ -4,9 +4,7 @@ use crate::census::IgnoreRules;
 use crate::census::{DiscoveredFile, module_bucket_for_path, read_git_head};
 use crate::extract::{TypeFact, extract_with_facts};
 use crate::manifest::ManifestIndex;
-use crate::schema::{
-    SCHEMA_VERSION, has_table, open_readonly_offline, open_rw, schema_version_opt, sqlite_err,
-};
+use crate::schema::{SCHEMA_VERSION, has_table, open_rw, schema_version_opt, sqlite_err};
 use crate::types::{Language, SyncReport};
 use rayon::prelude::*;
 use rusqlite::{Connection, params};
@@ -111,14 +109,22 @@ fn now_epoch_ms() -> i64 {
     i64::try_from(ms).unwrap_or(i64::MAX)
 }
 
-struct ReadState {
-    active_worktree_id: String,
+#[derive(Default)]
+struct Layout {
+    has_core_tables: bool,
+    has_module_deps: bool,
+    has_fts: bool,
     has_worktrees: bool,
     has_hook_summary: bool,
-    has_qualifier: bool,
-    has_scope_rel: bool,
     fts_external: bool,
     fts_tokens_contentless: bool,
+}
+
+#[derive(Default)]
+struct ReadState {
+    active_worktree_id: String,
+    layout: Layout,
+    edge_flags: Option<(bool, bool)>,
     schema_cookie: i64,
     data_cookie: i64,
 }
@@ -137,33 +143,28 @@ impl ReadState {
         data_cookie: i64,
         schema_cookie: i64,
     ) -> T3Result<Self> {
-        let (has_hook_summary, has_worktrees, fts_external, fts_tokens_contentless) = if read_only {
+        let layout = if read_only {
             layout(conn)?
         } else {
-            (true, true, true, true)
+            Layout {
+                has_core_tables: true,
+                has_module_deps: true,
+                has_fts: true,
+                has_worktrees: true,
+                has_hook_summary: true,
+                fts_external: true,
+                fts_tokens_contentless: true,
+            }
         };
-        let (has_qualifier, has_scope_rel) = if read_only {
-            let cols = crate::schema::edge_columns(conn)?;
-            (
-                cols.iter().any(|c| c == "dst_qualifier"),
-                cols.iter().any(|c| c == "dst_scope_rel"),
-            )
-        } else {
-            (true, true)
-        };
-        let active_worktree_id = if has_worktrees && !raw.is_empty() {
+        let active_worktree_id = if layout.has_worktrees && !raw.is_empty() {
             storage_id(conn, raw)?
         } else {
             raw.to_owned()
         };
         Ok(Self {
             active_worktree_id,
-            has_hook_summary,
-            has_worktrees,
-            fts_external,
-            fts_tokens_contentless,
-            has_qualifier,
-            has_scope_rel,
+            layout,
+            edge_flags: (!read_only).then_some((true, true)),
             schema_cookie,
             data_cookie,
         })
@@ -364,7 +365,7 @@ impl RustGraph {
         let Some(db_path) = resolve_readonly_db_path(hub_dir, identity) else {
             return Ok(None);
         };
-        let conn = open_readonly_offline(&db_path)?;
+        let conn = crate::schema::open_readonly_offline_raw(&db_path)?;
         Self::finish_open(conn, db_path, identity, true).map(Some)
     }
 
@@ -384,7 +385,7 @@ impl RustGraph {
         if schema != state.schema_cookie {
             *state = ReadState::load(&self.conn, &self.public_worktree_id, true, data, schema)?;
         } else {
-            if self.is_linked_worktree && state.has_worktrees {
+            if self.is_linked_worktree && state.layout.has_worktrees {
                 state.active_worktree_id = storage_id(&self.conn, &self.public_worktree_id)?;
             }
             state.data_cookie = data;
@@ -395,20 +396,43 @@ impl RustGraph {
     pub(crate) fn storage_wt(&self) -> String {
         self.read_state.borrow().active_worktree_id.clone()
     }
+    pub(crate) fn has_core_tables(&self) -> bool {
+        self.read_state.borrow().layout.has_core_tables
+    }
+    pub(crate) fn has_module_deps(&self) -> bool {
+        self.read_state.borrow().layout.has_module_deps
+    }
+    pub(crate) fn has_fts(&self) -> bool {
+        self.read_state.borrow().layout.has_fts
+    }
     pub(crate) fn has_hook_summary(&self) -> bool {
-        self.read_state.borrow().has_hook_summary
+        self.read_state.borrow().layout.has_hook_summary
+    }
+    fn edge_flags(&self) -> (bool, bool) {
+        if let Some(flags) = self.read_state.borrow().edge_flags {
+            return flags;
+        }
+        let Ok(cols) = crate::schema::edge_columns(&self.conn) else {
+            return (false, false);
+        };
+        let flags = (
+            cols.iter().any(|c| c == "dst_qualifier"),
+            cols.iter().any(|c| c == "dst_scope_rel"),
+        );
+        self.read_state.borrow_mut().edge_flags = Some(flags);
+        flags
     }
     pub(crate) fn has_qualifier(&self) -> bool {
-        self.read_state.borrow().has_qualifier
+        self.edge_flags().0
     }
     pub(crate) fn has_scope_rel(&self) -> bool {
-        self.read_state.borrow().has_scope_rel
+        self.edge_flags().1
     }
     pub(crate) fn fts_external(&self) -> bool {
-        self.read_state.borrow().fts_external
+        self.read_state.borrow().layout.fts_external
     }
     pub(crate) fn fts_tokens_contentless(&self) -> bool {
-        self.read_state.borrow().fts_tokens_contentless
+        self.read_state.borrow().layout.fts_tokens_contentless
     }
     fn finish_open(
         conn: Connection,
@@ -422,20 +446,35 @@ impl RustGraph {
         } else {
             String::new()
         };
-        let snapshot = read_only.then(|| ReadSnapshot::begin(&conn)).transpose()?;
-        let (data, schema) = if read_only {
+        let (state, stale) = if read_only && public_worktree_id.is_empty() {
+            // Base handles need no worktree mapping or stale stamp. Negative cookies
+            // force the first query to load the layout inside its own snapshot.
             (
+                ReadState {
+                    data_cookie: -1,
+                    schema_cookie: -1,
+                    ..ReadState::default()
+                },
+                false,
+            )
+        } else if read_only {
+            let _snapshot = ReadSnapshot::begin(&conn)?;
+            let state = ReadState::load(
+                &conn,
+                &public_worktree_id,
+                true,
                 cookie(&conn, "PRAGMA data_version")?,
                 cookie(&conn, "PRAGMA schema_version")?,
-            )
+            )?;
+            let active = &state.active_worktree_id;
+            let stale = !active.is_empty() && SnapshotStamp::load(&conn, active)?.stale(active);
+            (state, stale)
         } else {
-            (0, 0)
+            (
+                ReadState::load(&conn, &public_worktree_id, false, 0, 0)?,
+                false,
+            )
         };
-        let state = ReadState::load(&conn, &public_worktree_id, read_only, data, schema)?;
-        let active = &state.active_worktree_id;
-        let stale =
-            read_only && !active.is_empty() && SnapshotStamp::load(&conn, active)?.stale(active);
-        drop(snapshot);
         Ok(Self {
             public_worktree_id,
             read_state: std::cell::RefCell::new(state),
@@ -573,22 +612,34 @@ const WORKTREE_TABLES: &[&str] = &[
     "cg_cochange",
 ];
 
-fn layout(conn: &Connection) -> T3Result<(bool, bool, bool, bool)> {
-    conn.query_row(
-        "SELECT count(*) FILTER(WHERE name IN ('cg_hook_summary','cg_meta'))=2,
-                count(*) FILTER(WHERE name='cg_worktrees')>0,
-                coalesce(max(sql) FILTER(WHERE name='cg_symbols_fts'),''),
-                coalesce(max(sql) FILTER(WHERE name='cg_symbols_fts_tokens'),'')
-         FROM sqlite_master WHERE type='table' AND name IN
-         ('cg_hook_summary','cg_meta','cg_worktrees','cg_symbols_fts','cg_symbols_fts_tokens')",
-        [],
-        |r| {
-            let (external, contentless) =
-                crate::schema::fts_layout(&r.get::<_, String>(2)?, &r.get::<_, String>(3)?);
-            Ok((r.get(0)?, r.get(1)?, external, contentless))
-        },
-    )
-    .map_err(sqlite_err)
+fn layout(conn: &Connection) -> T3Result<Layout> {
+    // One schema scan. Only the two virtual tables need their DDL decoded.
+    let mut stmt = conn
+        .prepare("SELECT name,sql FROM sqlite_master WHERE type='table'")
+        .map_err(sqlite_err)?;
+    let mut rows = stmt.query([]).map_err(sqlite_err)?;
+    let mut result = Layout::default();
+    let (mut core, mut summary) = (0, 0);
+    let (mut main, mut tokens) = (String::new(), String::new());
+    while let Some(row) = rows.next().map_err(sqlite_err)? {
+        match text_field(row, 0)? {
+            "cg_files" | "cg_symbols" | "cg_edges" => core += 1,
+            "cg_hook_summary" | "cg_meta" => summary += 1,
+            "cg_worktrees" => result.has_worktrees = true,
+            "cg_module_deps" => result.has_module_deps = true,
+            "cg_symbols_fts" => {
+                result.has_fts = true;
+                main = row.get(1).map_err(sqlite_err)?;
+            }
+            "cg_symbols_fts_tokens" => tokens = row.get(1).map_err(sqlite_err)?,
+            _ => {}
+        }
+    }
+    result.has_core_tables = core == 3;
+    result.has_hook_summary = summary == 2;
+    (result.fts_external, result.fts_tokens_contentless) =
+        crate::schema::fts_layout(&main, &tokens);
+    Ok(result)
 }
 
 fn storage_id(conn: &Connection, raw: &str) -> T3Result<String> {
@@ -682,8 +733,14 @@ fn has_raw_rows(conn: &Connection, raw: &str) -> T3Result<bool> {
 fn delete_scopes(conn: &Connection, ids: &HashSet<String>, remove_mapping: bool) -> T3Result<()> {
     let list = json!(ids).to_string();
     let predicate = "worktree_id IN (SELECT value FROM json_each(?1))";
-    let (_, _, external, contentless) = layout(conn)?;
-    delete_fts(conn, predicate, &[&list], external, contentless)?;
+    let layout = layout(conn)?;
+    delete_fts(
+        conn,
+        predicate,
+        &[&list],
+        layout.fts_external,
+        layout.fts_tokens_contentless,
+    )?;
     for table in WORKTREE_TABLES {
         conn.execute(&format!("DELETE FROM {table} WHERE {predicate}"), [&list])
             .map_err(sqlite_err)?;
@@ -929,20 +986,20 @@ fn base_needs_sync(conn: &Connection, base_root: &Path) -> T3Result<bool> {
 
 /// Bumped whenever cross-file edge resolution rules change so existing `graph.sqlite`
 /// databases re-resolve edges in place on the next sync without re-parsing unchanged files.
-pub(crate) const EDGE_RESOLVER_VERSION: &str = "9";
+pub(crate) const EDGE_RESOLVER_VERSION: &str = "10";
 // The same source hash can produce different symbols in different builds.
 // Preserve the historical marker for the complete grammar set.
 const fn extractor_version(systems: bool, apple: bool, jvm: bool) -> &'static str {
     match (systems, apple, jvm) {
-        (true, true, true) => "11",
-        (false, false, false) => "11:core",
+        (true, true, true) => "12",
+        (false, false, false) => "12:core",
         // Earlier builds without ObjC cached empty extractions for shared headers.
-        (true, false, false) => "11:systems",
-        (false, true, false) => "11:apple",
-        (false, false, true) => "11:jvm",
-        (true, true, false) => "11:systems+apple",
-        (true, false, true) => "11:systems+jvm",
-        (false, true, true) => "11:apple+jvm",
+        (true, false, false) => "12:systems",
+        (false, true, false) => "12:apple",
+        (false, false, true) => "12:jvm",
+        (true, true, false) => "12:systems+apple",
+        (true, false, true) => "12:systems+jvm",
+        (false, true, true) => "12:apple+jvm",
     }
 }
 
@@ -958,7 +1015,7 @@ fn extractor_versions_distinguish_all_grammar_sets() {
         .map(|bits| extractor_version(bits & 1 != 0, bits & 2 != 0, bits & 4 != 0))
         .collect();
     assert_eq!(versions.len(), 8);
-    assert_eq!(extractor_version(true, true, true), "11");
+    assert_eq!(extractor_version(true, true, true), "12");
 }
 const PAGERANK_VERSION: &str = "2";
 pub(crate) mod scope;

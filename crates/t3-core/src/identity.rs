@@ -176,8 +176,13 @@ impl VerifiedProjectIdentity {
     }
     pub fn verify_unchanged(&self) -> T3Result<()> {
         self.root.verify()?;
-        self.project.verify()?;
-        if self.requested_path.canonicalize()? != self.canonical_root() {
+        // The base project guard is a clone of root outside linked worktrees.
+        if self.worktree.is_linked_worktree {
+            self.project.verify()?;
+        }
+        if self.requested_path != self.canonical_root()
+            && self.requested_path.canonicalize()? != self.canonical_root()
+        {
             return Err(invalid());
         }
         Ok(())

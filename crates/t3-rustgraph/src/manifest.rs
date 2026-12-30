@@ -22,6 +22,10 @@ pub struct ManifestIndex {
 }
 
 impl ManifestIndex {
+    pub(crate) fn rust_crates(&self) -> &HashMap<String, String> {
+        &self.crates
+    }
+
     /// Loads manifests from `root` using symlink-safe bounded reads; never panics or errors.
     #[must_use]
     pub fn load(root: &Path) -> Self {

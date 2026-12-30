@@ -8,6 +8,75 @@ use std::{
     sync::atomic::{AtomicU64, Ordering},
 };
 
+#[cfg(target_os = "macos")]
+fn resolve_system_alias(abs: PathBuf) -> PathBuf {
+    let mut resolved = abs;
+    for alias in ["/var", "/tmp", "/etc"] {
+        let link = Path::new(alias);
+        if let Ok(rest) = resolved.strip_prefix(link)
+            && !rest.as_os_str().is_empty()
+            && let Ok(target) = link.read_link()
+            && Path::new("/").join(target) == Path::new("/private").join(&alias[1..])
+        {
+            resolved = Path::new("/private").join(&alias[1..]).join(rest);
+            break;
+        }
+    }
+    resolved
+}
+
+/// Reject symlinks in every component, except verified macOS system
+/// aliases for /var, /tmp and /etc. Preserve parent traversals so that
+/// a symlink followed by ".." cannot disappear before validation.
+pub fn open_regular_file_nofollow_fast(path: &Path) -> T3Result<File> {
+    let full = if path.is_absolute() {
+        path.to_path_buf()
+    } else {
+        std::env::current_dir()?.join(path)
+    };
+    #[cfg(target_os = "macos")]
+    let full = resolve_system_alias(full);
+    #[cfg(not(target_os = "macos"))]
+    if let Some(parent) = full.parent() {
+        let mut cur = PathBuf::new();
+        for part in parent.components() {
+            cur.push(part);
+            if matches!(part, Component::Prefix(_) | Component::RootDir) {
+                continue;
+            }
+            if !metadata(&cur)?.is_dir() {
+                return Err(io::Error::from(io::ErrorKind::NotADirectory).into());
+            }
+        }
+    }
+    #[cfg(target_os = "macos")]
+    let nofollow = libc::O_NOFOLLOW_ANY;
+    #[cfg(all(unix, not(target_os = "macos")))]
+    let nofollow = libc::O_NOFOLLOW;
+    #[cfg(unix)]
+    let file = OpenOptions::new()
+        .read(true)
+        .custom_flags(nofollow | libc::O_NONBLOCK)
+        .open(&full)
+        .map_err(|err| {
+            if err.raw_os_error() == Some(libc::ELOOP) {
+                T3Error::SymlinkEscape { path: path.into() }
+            } else {
+                T3Error::Io(err)
+            }
+        })?;
+    #[cfg(not(unix))]
+    let file = {
+        if !metadata(&full)?.is_file() {
+            return Err(outside(path));
+        }
+        File::open(&full)?
+    };
+    if !file.metadata()?.is_file() {
+        return Err(outside(path));
+    }
+    Ok(file)
+}
 fn outside(path: &Path) -> T3Error {
     T3Error::PathOutsideRoot { path: path.into() }
 }
@@ -22,18 +91,7 @@ fn directory(path: &Path, create: bool) -> T3Result<(PathBuf, Metadata)> {
     let abs = std::path::absolute(path)?;
     #[cfg(target_os = "macos")]
     let abs = {
-        let mut resolved = abs;
-        for alias in ["/var", "/tmp", "/etc"] {
-            let link = Path::new(alias);
-            if let Ok(rest) = resolved.strip_prefix(link)
-                && !rest.as_os_str().is_empty()
-                && let Ok(target) = link.read_link()
-                && Path::new("/").join(target) == Path::new("/private").join(&alias[1..])
-            {
-                resolved = Path::new("/private").join(&alias[1..]).join(rest);
-                break;
-            }
-        }
+        let resolved = resolve_system_alias(abs);
         if !create
             && let Ok(original) = nofollow_directory(&resolved)
             && let Ok(anchor) = resolved.canonicalize()

@@ -563,12 +563,6 @@ impl ContextAdapter for GraphSnapshot {
     }
 }
 
-fn store_has_core_tables(graph: &RustGraph) -> T3Result<bool> {
-    Ok(has_table(&graph.conn, "cg_files")?
-        && has_table(&graph.conn, "cg_symbols")?
-        && has_table(&graph.conn, "cg_edges")?)
-}
-
 fn legacy_score(index: usize) -> f64 {
     100.0 / (1.0 + index as f64)
 }
@@ -621,7 +615,14 @@ fn legacy_search(
     if ids.is_empty() {
         return Ok(Vec::new());
     }
-    let mut hydrated = hydrate_symbols(&graph.conn, &ids, wt, graph.has_qualifier(), rebindings)?;
+    let mut hydrated = hydrate_symbols(
+        &graph.conn,
+        &ids,
+        wt,
+        graph.has_qualifier(),
+        graph.has_scope_rel(),
+        rebindings,
+    )?;
     let mut hits = Vec::with_capacity(ids.len());
     for (idx, id) in ids.iter().enumerate() {
         if let Some(mut hit) = hydrated.remove(id) {
@@ -812,8 +813,6 @@ fn legacy_skeleton(
 // Created inside with_adapter's read transaction and never shared across snapshots.
 struct StoreContextSession<'a> {
     graph: &'a RustGraph,
-    has_core_tables: OnceCell<bool>,
-    has_fts: OnceCell<bool>,
     rebindings: OnceCell<InheritedRebindings>,
 }
 
@@ -821,26 +820,12 @@ impl<'a> StoreContextSession<'a> {
     fn new(graph: &'a RustGraph) -> Self {
         Self {
             graph,
-            has_core_tables: OnceCell::new(),
-            has_fts: OnceCell::new(),
             rebindings: OnceCell::new(),
         }
     }
 
     fn has_core_tables(&self) -> T3Result<bool> {
-        if let Some(&cached) = self.has_core_tables.get() {
-            return Ok(cached);
-        }
-        let present = store_has_core_tables(self.graph)?;
-        Ok(*self.has_core_tables.get_or_init(|| present))
-    }
-
-    fn has_fts(&self) -> T3Result<bool> {
-        if let Some(&cached) = self.has_fts.get() {
-            return Ok(cached);
-        }
-        let present = has_table(&self.graph.conn, "cg_symbols_fts")?;
-        Ok(*self.has_fts.get_or_init(|| present))
+        Ok(self.graph.has_core_tables())
     }
 
     fn rebindings(&self) -> T3Result<&InheritedRebindings> {
@@ -885,7 +870,7 @@ impl ContextAdapter for StoreContextSession<'_> {
         if !self.has_core_tables()? {
             return Ok(Vec::new());
         }
-        if !self.has_fts()? {
+        if !self.graph.has_fts() {
             return legacy_search(self.graph, self.rebindings()?, query, lang, kind, limit);
         }
         self.graph
@@ -962,14 +947,14 @@ impl ContextAdapter for StoreContextSession<'_> {
         if !self.has_core_tables()? {
             return Ok(ProjectSkeleton::default());
         }
-        if !has_table(&self.graph.conn, "cg_module_deps")? {
+        if !self.graph.has_module_deps() {
             return legacy_skeleton(self.graph, max_modules, max_hubs);
         }
         RustGraph::project_skeleton(self.graph, max_modules, max_hubs)
     }
 
     fn cycles(&self) -> T3Result<Vec<ModuleCycle>> {
-        if !has_table(&self.graph.conn, "cg_module_deps")? {
+        if !self.graph.has_module_deps() {
             return Ok(Vec::new());
         }
         RustGraph::detect_cycles(self.graph)
@@ -989,7 +974,7 @@ impl ContextAdapter for StoreContextSession<'_> {
                 ..RustGraphStatus::default()
             });
         }
-        if !has_table(&self.graph.conn, "cg_module_deps")? {
+        if !self.graph.has_module_deps() {
             return legacy_status(self.graph);
         }
         RustGraph::status(self.graph)
@@ -1021,6 +1006,7 @@ impl ContextAdapter for StoreContextSession<'_> {
             &ids,
             wt,
             self.graph.has_qualifier(),
+            self.graph.has_scope_rel(),
             self.rebindings()?,
         )?;
         let mut hits: Vec<SymbolHit> = ids.iter().filter_map(|id| hydrated.remove(id)).collect();
@@ -1056,7 +1042,7 @@ impl ContextAdapter for StoreContextSession<'_> {
     }
 
     fn module_dependencies(&self) -> T3Result<Vec<(String, String, u32)>> {
-        if !has_table(&self.graph.conn, "cg_module_deps")? {
+        if !self.graph.has_module_deps() {
             return Ok(Vec::new());
         }
         let scope_id = self.graph.storage_wt();
@@ -1082,7 +1068,7 @@ impl ContextAdapter for StoreContextSession<'_> {
     }
 
     fn has_module_deps_table(&self) -> T3Result<bool> {
-        has_table(&self.graph.conn, "cg_module_deps")
+        Ok(self.graph.has_module_deps())
     }
 
     fn exported_symbols_by_module(&self) -> T3Result<BTreeMap<String, BTreeSet<String>>> {

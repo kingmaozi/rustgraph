@@ -642,6 +642,22 @@ fn inspect_sidecar(path: &Path, label: &str) -> T3Result<Option<std::fs::Metadat
 /// writes, zero DDL, zero sidecar creation, and full SQLite `SHARED` locking (never
 /// `immutable=1`, so concurrent writer commits remain ACID-consistent).
 pub fn open_readonly_offline(db_path: &Path) -> T3Result<Connection> {
+    let conn = open_readonly_offline_raw(db_path)?;
+    let _schema_version: i64 = conn
+        .query_row("PRAGMA schema_version;", [], |r| r.get(0))
+        .map_err(sqlite_err)?;
+    Ok(conn)
+}
+
+pub(crate) fn open_readonly_offline_raw(db_path: &Path) -> T3Result<Connection> {
+    use std::io::{ErrorKind, Read};
+    // Reject unsafe paths before inspecting any sibling of the database.
+    let file = match t3_core::open_regular_file_nofollow_fast(db_path) {
+        Ok(file) => Some(file),
+        // Preserve SQLite's error variant for a missing database.
+        Err(T3Error::Io(e)) if e.kind() == ErrorKind::NotFound => None,
+        Err(e) => return Err(e),
+    };
     let wal_meta = inspect_sidecar(&sidecar_path(db_path, "-wal"), "-wal")?;
     let shm_meta = inspect_sidecar(&sidecar_path(db_path, "-shm"), "-shm")?;
     let _journal_meta = inspect_sidecar(&sidecar_path(db_path, "-journal"), "-journal")?;
@@ -656,34 +672,28 @@ pub fn open_readonly_offline(db_path: &Path) -> T3Result<Connection> {
     }
 
     // A cleanly closed WAL database can have no sidecars at all.
-    use std::io::{ErrorKind, Read};
-    let parent = db_path
-        .parent()
-        .filter(|p| !p.as_os_str().is_empty())
-        .unwrap_or(Path::new("."));
-    let name = db_path
-        .file_name()
-        .ok_or_else(|| T3Error::Sqlite("missing database filename".into()))?;
-    let guard = t3_core::SafePathGuard::open_existing_dir_no_follow(parent)?;
-    let mut file = guard.open_regular_nofollow(name)?;
-    let mut header = [0; 20];
-    let mut n = 0;
-    while n < header.len() {
-        match file.read(&mut header[n..]) {
-            Ok(0) => break,
-            Ok(count) => n += count,
-            Err(e) if e.kind() == ErrorKind::Interrupted => continue,
-            Err(e) => return Err(e.into()),
+    let valid_header = if let Some(mut file) = file {
+        let mut header = [0; 20];
+        let mut n = 0;
+        while n < header.len() {
+            match file.read(&mut header[n..]) {
+                Ok(0) => break,
+                Ok(count) => n += count,
+                Err(e) if e.kind() == ErrorKind::Interrupted => continue,
+                Err(e) => return Err(e.into()),
+            }
         }
-    }
-    drop(file);
-    if n == header.len() && header.starts_with(b"SQLite format 3\0") && header[18..20].contains(&2)
-    {
-        return Err(T3Error::Sqlite(
-            "WAL database refused: read-only access requires DELETE journal mode".into(),
-        ));
-    }
-
+        drop(file);
+        let sqlite = n == header.len() && header.starts_with(b"SQLite format 3\0");
+        if sqlite && header[18..20].contains(&2) {
+            return Err(T3Error::Sqlite(
+                "WAL database refused: read-only access requires DELETE journal mode".into(),
+            ));
+        }
+        sqlite
+    } else {
+        false
+    };
     ensure_strict_ro_vfs_registered()?;
     let uri = encode_sqlite_uri_with_query(db_path, "mode=ro&readonly_shm=1");
     let flags = OpenFlags::SQLITE_OPEN_READ_ONLY
@@ -694,13 +704,16 @@ pub fn open_readonly_offline(db_path: &Path) -> T3Result<Connection> {
     conn.execute_batch(
         "PRAGMA query_only = ON;
          PRAGMA temp_store = MEMORY;
-         PRAGMA cache_size = -64000;
-         PRAGMA busy_timeout = 500;",
+         PRAGMA cache_size = -64000;",
     )
     .map_err(sqlite_err)?;
-    let _schema_version: i64 = conn
-        .query_row("PRAGMA schema_version;", [], |r| r.get(0))
+    conn.busy_timeout(std::time::Duration::from_millis(500))
         .map_err(sqlite_err)?;
+    if !valid_header {
+        let _: i64 = conn
+            .query_row("PRAGMA schema_version;", [], |r| r.get(0))
+            .map_err(sqlite_err)?;
+    }
     Ok(conn)
 }
 

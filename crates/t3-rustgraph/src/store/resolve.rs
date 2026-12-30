@@ -69,6 +69,7 @@ fn prefer_definitions(candidates: &mut Vec<&Symbol>) {
 }
 #[derive(Default)]
 struct Index {
+    rust_crates: HashMap<String, String>,
     files: HashSet<String>,
     symbols: HashMap<String, Vec<Symbol>>,
     imports: HashMap<String, Vec<Binding>>,
@@ -155,7 +156,10 @@ impl Index {
         manifest: &ManifestIndex,
         local: Option<&HashSet<String>>,
     ) -> T3Result<Self> {
-        let mut index = Self::default();
+        let mut index = Self {
+            rust_crates: manifest.rust_crates().clone(),
+            ..Self::default()
+        };
         let scope = VisibleScope::new(wt);
         let mut stmt = tx
             .prepare(&format!(
@@ -227,7 +231,7 @@ impl Index {
                 && let Some(path) = text_field(row, 1)?.strip_prefix("mod:")
                 && let Some(child) = relative(parent, path)
             {
-                let stem = join(rust_module_dir(parent), text_field(row, 2)?);
+                let stem = join(index.module_dir(parent), text_field(row, 2)?);
                 index
                     .rust_children
                     .entry(stem)
@@ -269,7 +273,7 @@ impl Index {
             let scope = text_field(r, 4)?.to_owned();
             let (mut files, mut original) = index.targets(&src, name, &scope);
             let family = lang_family(&src);
-            if (files.is_empty() || family == LangFamily::Go)
+            if ((files.is_empty() && family != LangFamily::Rust) || family == LangFamily::Go)
                 && let Some(path) = manifest.resolve(&src, &scope, family, &index.files)
             {
                 if family == LangFamily::Go {
@@ -283,6 +287,9 @@ impl Index {
                 } else {
                     files = vec![path];
                 }
+            }
+            if family == LangFamily::Go && !is_test_rel_path(&src) {
+                files.retain(|file| !is_test_rel_path(file));
             }
             index.imports.entry(src).or_default().push(Binding {
                 id: r.get(0).map_err(sqlite_err)?,
@@ -341,174 +348,169 @@ impl Index {
         }
         Ok(index)
     }
+    fn crate_entry(&self, file: &str) -> Option<&str> {
+        self.rust_crates
+            .values()
+            .map(String::as_str)
+            .filter(|entry| {
+                let base = dir(entry);
+                base.is_empty() || file.strip_prefix(base).is_some_and(|p| p.starts_with('/'))
+            })
+            .max_by_key(|entry| dir(entry).len())
+    }
+    fn crate_root_for(&self, file: &str) -> Option<String> {
+        self.crate_entry(file)
+            .map(|p| dir(p).to_owned())
+            .or_else(|| rust_crate_root(file))
+    }
+    fn module_dir<'a>(&self, file: &'a str) -> &'a str {
+        if self.rust_crates.values().any(|p| p == file) {
+            dir(file)
+        } else {
+            rust_module_dir(file)
+        }
+    }
+    fn module_file(&self, stem: &str) -> Option<String> {
+        if let Some(child) = self.rust_children.get(stem) {
+            return child.clone().filter(|p| self.files.contains(p));
+        }
+        [
+            format!("{stem}.rs"),
+            join(stem, "mod.rs"),
+            join(stem, "lib.rs"),
+            join(stem, "main.rs"),
+        ]
+        .into_iter()
+        .find(|p| self.files.contains(p))
+    }
+    // A path attribute changes the directory used for all subsequent segments.
+    fn rust_descend(
+        &self,
+        base: &str,
+        entry: Option<&str>,
+        parts: &[&str],
+        decl: bool,
+    ) -> Option<(String, String)> {
+        let mut base = base.to_owned();
+        let mut file = entry.map(str::to_owned);
+        for (idx, part) in parts.iter().enumerate() {
+            let stem = join(&base, part);
+            if let Some(child) = self.module_file(&stem) {
+                base = self.module_dir(&child).to_owned();
+                file = Some(child);
+            } else if self.rust_children.contains_key(&stem) {
+                return None;
+            } else if !decl && idx + 1 == parts.len() {
+                return Some((file?, (*part).to_owned()));
+            } else {
+                base = stem;
+                file = None;
+            }
+        }
+        Some((file?, "*".to_owned()))
+    }
     fn rust_target(&self, src: &str, name: &str, decl: bool) -> (Option<String>, String) {
-        let mut parts: Vec<_> = name.split("::").collect();
-        let mut src = src;
-        let mut stepped_parent = false;
-        while parts.first() == Some(&"super")
-            && let Some(parent) = self.rust_parents.get(src)
-        {
-            let Some(parent) = parent else {
-                return (None, String::new());
+        let segments = name.split("::").collect::<Vec<_>>();
+        let mut parts = segments.as_slice();
+        let missing = || (None, name.rsplit("::").next().unwrap_or("").to_owned());
+        let mut cur = src.to_owned();
+        while parts.first() == Some(&"super") {
+            let parent = if let Some(explicit) = self.rust_parents.get(&cur) {
+                explicit.clone()
+            } else {
+                let base = dir(self.module_dir(&cur));
+                self.crate_entry(&cur)
+                    .filter(|p| dir(p) == base && *p != cur && self.files.contains(*p))
+                    .map(str::to_owned)
+                    .or_else(|| self.module_file(base))
+                    // Partial source trees can omit the parent module file.
+                    .or_else(|| Some(join(base, "mod.rs")))
             };
-            parts.remove(0);
-            src = parent;
-            stepped_parent = true;
+            let Some(parent) = parent else {
+                return missing();
+            };
+            cur = parent;
+            parts = &parts[1..];
         }
-        if stepped_parent {
-            if parts.is_empty() || parts == ["*"] {
-                return (Some(src.to_owned()), "*".to_owned());
-            }
-            // Continue from the declared parent as a relative module, even
-            // when its physical directory also contains the crate root.
-            parts.insert(0, "self");
+        let relative = cur != src || parts.first() == Some(&"self");
+        if parts.first() == Some(&"self") {
+            parts = &parts[1..];
         }
-        let root = rust_crate_root(src).map_or_else(
-            || {
-                src.rsplit_once("/src/").map_or_else(
-                    || {
-                        if src.starts_with("src/") {
-                            "src".to_owned()
-                        } else {
-                            String::new()
-                        }
-                    },
-                    |(p, _)| format!("{p}/src"),
-                )
-            },
-            |p| format!("{p}src"),
-        );
-        let mut base = dir(src).to_owned();
-        if !decl && !matches!(parts.first(), Some(&"crate" | &"self" | &"super")) && base != root {
-            let stem = join(&base, &name.replace("::", "/"));
-            for (candidate, item) in [
-                (stem.as_str(), "*"),
-                (dir(&stem), parts.last().copied().unwrap_or("*")),
-            ] {
-                if candidate == base {
-                    continue;
-                }
-                for path in [
-                    format!("{candidate}.rs"),
-                    format!("{candidate}/mod.rs"),
-                    format!("{candidate}/lib.rs"),
-                ] {
-                    if self.files.contains(&path) {
-                        return (Some(path), item.to_owned());
-                    }
-                }
-            }
-        }
-        if decl
-            && !matches!(
-                src.rsplit('/').next(),
-                Some("lib.rs" | "main.rs" | "mod.rs")
+        let local = self.module_dir(&cur);
+        let entry = self.crate_entry(&cur);
+        let root = entry.map(dir).unwrap_or_else(|| {
+            cur.rsplit_once("/src/").map_or_else(
+                || if cur.starts_with("src/") { "src" } else { "" },
+                |(p, _)| &cur[..p.len() + 4],
             )
-        {
-            let stem = join(src.trim_end_matches(".rs"), name);
-            if let Some(file) = [format!("{stem}.rs"), format!("{stem}/mod.rs")]
-                .into_iter()
-                .find(|p| self.files.contains(p))
+        });
+        if relative || decl || (local != root && parts.first() != Some(&"crate")) {
+            if let Some((file, item)) = self.rust_descend(
+                local,
+                (relative && self.files.contains(&cur)).then_some(cur.as_str()),
+                parts,
+                decl,
+            ) {
+                return (Some(file), item);
+            }
+            if relative {
+                return missing();
+            }
+            if dir(&cur) != root
+                && dir(&cur) != local
+                && let Some((file, item)) = self.rust_descend(dir(&cur), None, parts, decl)
             {
-                return (Some(file), "*".to_owned());
+                return (Some(file), item);
             }
         }
-        if !decl {
-            match parts.first().copied() {
-                Some("crate") => {
-                    parts.remove(0);
-                    base = root;
-                }
-                Some("super" | "self") => {
-                    base = rust_module_dir(src).to_owned();
-                    while let Some("self" | "super") = parts.first().copied() {
-                        if parts.remove(0) == "super" {
-                            stepped_parent = false;
-                            base = dir(&base).to_owned();
-                        }
-                    }
-                }
-                Some(first) => {
-                    let krate = first.replace('_', "-");
-                    if let Some(path) = ["rust/crates", "crates"]
-                        .iter()
-                        .map(|d| format!("{d}/{krate}/src"))
-                        .find(|d| {
-                            self.files.contains(&format!("{d}/lib.rs"))
-                                || self.files.contains(&format!("{d}/main.rs"))
-                        })
-                    {
-                        base = path;
-                        parts.remove(0);
-                    } else {
-                        base = root;
-                    }
-                }
-                None => {}
+        let first = parts.first().copied().unwrap_or("");
+        let mut base = root.to_owned();
+        let mut start = None;
+        if !decl && first == "crate" {
+            parts = &parts[1..];
+            start = entry
+                .filter(|p| self.files.contains(*p))
+                .map(str::to_owned)
+                .or_else(|| self.module_file(root));
+        } else if !decl && let Some(external) = self.rust_crates.get(&first.replace('-', "_")) {
+            if !self.files.contains(external) {
+                return missing();
             }
+            parts = &parts[1..];
+            base = dir(external).to_owned();
+            start = Some(external.clone());
+        } else if !decl
+            && let Some(path) = ["rust/crates", "crates"]
+                .into_iter()
+                .map(|d| format!("{d}/{}/src", first.replace('_', "-")))
+                .find(|d| {
+                    self.files.contains(&join(d, "lib.rs"))
+                        || self.files.contains(&join(d, "main.rs"))
+                })
+        {
+            parts = &parts[1..];
+            start = self.module_file(&path);
+            base = path;
         }
-        let mut bases = vec![base];
-        if name.starts_with("crate::") && !src.split('/').any(|part| part == "src") {
+        if let Some((file, item)) = self.rust_descend(&base, start.as_deref(), parts, decl) {
+            return (Some(file), item);
+        }
+        if first == "crate" && root.is_empty() {
             let mut ancestor = dir(src);
             while !ancestor.is_empty() {
-                bases.push(ancestor.to_owned());
-                if self.files.contains(&join(ancestor, "lib.rs"))
-                    || self.files.contains(&join(ancestor, "main.rs"))
+                let parent = self.module_file(ancestor);
+                if let Some((file, item)) =
+                    self.rust_descend(ancestor, parent.as_deref(), parts, false)
                 {
-                    break;
+                    return (Some(file), item);
                 }
-                if !self.files.contains(&join(ancestor, "mod.rs"))
-                    && !self.files.contains(&format!("{ancestor}.rs"))
-                {
+                if parent.is_none() {
                     break;
                 }
                 ancestor = dir(ancestor);
             }
         }
-        let last = parts.last().copied().unwrap_or("*");
-        for base in bases {
-            for skip in 0..=usize::from(!parts.is_empty() && !decl) {
-                let fields = &parts[..parts.len() - skip];
-                if fields.is_empty()
-                    && !name.starts_with("crate::")
-                    && !name.starts_with("super::")
-                    && !name.starts_with("self::")
-                    && parts.len() == name.split("::").count()
-                {
-                    continue;
-                }
-                if fields.is_empty() && stepped_parent {
-                    return (Some(src.to_owned()), last.to_owned());
-                }
-                let stem = join(&base, &fields.join("/"));
-                if !fields.is_empty()
-                    && let Some(child) = self.rust_children.get(&stem)
-                {
-                    return (
-                        child.clone().filter(|p| self.files.contains(p)),
-                        if skip == 0 { "*" } else { last }.to_owned(),
-                    );
-                }
-                let paths = if fields.is_empty() {
-                    vec![
-                        join(&stem, "lib.rs"),
-                        join(&stem, "mod.rs"),
-                        join(&stem, "main.rs"),
-                        format!("{stem}.rs"),
-                    ]
-                } else {
-                    vec![
-                        format!("{stem}.rs"),
-                        format!("{stem}/mod.rs"),
-                        format!("{stem}/lib.rs"),
-                    ]
-                };
-                if let Some(path) = paths.into_iter().find(|p| self.files.contains(p)) {
-                    return (Some(path), if skip == 0 { "*" } else { last }.to_owned());
-                }
-            }
-        }
-        (None, last.to_owned())
+        missing()
     }
     fn targets(&self, src: &str, name: &str, scope: &str) -> (Vec<String>, String) {
         let name = name.strip_prefix("export:").unwrap_or(name);
@@ -810,7 +812,8 @@ impl Index {
             if ty.is_empty() || ty.starts_with('(') {
                 return None;
             }
-            let owner = self.pick(&current.file, "type_ref", ty, "")?;
+            let qual = ty.rsplit_once('.').map_or("", |p| p.0);
+            let owner = self.pick(&current.file, "type_ref", ty, qual)?;
             return self.method(owner, tail, ResolutionEvidence::TypeFactChain);
         }
         None
@@ -827,7 +830,7 @@ impl Index {
                 return None;
             };
             let next = self.pick(&ty.file, "type_ref", target, "")?;
-            if rust_crate_root(&ty.file) != rust_crate_root(&next.file) {
+            if self.crate_root_for(&ty.file) != self.crate_root_for(&next.file) {
                 return None;
             }
             ty = next;
@@ -855,7 +858,7 @@ impl Index {
             })
             .collect::<Vec<_>>();
         if family == LangFamily::Rust {
-            candidates.retain(|m| rust_crate_root(&m.file) == rust_crate_root(&owner.file));
+            candidates.retain(|m| self.crate_root_for(&m.file) == self.crate_root_for(&owner.file));
             // Several modules can define an identically named type. Prefer
             // its own impl only if the owner is itself duplicated.
             if candidates.len() > 1
@@ -863,13 +866,20 @@ impl Index {
                     .named(&owner.name)
                     .filter(|s| {
                         s.kind == owner.kind
-                            && rust_crate_root(&s.file) == rust_crate_root(&owner.file)
+                            && self.crate_root_for(&s.file) == self.crate_root_for(&owner.file)
                     })
                     .nth(1)
                     .is_some()
             {
                 candidates.retain(|m| m.file == owner.file);
             }
+            return unique(candidates.into_iter());
+        }
+        if family == LangFamily::Go {
+            candidates.retain(|m| {
+                dir(&m.file) == dir(&owner.file)
+                    && (is_test_rel_path(&owner.file) || !is_test_rel_path(&m.file))
+            });
             return unique(candidates.into_iter());
         }
         if candidates.len() > 1
@@ -900,11 +910,11 @@ impl Index {
             let result = self.factory_owner(src, factory, tail);
             if result.is_some()
                 || factory.contains(['#', '>'])
-                || (lang_family(src) == LangFamily::Rust
+                || (matches!(lang_family(src), LangFamily::Rust | LangFamily::Go)
                     && self
                         .factory_call(src, factory)
                         .is_some_and(|s| s.result.is_some()))
-                || matches!(lang_family(src), LangFamily::JsTs)
+                || matches!(lang_family(src), LangFamily::JsTs | LangFamily::Python)
             {
                 return result;
             }
@@ -968,6 +978,35 @@ impl Index {
             );
         }
         if lang == LangFamily::Rust && !scope.is_empty() && matches!(kind, "calls" | "type_ref") {
+            // An explicit module binding takes precedence over a coincidentally
+            // named source file. Do not retry a missing member in another crate.
+            let (alias, rest) = scope.split_once("::").unwrap_or((scope, ""));
+            let mut modules = self
+                .imports
+                .get(src)
+                .into_iter()
+                .flatten()
+                .filter(|b| b.local == alias && b.original == "*");
+            if let Some(binding) = modules.next() {
+                if modules.next().is_some() {
+                    return None;
+                }
+                let file = unique(binding.files.iter())?;
+                if rest.is_empty() {
+                    return unique(self.exported(file, tail, kind).into_iter());
+                }
+                let parts = rest.split("::").collect::<Vec<_>>();
+                let (target, item) =
+                    self.rust_descend(self.module_dir(file), Some(file), &parts, false)?;
+                if item == "*" {
+                    return unique(self.exported(&target, tail, kind).into_iter());
+                }
+                if kind == "type_ref" {
+                    return unique(self.exported(&target, &item, kind).into_iter());
+                }
+                let owner = unique(self.exported(&target, &item, "type_ref").into_iter())?;
+                return self.method(owner, tail, ResolutionEvidence::ExplicitImport);
+            }
             let full = if kind == "calls" {
                 format!("{scope}::{tail}")
             } else {
@@ -1103,6 +1142,12 @@ impl Index {
         }
         let tail = member_name(name);
         let bindings = self.imports.get(src).map_or(&[][..], Vec::as_slice);
+        if lang_family(src) == LangFamily::JsTs
+            && let Some((namespace, ty)) = qual.split_once('.')
+        {
+            let owner = self.pick(src, "type_ref", &format!("{namespace}.{ty}"), namespace)?;
+            return self.method(owner, tail, ResolutionEvidence::ExplicitImport);
+        }
         let key = if qual.is_empty() { tail } else { qual };
         let mut evidence = ResolutionEvidence::None;
         let mut found = HashMap::new();
@@ -1201,10 +1246,17 @@ impl Index {
         let mut candidates: Vec<_> = self
             .named(tail)
             .filter(|s| {
-                (!qualified || s.qualified == name)
-                    && !(qualified
+                (lang != LangFamily::Go
+                    || (dir(&s.file) == dir(src)
+                        && s.qualified == name
+                        && (is_test_rel_path(src) || !is_test_rel_path(&s.file))))
+                    && (lang != LangFamily::Python
+                        || (kind != "type_ref" && !qualified)
+                        || s.file == src)
+                    && (!qualified || s.qualified == name)
+                    && !((qualified || !self.rust_crates.is_empty())
                         && lang == LangFamily::Rust
-                        && rust_crate_root(src) != rust_crate_root(&s.file))
+                        && self.crate_root_for(src) != self.crate_root_for(&s.file))
                     && accepts(kind, &s.kind)
                     && lang_family(&s.file) == lang
                     && (!exclude_tests || !is_test_rel_path(&s.file))
@@ -1321,7 +1373,6 @@ impl Index {
             .iter()
             .filter(|p| p.ends_with(".go"))
             .map(|p| dir(p))
-            .filter(|d| !d.is_empty())
             .collect();
         // A newly introduced or removed suffix collision can be absent
         // from both old_file and files. Group dirty paths once per sync.
@@ -1336,6 +1387,14 @@ impl Index {
             }
         }
         let mut affected = dirty.clone();
+        if !dirty_go_dirs.is_empty() {
+            affected.extend(
+                self.files
+                    .iter()
+                    .filter(|p| p.ends_with(".go") && dirty_go_dirs.contains(dir(p)))
+                    .cloned(),
+            );
+        }
         for (src, bindings) in &self.imports {
             let is_go_src = src.ends_with(".go");
             let family = lang_family(src);
@@ -1703,9 +1762,39 @@ impl Index {
 
 // Qualified Rust references can bypass imports entirely. A re-export-only
 // module can change their binding without changing any definition names.
-fn dirty_rust_modules(dirty: &HashSet<String>) -> HashSet<String> {
+fn dirty_rust_modules(
+    index: &Index,
+    dirty: &HashSet<String>,
+    affected: &HashSet<String>,
+) -> HashSet<String> {
     let mut modules = HashSet::new();
-    for stem in dirty.iter().filter_map(|path| path.strip_suffix(".rs")) {
+    let relevant = |path: &String| {
+        dirty.contains(path)
+            || (affected.contains(path)
+                && index
+                    .imports
+                    .get(path)
+                    .is_some_and(|bs| bs.iter().any(|b| b.reexport)))
+    };
+    // A qualified call can start at the package name even if the entry
+    // only declares modules, without re-exporting any of their members.
+    for (name, entry) in &index.rust_crates {
+        if affected.contains(entry) {
+            modules.insert(name.replace('-', "_"));
+        }
+    }
+    let logical = index.rust_children.iter().filter_map(|(stem, child)| {
+        child
+            .as_ref()
+            .filter(|p| relevant(p))
+            .map(|_| stem.as_str())
+    });
+    for stem in affected
+        .iter()
+        .filter(|p| relevant(p))
+        .filter_map(|path| path.strip_suffix(".rs"))
+        .chain(logical)
+    {
         let (prefix, path) = stem
             .rsplit_once("/src/")
             .unwrap_or(("", stem.strip_prefix("src/").unwrap_or(stem)));
@@ -1809,7 +1898,7 @@ pub(super) fn resolve_edges(
     let modules = if full || local {
         HashSet::new()
     } else {
-        dirty_rust_modules(dirty)
+        dirty_rust_modules(&index, dirty, &affected)
     };
 
     let module_edges = if modules.is_empty() {

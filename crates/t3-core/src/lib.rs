@@ -2,7 +2,7 @@
 mod guard;
 mod identity;
 pub mod ro_vfs;
-pub use guard::{FlockGuard, SafePathGuard};
+pub use guard::{FlockGuard, SafePathGuard, open_regular_file_nofollow_fast};
 pub use identity::{VerifiedProjectIdentity, WorktreeContext};
 use sha2::{Digest, Sha256};
 use std::{fmt, io, path::PathBuf};
