@@ -1,0 +1,232 @@
+//! Offline centrality over the visible scope. Symbol order fixes label tie breaks.
+use super::*;
+
+pub(super) fn compute_and_store_pagerank(
+    tx: &Connection,
+    wt: &str,
+    now: i64,
+    full: bool,
+) -> T3Result<()> {
+    let scope = VisibleScope::new(wt);
+    let mut symbols = tx
+        .prepare(&format!(
+            "SELECT id FROM cg_symbols WHERE {} ORDER BY id",
+            scope.symbol_visible("cg_symbols", 1)
+        ))
+        .map_err(sqlite_err)?;
+    let ids = symbols
+        .query_map([wt], |r| r.get::<_, String>(0))
+        .map_err(sqlite_err)?
+        .collect::<rusqlite::Result<Vec<_>>>()
+        .map_err(sqlite_err)?;
+    let mut index: HashMap<&str, u32> = ids
+        .iter()
+        .zip(0u32..)
+        .map(|(id, i)| (id.as_str(), i))
+        .collect();
+    // Inherited calls into an overridden file follow the same qualified symbol
+    // and kind as the skeleton query. Tombstones have no replacement.
+    let aliases = InheritedRebindings::load(tx, wt)?;
+    for (base, target) in &aliases.base_to_overlay {
+        if let Some(&i) = index.get(target.as_str()) {
+            index.insert(base, i);
+        }
+    }
+    let nodes = ids
+        .iter()
+        .fold(FNV_OFFSET, |hash, id| feed(hash, id.as_bytes()));
+    let (mut xor, mut sum, mut count) = (0u64, 0u64, 0u64);
+    let mut fan_in = vec![0u32; ids.len()];
+    let mut links = vec![Vec::new(); ids.len()];
+    // Base edges dominate a typical database. Read them in row order to avoid
+    // random table lookups for every destination in the partial index.
+    let scan = if wt.is_empty() { "NOT INDEXED" } else { "" };
+    let mut edges = tx
+        .prepare(&format!(
+            "SELECT src_symbol_id,dst_symbol_id,edge_kind FROM cg_edges {scan}
+         WHERE dst_symbol_id IS NOT NULL AND {}",
+            scope.edge_visible("cg_edges", 1)
+        ))
+        .map_err(sqlite_err)?;
+    let mut rows = edges.query([wt]).map_err(sqlite_err)?;
+    while let Some(row) = rows.next().map_err(sqlite_err)? {
+        let (src, dst, kind) = (
+            text_field(row, 0)?,
+            text_field(row, 1)?,
+            text_field(row, 2)?,
+        );
+        let target = index.get(dst).copied();
+        // Include overlay rebinding. Sum and count retain duplicate edges
+        // even when pairs cancel in XOR, independent of SQLite scan order.
+        let hash = [src, dst, kind]
+            .iter()
+            .fold(FNV_OFFSET, |h, s| feed(h, s.as_bytes()));
+        let h = splitmix64(feed(hash, &target.unwrap_or(u32::MAX).to_le_bytes()));
+        xor ^= h;
+        sum = sum.wrapping_add(h);
+        count += 1;
+        if let Some(dst) = target {
+            fan_in[dst as usize] += 1;
+            if kind != "imports"
+                && let Some(&src) = index.get(src)
+            {
+                links[src as usize].push(dst);
+            }
+        }
+    }
+    let key = scope_key("pagerank_graph_hash", wt);
+    let fingerprint = format!(
+        "{:016x}{:016x}",
+        xor ^ splitmix64(nodes),
+        sum.wrapping_add(splitmix64(count))
+    );
+    if !full
+        && version_matches(tx, &scope_key("pagerank_version", wt), PAGERANK_VERSION)?
+        && version_matches(tx, &key, &fingerprint)?
+    {
+        return Ok(());
+    }
+    set_meta(tx, &key, &fingerprint)?;
+    let ranks = pagerank(&links);
+    let labels = communities(links);
+    let mut previous = Vec::new();
+    let mut stale = Vec::new();
+    if full {
+        tx.execute("DELETE FROM cg_pagerank WHERE worktree_id=?1", [wt])
+            .map_err(sqlite_err)?;
+    } else {
+        previous.resize(ids.len(), None);
+        let mut stmt = tx
+            .prepare(
+                "SELECT symbol_id,rank,fan_in,community_id FROM cg_pagerank WHERE worktree_id=?1",
+            )
+            .map_err(sqlite_err)?;
+        let mut rows = stmt.query([wt]).map_err(sqlite_err)?;
+        while let Some(row) = rows.next().map_err(sqlite_err)? {
+            let key = text_field(row, 0)?;
+            // Only real IDs belong to this rank table. Overlay aliases are lookup-only.
+            if let Some(&i) = index.get(key)
+                && ids[i as usize] == key
+            {
+                previous[i as usize] = Some((
+                    row.get::<_, f64>(1).map_err(sqlite_err)?,
+                    row.get::<_, u32>(2).map_err(sqlite_err)?,
+                    row.get::<_, i64>(3).map_err(sqlite_err)?,
+                ));
+            } else {
+                stale.push(key.to_owned());
+            }
+        }
+    }
+    let mut insert=tx.prepare("INSERT OR REPLACE INTO cg_pagerank(worktree_id,symbol_id,rank,community_id,computed_at_ms,fan_in) VALUES (?1,?2,?3,?4,?5,?6)").map_err(sqlite_err)?;
+    for (i, id) in ids.iter().enumerate() {
+        // Persist the representative's stable identity, not its position in the
+        // sorted node vector (one insertion would renumber unrelated communities).
+        let community = i64::from_str_radix(ids[labels[i] as usize].get(..15).unwrap_or(""), 16)
+            .unwrap_or(i64::from(labels[i]));
+        if let Some(Some((rank, count, label))) = previous.get(i).copied()
+            && (rank - ranks[i]).abs() <= 1e-6
+            && count == fan_in[i]
+            && label == community
+        {
+            continue;
+        }
+        insert
+            .execute(params![wt, id, ranks[i], community, now, fan_in[i]])
+            .map_err(sqlite_err)?;
+    }
+    let mut delete = tx
+        .prepare("DELETE FROM cg_pagerank WHERE worktree_id=?1 AND symbol_id=?2")
+        .map_err(sqlite_err)?;
+    for id in stale {
+        delete.execute(params![wt, id]).map_err(sqlite_err)?;
+    }
+    Ok(())
+}
+
+const FNV_OFFSET: u64 = 0xcbf29ce484222325;
+
+fn feed(hash: u64, bytes: &[u8]) -> u64 {
+    bytes
+        .iter()
+        .copied()
+        .chain([0xff])
+        .fold(hash, |h, b| (h ^ u64::from(b)).wrapping_mul(0x100000001b3))
+}
+
+fn splitmix64(mut x: u64) -> u64 {
+    x = x.wrapping_add(0x9e3779b97f4a7c15);
+    x = (x ^ (x >> 30)).wrapping_mul(0xbf58476d1ce4e5b9);
+    x = (x ^ (x >> 27)).wrapping_mul(0x94d049bb133111eb);
+    x ^ (x >> 31)
+}
+
+fn pagerank(links: &[Vec<u32>]) -> Vec<f64> {
+    let n = links.len();
+    if n == 0 {
+        return Vec::new();
+    }
+    let mut rank = vec![1.0 / n as f64; n];
+    let mut next = vec![0.0; n];
+    for _ in 0..30 {
+        let dangling: f64 = links
+            .iter()
+            .zip(&rank)
+            .filter(|(out, _)| out.is_empty())
+            .map(|(_, r)| r)
+            .sum();
+        next.fill((0.15 + 0.85 * dangling) / n as f64);
+        for (out, r) in links.iter().zip(&rank) {
+            if !out.is_empty() {
+                let share = 0.85 * r / out.len() as f64;
+                for &dst in out {
+                    next[dst as usize] += share;
+                }
+            }
+        }
+        let error: f64 = next.iter().zip(&rank).map(|(a, b)| (a - b).abs()).sum();
+        std::mem::swap(&mut rank, &mut next);
+        if error < 1e-6 {
+            break;
+        }
+    }
+    rank
+}
+
+fn communities(mut links: Vec<Vec<u32>>) -> Vec<u32> {
+    let n = links.len();
+    let degrees: Vec<_> = links.iter().map(Vec::len).collect();
+    let mut labels: Vec<_> = (0u32..).take(n).collect();
+    for (src, &degree) in degrees.iter().enumerate() {
+        for j in 0..degree {
+            let dst = links[src][j] as usize;
+            links[dst].push(labels[src]);
+        }
+    }
+    let mut votes = vec![0usize; n];
+    for _ in 0..10 {
+        let mut changed = false;
+        for (i, neighbors) in links.iter().enumerate() {
+            let mut winner = labels[i];
+            let mut best = 0;
+            for &neighbor in neighbors {
+                let label = labels[neighbor as usize];
+                let count = &mut votes[label as usize];
+                *count += 1;
+                if *count > best || (*count == best && label < winner) {
+                    best = *count;
+                    winner = label;
+                }
+            }
+            for &neighbor in neighbors {
+                votes[labels[neighbor as usize] as usize] = 0;
+            }
+            changed |= labels[i] != winner;
+            labels[i] = winner;
+        }
+        if !changed {
+            break;
+        }
+    }
+    labels
+}

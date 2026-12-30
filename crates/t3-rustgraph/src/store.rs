@@ -1,0 +1,1997 @@
+//! Subproject- and worktree-isolated RustGraph storage and incremental Lazy Sync.
+
+use crate::census::IgnoreRules;
+use crate::census::{DiscoveredFile, module_bucket_for_path, read_git_head};
+use crate::extract::{TypeFact, extract_with_facts};
+use crate::manifest::ManifestIndex;
+use crate::schema::{
+    SCHEMA_VERSION, has_table, open_readonly_offline, open_rw, schema_version_opt, sqlite_err,
+};
+use crate::types::{Language, SyncReport};
+use rayon::prelude::*;
+use rusqlite::{Connection, params};
+use serde_json::json;
+use std::collections::{HashMap, HashSet};
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::time::{Instant, SystemTime, UNIX_EPOCH};
+use t3_core::{FlockGuard, SafePathGuard, T3Error, T3Result, VerifiedProjectIdentity, sha256_hex};
+
+/// Maximum bytes read from a single source file (matches [`crate::census::MAX_SOURCE_FILE_BYTES`]).
+const MAX_READ_BYTES: u64 = crate::census::MAX_SOURCE_FILE_BYTES;
+
+/// Writer lock within the active scope's _state directory.
+pub const LOCK_FILE_NAME: &str = "rustgraph.lock";
+
+/// Compatibility alias for the project-bound graph.
+pub type CodeGraph = RustGraph;
+
+fn scope_dir_name(identity: &VerifiedProjectIdentity) -> String {
+    let hash12: String = identity.scope_hash().chars().take(12).collect();
+    format!("{}-{hash12}", identity.canonical_slug())
+}
+
+/// Active storage directory for reads and writes.
+#[must_use]
+pub fn rustgraph_dir_for(hub_dir: &Path, identity: &VerifiedProjectIdentity) -> PathBuf {
+    hub_dir.join("rustgraph").join(scope_dir_name(identity))
+}
+
+/// Previous storage directory, for offline reads only.
+#[must_use]
+pub fn legacy_codegraph_dir_for(hub_dir: &Path, identity: &VerifiedProjectIdentity) -> PathBuf {
+    hub_dir.join("codegraph").join(scope_dir_name(identity))
+}
+
+/// Compatibility entry point for consumers of the active graph.
+#[must_use]
+pub fn codegraph_dir_for(hub_dir: &Path, identity: &VerifiedProjectIdentity) -> PathBuf {
+    rustgraph_dir_for(hub_dir, identity)
+}
+
+enum DbProbe {
+    Ready(PathBuf),
+    Missing,
+    Rejected,
+}
+
+fn probe_readonly_db(hub_dir: &Path, root_name: &str, scope_dir_name: &str) -> DbProbe {
+    let mut path = hub_dir.to_owned();
+    for (component, directory) in [
+        (root_name, true),
+        (scope_dir_name, true),
+        ("graph.sqlite", false),
+    ] {
+        path.push(component);
+        let meta = match fs::symlink_metadata(&path) {
+            Ok(meta) => meta,
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => return DbProbe::Missing,
+            Err(_) => return DbProbe::Rejected,
+        };
+        let expected_type = if directory {
+            meta.is_dir()
+        } else {
+            meta.is_file()
+        };
+        if meta.is_symlink() || !expected_type {
+            return DbProbe::Rejected;
+        }
+    }
+    DbProbe::Ready(path)
+}
+
+fn resolve_readonly_db_path(hub_dir: &Path, identity: &VerifiedProjectIdentity) -> Option<PathBuf> {
+    let scope = scope_dir_name(identity);
+    match probe_readonly_db(hub_dir, "rustgraph", &scope) {
+        DbProbe::Ready(db) => Some(db),
+        DbProbe::Rejected => None,
+        DbProbe::Missing => match probe_readonly_db(hub_dir, "codegraph", &scope) {
+            DbProbe::Ready(db) => Some(db),
+            DbProbe::Missing | DbProbe::Rejected => None,
+        },
+    }
+}
+
+/// Zero-write, symlink-safe fast probe for whether a readable graph database
+/// exists under `<hub_dir>/rustgraph/` or (on `NotFound` only) legacy
+/// `<hub_dir>/codegraph/`.
+/// Checks metadata only, without opening SQLite or validating the schema.
+#[must_use]
+pub fn has_readable_graph(hub_dir: &Path, identity: &VerifiedProjectIdentity) -> bool {
+    if identity.verify_unchanged().is_err() {
+        return false;
+    }
+    resolve_readonly_db_path(hub_dir, identity).is_some()
+}
+
+fn now_epoch_ms() -> i64 {
+    let ms = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |d| d.as_millis());
+    i64::try_from(ms).unwrap_or(i64::MAX)
+}
+
+struct ReadState {
+    active_worktree_id: String,
+    has_worktrees: bool,
+    has_hook_summary: bool,
+    has_qualifier: bool,
+    has_scope_rel: bool,
+    fts_external: bool,
+    fts_tokens_contentless: bool,
+    schema_cookie: i64,
+    data_cookie: i64,
+}
+
+fn cookie(conn: &Connection, pragma: &str) -> T3Result<i64> {
+    conn.prepare_cached(pragma)
+        .and_then(|mut q| q.query_row([], |r| r.get(0)))
+        .map_err(sqlite_err)
+}
+
+impl ReadState {
+    fn load(
+        conn: &Connection,
+        raw: &str,
+        read_only: bool,
+        data_cookie: i64,
+        schema_cookie: i64,
+    ) -> T3Result<Self> {
+        let (has_hook_summary, has_worktrees, fts_external, fts_tokens_contentless) = if read_only {
+            layout(conn)?
+        } else {
+            (true, true, true, true)
+        };
+        let (has_qualifier, has_scope_rel) = if read_only {
+            let cols = crate::schema::edge_columns(conn)?;
+            (
+                cols.iter().any(|c| c == "dst_qualifier"),
+                cols.iter().any(|c| c == "dst_scope_rel"),
+            )
+        } else {
+            (true, true)
+        };
+        let active_worktree_id = if has_worktrees && !raw.is_empty() {
+            storage_id(conn, raw)?
+        } else {
+            raw.to_owned()
+        };
+        Ok(Self {
+            active_worktree_id,
+            has_hook_summary,
+            has_worktrees,
+            fts_external,
+            fts_tokens_contentless,
+            has_qualifier,
+            has_scope_rel,
+            schema_cookie,
+            data_cookie,
+        })
+    }
+}
+
+/// Handle to a project-bound SQLite RustGraph (`graph.sqlite`).
+pub struct RustGraph {
+    read_state: std::cell::RefCell<ReadState>,
+    pub(crate) lock_busy: bool,
+    pub(crate) conn: Connection,
+    pub(crate) synced_changes: u64,
+    pub(crate) db_path: PathBuf,
+    pub(crate) canonical_slug: String,
+    scope_hash: String,
+    pub(crate) is_linked_worktree: bool,
+    pub(crate) public_worktree_id: String,
+    pub(crate) stale: bool,
+    pub(crate) read_only: bool,
+}
+
+pub(crate) fn scope_key(key: &str, wt: &str) -> String {
+    if wt.is_empty() {
+        key.to_owned()
+    } else {
+        format!("{key}:{wt}")
+    }
+}
+
+pub(crate) fn side_table_capabilities(conn: &Connection, wt: &str) -> T3Result<(bool, bool, bool)> {
+    if !has_table(conn, "cg_meta")? {
+        return Ok((false, false, false));
+    }
+    // Old writers can leave v3 tables behind. After an upgrade each scope
+    // publishes its markers independently. FTS sees both scopes, whereas
+    // PageRank materializes the visible graph under the active scope alone.
+    let (version, tokens_ready, rank_ready): (_, bool, bool) = conn
+        .query_row(
+            "SELECT (SELECT value FROM cg_meta WHERE key='schema_version'),
+                    EXISTS(SELECT 1 FROM cg_meta WHERE key='extractor_version' AND value<>'')
+                AND EXISTS(SELECT 1 FROM cg_meta WHERE key=?1 AND value<>''),
+                    EXISTS(SELECT 1 FROM cg_meta WHERE key=?2 AND value<>'')",
+            [
+                scope_key("extractor_version", wt),
+                scope_key("pagerank_version", wt),
+            ],
+            |r| Ok((schema_version_opt(r.get_ref(0)?), r.get(1)?, r.get(2)?)),
+        )
+        .map_err(sqlite_err)?;
+    if version != Some(SCHEMA_VERSION) {
+        return Ok((false, false, false));
+    }
+    let tokens = tokens_ready && has_table(conn, "cg_symbols_fts_tokens")?;
+    let rank = rank_ready
+        && has_table(conn, "cg_pagerank")?
+        && (wt.is_empty()
+            || conn
+                .query_row(
+                    "SELECT EXISTS(SELECT 1 FROM cg_pagerank WHERE worktree_id=?1)",
+                    [wt],
+                    |r| r.get::<_, bool>(0),
+                )
+                .map_err(sqlite_err)?);
+    Ok((
+        tokens,
+        rank,
+        rank && crate::schema::has_pagerank_fan_in(conn)?,
+    ))
+}
+
+fn regular_db_exists(path: &Path) -> T3Result<bool> {
+    match fs::symlink_metadata(path) {
+        Ok(meta) if meta.is_file() && !meta.is_symlink() => Ok(true),
+        Ok(_) => Err(T3Error::Other(format!(
+            "invalid database path: {}",
+            path.display()
+        ))),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(false),
+        Err(e) => Err(e.into()),
+    }
+}
+
+struct StagingFileGuard {
+    path: PathBuf,
+    armed: bool,
+}
+
+impl StagingFileGuard {
+    fn create(dir: &Path) -> T3Result<Self> {
+        // Only the exclusive writer can own a staging file in this scope.
+        for entry in fs::read_dir(dir)? {
+            let entry = entry?;
+            let name = entry.file_name();
+            if let Some(name) = name.to_str()
+                && name.starts_with("graph.sqlite.init-")
+                && (name.ends_with(".tmp") || name.ends_with(".tmp-journal"))
+                && entry.file_type()?.is_file()
+            {
+                fs::remove_file(entry.path())?;
+            }
+        }
+        let path = dir.join(format!("graph.sqlite.init-{}.tmp", std::process::id()));
+        for suffix in ["tmp-journal", "tmp-wal", "tmp-shm"] {
+            if regular_db_exists(&path.with_extension(suffix))? {
+                return Err(T3Error::Other("unexpected staging sidecar".into()));
+            }
+        }
+        fs::File::create_new(&path)?;
+        Ok(Self { path, armed: true })
+    }
+
+    fn disarm(&mut self) {
+        self.armed = false;
+    }
+}
+
+impl Drop for StagingFileGuard {
+    fn drop(&mut self) {
+        if self.armed {
+            for path in [&self.path, &self.path.with_extension("tmp-journal")] {
+                if fs::symlink_metadata(path).is_ok_and(|m| m.is_file()) {
+                    let _ = fs::remove_file(path);
+                }
+            }
+        }
+    }
+}
+
+/// Caller holds the scope writer lock through both sync and publication.
+pub(crate) fn sync_database<T>(
+    dir: &Path,
+    sync: impl FnOnce(&mut Connection) -> T3Result<T>,
+) -> T3Result<(Connection, T, bool)> {
+    let db_path = dir.join("graph.sqlite");
+    if regular_db_exists(&db_path)? {
+        let mut conn = open_rw(&db_path)?;
+        let before = conn.total_changes();
+        let value = sync(&mut conn)?;
+        let changed = conn.total_changes() != before;
+        return Ok((conn, value, changed));
+    }
+
+    // Drop SQLite before the guard on every error, including an uncommitted write.
+    let mut staging_guard = StagingFileGuard::create(dir)?;
+    let mut staging_conn = open_rw(&staging_guard.path)?;
+    let value = sync(&mut staging_conn)?;
+    drop(staging_conn);
+    if !regular_db_exists(&staging_guard.path)? || regular_db_exists(&db_path)? {
+        return Err(T3Error::Other(
+            "database path changed during first build".into(),
+        ));
+    }
+    fs::rename(&staging_guard.path, &db_path)?;
+    staging_guard.disarm();
+    let _ = fs::File::open(dir).and_then(|file| file.sync_all());
+    Ok((open_rw(&db_path)?, value, true))
+}
+
+fn acquire_first_build_lock(
+    state: &SafePathGuard,
+    hub: &Path,
+    id: &VerifiedProjectIdentity,
+) -> T3Result<FlockGuard> {
+    let scope = scope_dir_name(id);
+    let deadline = Instant::now() + std::time::Duration::from_secs(1);
+    for _ in 0..50 {
+        match FlockGuard::try_lock_exclusive_in_guard(state, LOCK_FILE_NAME) {
+            Err(T3Error::LockBusy { .. })
+                if matches!(
+                    probe_readonly_db(hub, "rustgraph", &scope),
+                    DbProbe::Missing
+                ) && matches!(
+                    probe_readonly_db(hub, "codegraph", &scope),
+                    DbProbe::Missing
+                ) =>
+            {
+                let remaining = deadline.saturating_duration_since(Instant::now());
+                if remaining.is_zero() {
+                    break;
+                }
+                std::thread::sleep(remaining.min(std::time::Duration::from_millis(20)))
+            }
+            result => return result,
+        }
+    }
+    FlockGuard::try_lock_exclusive_in_guard(state, LOCK_FILE_NAME)
+}
+impl RustGraph {
+    /// Opens an existing `graph.sqlite` strictly read-only with ZERO writes, ZERO DDL,
+    /// ZERO write locks, and ZERO Lazy Sync (safe for `<5ms` hooks).
+    ///
+    /// Returns `Ok(None)` when the project has not been indexed yet.
+    pub fn open_readonly_offline(
+        hub_dir: &Path,
+        identity: &VerifiedProjectIdentity,
+    ) -> T3Result<Option<Self>> {
+        identity.verify_unchanged()?;
+        let Some(db_path) = resolve_readonly_db_path(hub_dir, identity) else {
+            return Ok(None);
+        };
+        let conn = open_readonly_offline(&db_path)?;
+        Self::finish_open(conn, db_path, identity, true).map(Some)
+    }
+
+    // Pin the read generation before comparing cookies. Nested consumers
+    // share the outer transaction and its already resolved storage scope.
+    pub(crate) fn read_snapshot(&self) -> T3Result<ReadSnapshot<'_>> {
+        let snap = ReadSnapshot::begin(&self.conn)?;
+        if !self.read_only || !snap.owns_tx() {
+            return Ok(snap);
+        }
+        let data = cookie(&self.conn, "PRAGMA data_version")?;
+        if data == self.read_state.borrow().data_cookie {
+            return Ok(snap);
+        }
+        let schema = cookie(&self.conn, "PRAGMA schema_version")?;
+        let mut state = self.read_state.borrow_mut();
+        if schema != state.schema_cookie {
+            *state = ReadState::load(&self.conn, &self.public_worktree_id, true, data, schema)?;
+        } else {
+            if self.is_linked_worktree && state.has_worktrees {
+                state.active_worktree_id = storage_id(&self.conn, &self.public_worktree_id)?;
+            }
+            state.data_cookie = data;
+        }
+        Ok(snap)
+    }
+
+    pub(crate) fn storage_wt(&self) -> String {
+        self.read_state.borrow().active_worktree_id.clone()
+    }
+    pub(crate) fn has_hook_summary(&self) -> bool {
+        self.read_state.borrow().has_hook_summary
+    }
+    pub(crate) fn has_qualifier(&self) -> bool {
+        self.read_state.borrow().has_qualifier
+    }
+    pub(crate) fn has_scope_rel(&self) -> bool {
+        self.read_state.borrow().has_scope_rel
+    }
+    pub(crate) fn fts_external(&self) -> bool {
+        self.read_state.borrow().fts_external
+    }
+    pub(crate) fn fts_tokens_contentless(&self) -> bool {
+        self.read_state.borrow().fts_tokens_contentless
+    }
+    fn finish_open(
+        conn: Connection,
+        db_path: PathBuf,
+        identity: &VerifiedProjectIdentity,
+        read_only: bool,
+    ) -> T3Result<Self> {
+        let wt = identity.worktree();
+        let public_worktree_id = if wt.is_linked_worktree {
+            wt.worktree_id.clone()
+        } else {
+            String::new()
+        };
+        let snapshot = read_only.then(|| ReadSnapshot::begin(&conn)).transpose()?;
+        let (data, schema) = if read_only {
+            (
+                cookie(&conn, "PRAGMA data_version")?,
+                cookie(&conn, "PRAGMA schema_version")?,
+            )
+        } else {
+            (0, 0)
+        };
+        let state = ReadState::load(&conn, &public_worktree_id, read_only, data, schema)?;
+        let active = &state.active_worktree_id;
+        let stale =
+            read_only && !active.is_empty() && SnapshotStamp::load(&conn, active)?.stale(active);
+        drop(snapshot);
+        Ok(Self {
+            public_worktree_id,
+            read_state: std::cell::RefCell::new(state),
+            lock_busy: false,
+            synced_changes: conn.total_changes(),
+            conn,
+            db_path,
+            canonical_slug: identity.canonical_slug().to_owned(),
+            scope_hash: identity.scope_hash().to_owned(),
+            is_linked_worktree: wt.is_linked_worktree,
+            stale,
+            read_only,
+        })
+    }
+
+    /// Opens or initializes `graph.sqlite` and performs an incremental, non-blocking
+    /// `flock`-guarded Lazy Sync against the bound project/worktree.
+    ///
+    /// If another process currently holds `_state/rustgraph.lock`, fails open into a
+    /// read-only handle (`stale = true`) when `graph.sqlite` already exists so the
+    /// caller is never blocked.
+    pub fn open_or_sync(
+        hub_dir: &Path,
+        identity: &VerifiedProjectIdentity,
+    ) -> T3Result<(Self, SyncReport)> {
+        let start = Instant::now();
+        identity.verify_unchanged()?;
+        let dir = rustgraph_dir_for(hub_dir, identity);
+        let dir_guard = SafePathGuard::open_or_create_dir_no_follow(&dir)?;
+        let state_guard = SafePathGuard::open_or_create_dir_no_follow(&dir.join("_state"))?;
+        let db_path = dir.join("graph.sqlite");
+        let wt = identity.worktree();
+        let _lock = match acquire_first_build_lock(&state_guard, hub_dir, identity) {
+            Ok(guard) => guard,
+            Err(err @ T3Error::LockBusy { .. }) => {
+                if let Some(mut ro) = Self::open_readonly_offline(hub_dir, identity)? {
+                    ro.stale = true;
+                    ro.lock_busy = true;
+                    return Ok((
+                        ro,
+                        SyncReport {
+                            skipped_lock_busy: true,
+                            is_worktree_overlay: wt.is_linked_worktree,
+                            elapsed_ms: u64::try_from(start.elapsed().as_millis())
+                                .unwrap_or(u64::MAX),
+                            ..SyncReport::default()
+                        },
+                    ));
+                }
+                return Err(err);
+            }
+            Err(err) => return Err(err),
+        };
+
+        let (conn, (report, head), changed) = sync_database(&dir, |conn| {
+            let result = if wt.is_linked_worktree {
+                let base_root = identity.canonical_project_path();
+                if base_needs_sync(conn, base_root)? {
+                    let (_, base_head) = sync_tree_scope(conn, base_root, "", None)?;
+                    cochange::refresh(conn, base_root, "", &base_head)?;
+                }
+                let base_shas = load_scope_shas(conn, "")?;
+                sync_tree_scope(
+                    conn,
+                    identity.canonical_root(),
+                    &wt.worktree_id,
+                    Some(&base_shas),
+                )
+            } else {
+                sync_tree_scope(conn, identity.canonical_root(), "", None)
+            }?;
+            let scope = if wt.is_linked_worktree {
+                storage_id(conn, &wt.worktree_id)?
+            } else {
+                String::new()
+            };
+            cochange::refresh(conn, identity.canonical_root(), &scope, &result.1)?;
+            Ok(result)
+        })?;
+
+        let meta_doc = json!({
+            "schemaVersion": SCHEMA_VERSION,
+            "canonicalProjectRoot": identity.canonical_project_path().to_string_lossy(),
+            "canonicalSlug": identity.canonical_slug(),
+            "scopeHash": identity.scope_hash(),
+            "indexedHead": head,
+            "updatedAtMs": now_epoch_ms(),
+        });
+        if changed && let Ok(bytes) = serde_json::to_vec_pretty(&meta_doc) {
+            let _ = dir_guard.atomic_write_0600("_meta.json", &bytes);
+        }
+
+        let mut graph = Self::finish_open(conn, db_path, identity, false)?;
+        graph.prune_removed_worktrees(identity)?;
+        let mut report = report;
+        report.is_worktree_overlay = wt.is_linked_worktree;
+        report.elapsed_ms = u64::try_from(start.elapsed().as_millis()).unwrap_or(u64::MAX);
+
+        Ok((graph, report))
+    }
+
+    /// Returns whether this handle was opened strictly read-only.
+    #[must_use]
+    pub const fn is_read_only(&self) -> bool {
+        self.read_only
+    }
+
+    /// Returns whether synchronization was skipped due to a busy lock.
+    #[must_use]
+    pub const fn is_stale(&self) -> bool {
+        self.stale
+    }
+
+    /// Returns the active SQLite database path.
+    #[must_use]
+    pub fn db_path(&self) -> &Path {
+        &self.db_path
+    }
+}
+
+pub(crate) mod cochange;
+const WORKTREE_TABLES: &[&str] = &[
+    "cg_files",
+    "cg_symbols",
+    "cg_symbol_keys",
+    "cg_edges",
+    "cg_pagerank",
+    "cg_hook_summary",
+    "cg_arch_slice",
+    "cg_module_deps",
+    "cg_type_facts",
+    "cg_decl_facts",
+    "cg_contract_sites",
+    "cg_memory_links",
+    "cg_cochange",
+];
+
+fn layout(conn: &Connection) -> T3Result<(bool, bool, bool, bool)> {
+    conn.query_row(
+        "SELECT count(*) FILTER(WHERE name IN ('cg_hook_summary','cg_meta'))=2,
+                count(*) FILTER(WHERE name='cg_worktrees')>0,
+                coalesce(max(sql) FILTER(WHERE name='cg_symbols_fts'),''),
+                coalesce(max(sql) FILTER(WHERE name='cg_symbols_fts_tokens'),'')
+         FROM sqlite_master WHERE type='table' AND name IN
+         ('cg_hook_summary','cg_meta','cg_worktrees','cg_symbols_fts','cg_symbols_fts_tokens')",
+        [],
+        |r| {
+            let (external, contentless) =
+                crate::schema::fts_layout(&r.get::<_, String>(2)?, &r.get::<_, String>(3)?);
+            Ok((r.get(0)?, r.get(1)?, external, contentless))
+        },
+    )
+    .map_err(sqlite_err)
+}
+
+fn storage_id(conn: &Connection, raw: &str) -> T3Result<String> {
+    conn.query_row(
+        "SELECT coalesce((SELECT slot FROM cg_worktrees WHERE worktree_id=?1),?1)",
+        [raw],
+        |r| r.get(0),
+    )
+    .map_err(sqlite_err)
+}
+
+fn compact_slot(id: &str) -> bool {
+    id.strip_prefix('w').is_some_and(|n| {
+        !n.is_empty() && !n.starts_with('0') && n.bytes().all(|b| b.is_ascii_digit())
+    })
+}
+
+fn scope_ids(conn: &Connection, all: bool) -> T3Result<HashSet<String>> {
+    let mut sql = String::from(
+        "SELECT slot FROM cg_worktrees UNION SELECT substr(key,instr(key,':')+1) FROM cg_meta WHERE instr(key,':')>0",
+    );
+    for &table in WORKTREE_TABLES {
+        if all || matches!(table, "cg_hook_summary" | "cg_files") {
+            sql.push_str(&format!(
+                " UNION SELECT DISTINCT worktree_id FROM {table} WHERE worktree_id>''"
+            ));
+        }
+    }
+    conn.prepare(&sql)
+        .and_then(|mut q| q.query_map([], |r| r.get(0))?.collect())
+        .map_err(sqlite_err)
+}
+
+// A keep set may contain either spelling. Protect both when legacy rows coexist.
+fn retained_scopes(conn: &Connection, keep: &HashSet<String>) -> T3Result<HashSet<String>> {
+    let mut retained = keep.clone();
+    let mut q = conn
+        .prepare("SELECT slot,worktree_id FROM cg_worktrees")
+        .map_err(sqlite_err)?;
+    let rows = q
+        .query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))
+        .map_err(sqlite_err)?;
+    for row in rows {
+        let (slot, raw) = row.map_err(sqlite_err)?;
+        if keep.contains(&raw) || keep.contains(&slot) {
+            retained.insert(raw);
+            retained.insert(slot);
+        }
+    }
+    Ok(retained)
+}
+
+fn next_slot(conn: &Connection) -> T3Result<i64> {
+    let mut max: i64 = conn
+        .query_row(
+            "SELECT max(coalesce(max(CAST(substr(slot,2) AS INTEGER)),0),
+                     coalesce((SELECT CAST(value AS INTEGER) FROM cg_meta
+                               WHERE key='worktree_slot_seq'),0))
+         FROM cg_worktrees",
+            [],
+            |r| r.get(0),
+        )
+        .map_err(sqlite_err)?;
+    for id in scope_ids(conn, true)? {
+        if compact_slot(&id) {
+            max = max.max(id[1..].parse().unwrap_or(i64::MAX));
+        }
+    }
+    max.checked_add(1)
+        .ok_or_else(|| T3Error::Sqlite("worktree slot sequence exhausted".into()))
+}
+
+fn has_raw_rows(conn: &Connection, raw: &str) -> T3Result<bool> {
+    let mut sql = String::from(
+        "SELECT EXISTS(SELECT 1 FROM cg_meta WHERE instr(key,':')>0 AND substr(key,instr(key,':')+1)=?1)",
+    );
+    for &table in WORKTREE_TABLES {
+        // cg_symbol_keys has no worktree_id index and mirrors cg_symbols rows;
+        // skipping it keeps steady-state linked worktree syncs O(log N).
+        if table == "cg_symbol_keys" {
+            continue;
+        }
+        sql.push_str(&format!(
+            " OR EXISTS(SELECT 1 FROM {table} WHERE worktree_id=?1)"
+        ));
+    }
+    conn.query_row(&sql, [raw], |r| r.get(0))
+        .map_err(sqlite_err)
+}
+
+fn delete_scopes(conn: &Connection, ids: &HashSet<String>, remove_mapping: bool) -> T3Result<()> {
+    let list = json!(ids).to_string();
+    let predicate = "worktree_id IN (SELECT value FROM json_each(?1))";
+    let (_, _, external, contentless) = layout(conn)?;
+    delete_fts(conn, predicate, &[&list], external, contentless)?;
+    for table in WORKTREE_TABLES {
+        conn.execute(&format!("DELETE FROM {table} WHERE {predicate}"), [&list])
+            .map_err(sqlite_err)?;
+    }
+    conn.execute(
+        "DELETE FROM cg_meta WHERE instr(key,':')>0
+         AND substr(key,instr(key,':')+1) IN (SELECT value FROM json_each(?1))",
+        [&list],
+    )
+    .map_err(sqlite_err)?;
+    if remove_mapping {
+        conn.execute(
+            "DELETE FROM cg_worktrees WHERE slot IN (SELECT value FROM json_each(?1))
+             OR worktree_id IN (SELECT value FROM json_each(?1))",
+            [&list],
+        )
+        .map_err(sqlite_err)?;
+    }
+    Ok(())
+}
+
+fn linked_id(id: &str) -> bool {
+    id.len() == 65
+        && id.starts_with('~')
+        && id[1..]
+            .bytes()
+            .all(|b| b.is_ascii_digit() || matches!(b, b'a'..=b'f'))
+}
+
+// NUL framing avoids Git quoting or ambiguity for worktree paths containing newlines.
+fn live_worktrees(identity: &VerifiedProjectIdentity) -> Option<HashSet<String>> {
+    let out = crate::census::git_output(
+        identity.canonical_root(),
+        &["worktree", "list", "--porcelain", "-z"],
+    )?;
+    if !out.stderr.is_empty() {
+        return None;
+    }
+    let listing = std::str::from_utf8(&out.stdout)
+        .ok()?
+        .strip_suffix("\0\0")?;
+    let mut keep = HashSet::new();
+    let mut saw_base = false;
+    for record in listing.split("\0\0") {
+        let mut fields = record.split('\0');
+        let path = fields.next()?.strip_prefix("worktree ")?;
+        if path.is_empty() || !Path::new(path).is_absolute() {
+            return None;
+        }
+        if fields.any(|f| f == "prunable" || f.starts_with("prunable ")) {
+            continue;
+        }
+        let bound = VerifiedProjectIdentity::bind(Path::new(path)).ok()?;
+        if bound.scope_hash() != identity.scope_hash() {
+            return None;
+        }
+        let wt = bound.worktree();
+        if wt.is_linked_worktree {
+            if !linked_id(&wt.worktree_id) {
+                return None;
+            }
+            keep.insert(wt.worktree_id.clone());
+        } else if bound.canonical_root() == identity.canonical_project_path() {
+            saw_base = true;
+        } else {
+            return None;
+        }
+    }
+    (saw_base
+        && (!identity.worktree().is_linked_worktree
+            || keep.contains(&identity.worktree().worktree_id)))
+    .then_some(keep)
+}
+
+impl RustGraph {
+    /// Removes unused overlay scopes atomically. Always retains the base and this handle's scope.
+    pub fn prune_worktrees(&mut self, keep_worktree_ids: &HashSet<String>) -> T3Result<usize> {
+        if self.read_only {
+            return Err(T3Error::Sqlite("cannot prune a read-only graph".into()));
+        }
+        let dir = self
+            .db_path
+            .parent()
+            .ok_or_else(|| T3Error::Other("missing graph directory".into()))?;
+        let state = SafePathGuard::open_existing_dir_no_follow(&dir.join("_state"))?;
+        let _lock = FlockGuard::try_lock_exclusive_in_guard(&state, LOCK_FILE_NAME)?;
+        self.prune_locked(keep_worktree_ids, false)
+    }
+
+    fn prune_removed_worktrees(&mut self, identity: &VerifiedProjectIdentity) -> T3Result<()> {
+        // The sync writer lock is already held. Published overlays have a summary
+        // even when they contain no edited files. Avoid scanning FTS on normal sync.
+        let ids = scope_ids(&self.conn, false)?;
+        let active = self.storage_wt();
+        if ids
+            .iter()
+            .any(|id| *id != active && (linked_id(id) || compact_slot(id)))
+            && let Some(keep) = live_worktrees(identity)
+        {
+            let live = retained_scopes(&self.conn, &keep)?;
+            if ids
+                .iter()
+                .any(|id| (compact_slot(id) || linked_id(id)) && !live.contains(id))
+            {
+                self.prune_locked(&keep, true)?;
+            }
+        }
+        Ok(())
+    }
+
+    fn prune_locked(&mut self, keep: &HashSet<String>, linked_only: bool) -> T3Result<usize> {
+        let active = self.storage_wt();
+        let tx = self
+            .conn
+            .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
+            .map_err(sqlite_err)?;
+        let mut ids = scope_ids(&tx, true)?;
+        let mut retained = retained_scopes(&tx, keep)?;
+        retained.insert(active);
+        retained.insert(self.public_worktree_id.clone());
+        ids.retain(|id| {
+            !id.is_empty()
+                && !retained.contains(id)
+                && (!linked_only || linked_id(id) || compact_slot(id))
+        });
+        if !ids.is_empty() {
+            delete_scopes(&tx, &ids, true)?;
+        }
+        tx.commit().map_err(sqlite_err)?;
+        if !ids.is_empty() {
+            crate::schema::reclaim_freelist(&self.conn, 1024)?;
+        }
+        self.synced_changes = self.conn.total_changes();
+        Ok(ids.len())
+    }
+}
+
+const FILTER_VERSION: &str = "1";
+const MIN_BUNDLE_BYTES: usize = 16 * 1024;
+
+fn manifest_and_rules(guard: &SafePathGuard) -> (ManifestIndex, String, IgnoreRules) {
+    let (manifest, hash) = ManifestIndex::load_with_fingerprint(guard);
+    let ignore = IgnoreRules::load(guard);
+    let fingerprint = format!("{hash}:{}", ignore.fingerprint);
+    (manifest, fingerprint, ignore)
+}
+
+fn script_language(lang: Language) -> bool {
+    matches!(
+        lang,
+        Language::JavaScript | Language::TypeScript | Language::Tsx
+    )
+}
+
+pub(crate) fn is_bundled_js_ts_content(lang: Language, source: &str) -> bool {
+    if !script_language(lang) || source.len() < MIN_BUNDLE_BYTES {
+        return false;
+    }
+    let mut count = 0usize;
+    let mut longest = 0usize;
+    let mut long_bytes = 0usize;
+    let mut head_end = 0;
+    let mut tail_starts = [0; 4];
+    let mut offset = 0;
+    for line in source.split_inclusive('\n') {
+        tail_starts[count % 4] = offset;
+        offset += line.len();
+        count += 1;
+        if count <= 16 {
+            head_end = offset;
+        }
+        let line = line.strip_suffix('\n').unwrap_or(line);
+        let len = line.strip_suffix('\r').unwrap_or(line).len();
+        longest = longest.max(len);
+        if len >= 4096 {
+            long_bytes += len;
+        }
+    }
+    let average = source.len() / count.max(1);
+    if average >= 300 || longest >= 16384 || long_bytes.saturating_mul(2) >= source.len() {
+        return true;
+    }
+    let head = &source[..source.floor_char_boundary(head_end.min(4096))];
+    if [
+        "/* esbuild */",
+        "// esbuild",
+        "/* webpack",
+        "webpackBootstrap",
+        "__webpack_require__",
+        "/* rollup",
+        "/* parcel",
+    ]
+    .iter()
+    .any(|marker| head.contains(marker))
+    {
+        return true;
+    }
+    if average < 120 && longest < 1024 {
+        return false;
+    }
+    let tail =
+        &source[source.ceil_char_boundary(tail_starts[count % 4].max(source.len() - 2048))..];
+    [head, tail].iter().any(|part| {
+        part.contains("//# sourceMappingURL=")
+            || part.contains("//@ sourceMappingURL=")
+            || part.contains("@generated")
+            || ["DO NOT EDIT", "AUTO-GENERATED"].iter().any(|marker| {
+                part.as_bytes()
+                    .windows(marker.len())
+                    .any(|w| w.eq_ignore_ascii_case(marker.as_bytes()))
+            })
+    })
+}
+
+fn base_needs_sync(conn: &Connection, base_root: &Path) -> T3Result<bool> {
+    let base_count: i64 = conn
+        .query_row(
+            "SELECT COUNT(*) FROM cg_files WHERE worktree_id = ''",
+            [],
+            |r| r.get(0),
+        )
+        .map_err(sqlite_err)?;
+    if base_count == 0
+        || !version_matches(conn, "filter_version", FILTER_VERSION)?
+        || !version_matches(conn, "pagerank_version", PAGERANK_VERSION)?
+        || !version_matches(conn, "extractor_version", EXTRACTOR_VERSION)?
+    {
+        return Ok(true);
+    }
+    if !version_matches(conn, "edge_resolver_version", EDGE_RESOLVER_VERSION)? {
+        return Ok(true);
+    }
+    let guard = SafePathGuard::open_existing_dir_no_follow(base_root)?;
+    if !version_matches(conn, "manifest_fingerprint", &manifest_and_rules(&guard).1)? {
+        return Ok(true);
+    }
+    Ok(!version_matches(
+        conn,
+        "base_git_head",
+        &read_git_head(base_root),
+    )?)
+}
+
+/// Bumped whenever cross-file edge resolution rules change so existing `graph.sqlite`
+/// databases re-resolve edges in place on the next sync without re-parsing unchanged files.
+pub(crate) const EDGE_RESOLVER_VERSION: &str = "8";
+// The same source hash can produce different symbols in different builds.
+// Preserve the historical marker for the complete grammar set.
+const fn extractor_version(systems: bool, apple: bool, jvm: bool) -> &'static str {
+    match (systems, apple, jvm) {
+        (true, true, true) => "10",
+        (false, false, false) => "10:core",
+        // Earlier builds without ObjC cached empty extractions for shared headers.
+        (true, false, false) => "10:systems",
+        (false, true, false) => "10:apple",
+        (false, false, true) => "10:jvm",
+        (true, true, false) => "10:systems+apple",
+        (true, false, true) => "10:systems+jvm",
+        (false, true, true) => "10:apple+jvm",
+    }
+}
+
+pub(crate) const EXTRACTOR_VERSION: &str = extractor_version(
+    cfg!(feature = "lang-systems"),
+    cfg!(feature = "lang-apple"),
+    cfg!(feature = "lang-jvm"),
+);
+
+#[test]
+fn extractor_versions_distinguish_all_grammar_sets() {
+    let versions: HashSet<_> = (0..8)
+        .map(|bits| extractor_version(bits & 1 != 0, bits & 2 != 0, bits & 4 != 0))
+        .collect();
+    assert_eq!(versions.len(), 8);
+    assert_eq!(extractor_version(true, true, true), "10");
+}
+const PAGERANK_VERSION: &str = "2";
+pub(crate) mod scope;
+use crate::types::LangFamily;
+use scope::{InheritedRebindings, ReadSnapshot, SnapshotStamp, VisibleScope};
+mod rank;
+mod resolve;
+
+#[derive(Debug, Clone)]
+struct StoredFileMeta {
+    content_sha: String,
+    size_bytes: u64,
+    mtime_ns: i64,
+    indexed_at_ms: i64,
+    deleted: bool,
+}
+
+/// Racy-git guard window (ms): a file's mtime must be strictly older than its
+/// index timestamp by at least 2 seconds before `(mtime_ns, size_bytes)` fast-skip
+/// is permitted (covers 1s coarse-mtime filesystems plus 1s safety margin).
+const METADATA_FAST_SKIP_GRACE_MS: i64 = 2_000;
+
+fn meta_was_stable_at_index(stored: &StoredFileMeta) -> bool {
+    if stored.deleted || stored.mtime_ns <= 0 {
+        return false;
+    }
+    let mtime_ms = stored.mtime_ns / 1_000_000;
+    stored.indexed_at_ms >= mtime_ms
+        && stored.indexed_at_ms - mtime_ms >= METADATA_FAST_SKIP_GRACE_MS
+}
+
+fn meta_fast_matches(stored: &StoredFileMeta, live: &DiscoveredFile) -> bool {
+    meta_was_stable_at_index(stored)
+        && live.mtime_ns > 0
+        && stored.mtime_ns == live.mtime_ns
+        && stored.size_bytes == live.size_bytes
+}
+
+fn load_scope_shas(
+    conn: &Connection,
+    worktree_id: &str,
+) -> T3Result<HashMap<String, StoredFileMeta>> {
+    let mut stmt = conn
+        .prepare(
+            "SELECT rel_path, content_sha, size_bytes, mtime_ns, indexed_at_ms, deleted \
+             FROM cg_files WHERE worktree_id = ?1",
+        )
+        .map_err(sqlite_err)?;
+    let rows = stmt
+        .query_map([worktree_id], |r| {
+            Ok((
+                r.get::<_, String>(0)?,
+                StoredFileMeta {
+                    content_sha: r.get(1)?,
+                    size_bytes: u64::try_from(r.get::<_, i64>(2)?.max(0)).unwrap_or(0),
+                    mtime_ns: r.get(3)?,
+                    indexed_at_ms: r.get(4)?,
+                    deleted: r.get::<_, i64>(5)? != 0,
+                },
+            ))
+        })
+        .map_err(sqlite_err)?;
+    rows.collect::<rusqlite::Result<_>>().map_err(sqlite_err)
+}
+
+fn text_field<'a>(row: &'a rusqlite::Row<'_>, i: usize) -> T3Result<&'a str> {
+    row.get_ref(i)
+        .map_err(sqlite_err)?
+        .as_str()
+        .map_err(|e| T3Error::Sqlite(e.to_string()))
+}
+
+fn set_meta(conn: &Connection, key: &str, value: &str) -> T3Result<()> {
+    conn.prepare_cached("INSERT OR REPLACE INTO cg_meta(key,value) VALUES (?1,?2)")
+        .and_then(|mut stmt| stmt.execute(params![key, value]))
+        .map_err(sqlite_err)?;
+    Ok(())
+}
+
+fn meta_or(conn: &Connection, key: &str, default: &str) -> T3Result<String> {
+    conn.query_row(
+        "SELECT COALESCE((SELECT value FROM cg_meta WHERE key=?1),?2)",
+        [key, default],
+        |r| r.get(0),
+    )
+    .map_err(sqlite_err)
+}
+
+fn version_matches(conn: &Connection, key: &str, value: &str) -> T3Result<bool> {
+    conn.query_row(
+        "SELECT EXISTS(SELECT 1 FROM cg_meta WHERE key=?1 AND value=?2)",
+        params![key, value],
+        |r| r.get(0),
+    )
+    .map_err(sqlite_err)
+}
+fn sync_tree_scope(
+    conn: &mut Connection,
+    root: &Path,
+    raw: &str,
+    base_shas: Option<&HashMap<String, StoredFileMeta>>,
+) -> T3Result<(SyncReport, String)> {
+    let guard = SafePathGuard::open_existing_dir_no_follow(root)?;
+
+    let mut transaction = None;
+    // Keep allocation and legacy cleanup inside the lazy sync transaction.
+    let mut slot = String::new();
+    let mut migrated = false;
+    if !raw.is_empty() {
+        slot = storage_id(conn, raw)?;
+        if slot == raw || has_raw_rows(conn, raw)? {
+            transaction = Some(
+                rusqlite::Transaction::new_unchecked(
+                    conn,
+                    rusqlite::TransactionBehavior::Immediate,
+                )
+                .map_err(sqlite_err)?,
+            );
+            let allocate = slot == raw;
+            delete_scopes(conn, &[raw.to_owned()].into(), false)?;
+            if allocate {
+                let seq = next_slot(conn)?;
+                slot = format!("w{seq}");
+                conn.execute(
+                    "INSERT INTO cg_worktrees(slot,worktree_id) VALUES(?1,?2)",
+                    [&slot, raw],
+                )
+                .map_err(sqlite_err)?;
+                set_meta(conn, "worktree_slot_seq", &seq.to_string())?;
+            }
+            migrated = true;
+        }
+    }
+    let worktree_id = slot.as_str();
+    let existing = load_scope_shas(conn, worktree_id)?;
+    let now_ms = now_epoch_ms();
+
+    let mut indexed_files = 0usize;
+    let mut deleted_files = 0usize;
+    let mut unchanged_files = 0usize;
+    let mut dirty = HashSet::new();
+    let mut removed_names = HashSet::new();
+    let mut local_edits = HashSet::new();
+    let mut reused = HashSet::new();
+    let mut nodes_added = false;
+    let extractor_key = scope_key("extractor_version", worktree_id);
+    let reextract = !version_matches(conn, &extractor_key, EXTRACTOR_VERSION)?;
+
+    let resolver_key = scope_key("edge_resolver_version", worktree_id);
+    let generation = meta_or(conn, "base_sync_gen", "0")?;
+    let seen_key = format!("wt_base_sync_gen:{worktree_id}");
+    let base_changed = !worktree_id.is_empty() && !version_matches(conn, &seen_key, &generation)?;
+    let missing_summary: bool = conn
+        .query_row(
+            "SELECT NOT EXISTS(SELECT 1 FROM cg_hook_summary WHERE worktree_id=?1)",
+            [worktree_id],
+            |r| r.get(0),
+        )
+        .map_err(sqlite_err)?;
+    let manifest_key = scope_key("manifest_fingerprint", worktree_id);
+    let (manifest, fingerprint, ignore) = manifest_and_rules(&guard);
+    let filter_key = scope_key("filter_version", worktree_id);
+    let filter_stale = !version_matches(conn, &filter_key, FILTER_VERSION)?;
+    let full = filter_stale
+        || !version_matches(conn, &manifest_key, &fingerprint)?
+        || missing_summary
+        || base_changed
+        || reextract
+        || !version_matches(conn, &resolver_key, EDGE_RESOLVER_VERSION)?;
+    let (head, snapshot) = match crate::census::git_snapshot(root, &ignore) {
+        Some((head, snapshot)) if base_shas.is_none() => (head, Some(snapshot)),
+        _ => (read_git_head(root), None),
+    };
+    let head_key = if worktree_id.is_empty() {
+        "base_git_head".to_owned()
+    } else {
+        format!("wt_git_head:{worktree_id}")
+    };
+
+    let rank_key = scope_key("pagerank_version", worktree_id);
+    let rank_stale = !version_matches(conn, &rank_key, PAGERANK_VERSION)?;
+    let head_changed = !version_matches(conn, &head_key, &head)?;
+    let previous = meta_or(conn, "git_dirty_paths", "")?;
+    let mut snapshot_json = if base_shas.is_none() {
+        json!(snapshot).to_string()
+    } else {
+        previous.clone()
+    };
+    // At most 64 paths per snapshot. Leave room for both sets so a
+    // partial census cannot cross the full census truncation boundary.
+    let delta = if !full
+        && !head_changed
+        && !rank_stale
+        && !existing.is_empty()
+        && existing.len().saturating_add(128) <= crate::census::MAX_INDEXED_FILES
+    {
+        dirty_union(&previous, snapshot.as_ref())
+    } else {
+        None
+    };
+    let census = if let Some(paths) = &delta {
+        unchanged_files = existing.keys().filter(|p| !paths.contains(*p)).count();
+        let mut census = crate::census::Census::new(ignore);
+        for path in paths {
+            census.inspect(&guard, path);
+        }
+        census
+    } else {
+        crate::census::scan(&guard, ignore, crate::census::MAX_INDEXED_FILES)
+    };
+    let mut complete = !census.truncated;
+    let discovered = census.files;
+    let candidates: Vec<_> = discovered
+        .iter()
+        .filter(|(path, file)| {
+            // Hash every Git delta, including reverted and same-mtime edits.
+            // Full walks already checked file metadata.
+            reextract
+                || (filter_stale
+                    && script_language(file.lang)
+                    && file.size_bytes >= MIN_BUNDLE_BYTES as u64)
+                || delta.is_some()
+                || head_changed
+                || base_changed
+                || !existing
+                    .get(*path)
+                    .is_some_and(|prev| meta_fast_matches(prev, file))
+        })
+        .collect();
+    unchanged_files += discovered.len() - candidates.len();
+    let pool = if candidates.len() > 2 {
+        static POOL: std::sync::OnceLock<Result<rayon::ThreadPool, String>> =
+            std::sync::OnceLock::new();
+        Some(
+            POOL.get_or_init(|| {
+                rayon::ThreadPoolBuilder::new()
+                    .num_threads(
+                        std::thread::available_parallelism()
+                            .map_or(1, usize::from)
+                            .clamp(1, 8),
+                    )
+                    .build()
+                    .map_err(|e| e.to_string())
+            })
+            .as_ref()
+            .map_err(|e| T3Error::Other(e.clone()))?,
+        )
+    } else {
+        None
+    };
+
+    // A complete scope containing only bundles also has no stored files.
+    // Do not drop and recreate its indexes on every unchanged sync.
+    let cold = full && worktree_id.is_empty() && existing.is_empty() && !discovered.is_empty();
+    if cold {
+        conn.execute_batch("PRAGMA cache_size=-27000")
+            .map_err(sqlite_err)?;
+        begin(conn, &mut transaction)?;
+        for ddl in crate::schema::SECONDARY_INDEXES_SQL.lines() {
+            if let Some(name) = ddl
+                .strip_prefix("CREATE INDEX IF NOT EXISTS ")
+                .and_then(|d| d.split_whitespace().next())
+            {
+                conn.execute_batch(&format!("DROP INDEX IF EXISTS {name}"))
+                    .map_err(sqlite_err)?;
+            }
+        }
+    }
+    let prepare = |&(path, info): &(&String, &DiscoveredFile)| -> T3Result<_> {
+        let Ok(bytes) = guard.read_regular_limited(Path::new(path), MAX_READ_BYTES) else {
+            return Ok(FileObservation::Unreadable);
+        };
+        let Ok(source) = std::str::from_utf8(&bytes) else {
+            return Ok(FileObservation::Unreadable);
+        };
+        if is_bundled_js_ts_content(info.lang, source) {
+            return Ok(FileObservation::SkippedBundle);
+        }
+        let sha = sha256_hex(&bytes);
+        if base_shas
+            .and_then(|base| base.get(path))
+            .is_some_and(|m| !m.deleted && m.content_sha == sha)
+        {
+            return Ok(FileObservation::Inherit);
+        }
+        if !reextract
+            && let Some(prev) = existing.get(path)
+            && !prev.deleted
+            && prev.content_sha == sha
+        {
+            return Ok(FileObservation::Unchanged {
+                refresh_meta: prev.mtime_ns != info.mtime_ns || prev.size_bytes != info.size_bytes,
+            });
+        }
+        let mut facts = Vec::new();
+        let mut side = crate::extract::SideFacts::default();
+        Ok(FileObservation::Replace {
+            sha,
+            output: extract_with_facts(
+                worktree_id,
+                path,
+                info.lang,
+                source,
+                &mut facts,
+                &mut side,
+            )?,
+            side,
+            facts,
+        })
+    };
+    let mut bundles = Vec::new();
+    let mut write = |(rel_path, file_info): (&String, &DiscoveredFile),
+                     result: T3Result<FileObservation>|
+     -> T3Result<()> {
+        let (content_sha, mut extracted, facts, side) = match result? {
+            FileObservation::SkippedBundle => {
+                let inherited = base_shas
+                    .and_then(|base| base.get(rel_path))
+                    .is_some_and(|m| !m.deleted);
+                if inherited && existing.get(rel_path).is_some_and(|m| m.deleted) {
+                    unchanged_files += 1;
+                } else if inherited || existing.contains_key(rel_path) {
+                    bundles.push((rel_path.clone(), inherited));
+                }
+                return Ok(());
+            }
+            FileObservation::Unreadable => {
+                complete = false;
+                return Ok(());
+            }
+            FileObservation::Unchanged {
+                refresh_meta: false,
+            } => {
+                unchanged_files += 1;
+                return Ok(());
+            }
+            FileObservation::Inherit => {
+                if existing.contains_key(rel_path) {
+                    begin(conn, &mut transaction)?;
+                    delete_file_rows(conn, &mut removed_names, worktree_id, rel_path)?;
+                    dirty.insert(rel_path.clone());
+                }
+                unchanged_files += 1;
+                return Ok(());
+            }
+            FileObservation::Unchanged { refresh_meta: true } => {
+                begin(conn, &mut transaction)?;
+                conn.prepare_cached("UPDATE cg_files SET mtime_ns=?1,size_bytes=?2,indexed_at_ms=?3 WHERE worktree_id=?4 AND rel_path=?5")
+                    .map_err(sqlite_err)?.execute(params![file_info.mtime_ns,i64::try_from(file_info.size_bytes).unwrap_or(i64::MAX),now_ms,worktree_id,rel_path]).map_err(sqlite_err)?;
+                unchanged_files += 1;
+                return Ok(());
+            }
+            FileObservation::Replace {
+                sha,
+                output,
+                facts,
+                side,
+            } => (sha, output, facts, side),
+        };
+        begin(conn, &mut transaction)?;
+        let tx = &*conn;
+        let receivers: HashSet<_> = extracted
+            .edges
+            .iter()
+            .filter(|e| e.dst_scope_rel.starts_with("@factory:"))
+            .map(|e| e.src_symbol_id.clone())
+            .collect();
+        if existing.contains_key(rel_path) {
+            if !full && worktree_id.is_empty() && dirty.len() < 16 {
+                let edit = resolve::classify_edit(tx, rel_path, &extracted, &facts)?;
+                if !matches!(edit, resolve::Edit::Global) {
+                    local_edits.insert(rel_path.clone());
+                }
+                if let resolve::Edit::ReuseEdges { added_symbols } = edit {
+                    nodes_added |= added_symbols;
+                    reused.insert(rel_path.clone());
+                    extracted.edges.clear();
+                }
+            }
+            let mut old_names = HashSet::new();
+            if reused.contains(rel_path) {
+                delete_file_symbols(tx, worktree_id, rel_path)?;
+            } else {
+                delete_file_rows(tx, &mut old_names, worktree_id, rel_path)?;
+            }
+            for sym in &extracted.symbols {
+                old_names.remove(&sym.name);
+                old_names.remove(&sym.qualified_name);
+            }
+            removed_names.extend(old_names);
+        } else if !worktree_id.is_empty()
+            && base_shas.is_some_and(|b| b.get(rel_path).is_some_and(|m| !m.deleted))
+        {
+            // First-time worktree override shadows the base file's symbols; record
+            // them so previously ambiguous overlay edges can re-resolve incrementally.
+            collect_symbol_names(tx, &mut removed_names, "", rel_path)?;
+        }
+        if !worktree_id.is_empty() && !existing.contains_key(rel_path) {
+            // A formerly inherited source may have scope-local edge overrides.
+            tx.execute(
+                "DELETE FROM cg_edges WHERE worktree_id=?1 AND src_rel_path=?2",
+                params![worktree_id, rel_path],
+            )
+            .map_err(sqlite_err)?;
+        }
+        insert_file(tx, worktree_id, file_info, &content_sha, &extracted, now_ms)?;
+        side.insert(tx, worktree_id, rel_path, &content_sha)?;
+        if !facts.is_empty() {
+            let mut stmt=tx.prepare_cached("INSERT OR REPLACE INTO cg_type_facts(symbol_id,target,factory,worktree_id,rel_path) VALUES(?1,?2,?3,?4,?5)").map_err(sqlite_err)?;
+            for fact in facts {
+                stmt.execute(params![
+                    fact.symbol_id,
+                    fact.target,
+                    fact.factory,
+                    worktree_id,
+                    rel_path
+                ])
+                .map_err(sqlite_err)?;
+            }
+        }
+        for source in receivers {
+            tx.prepare_cached("INSERT INTO cg_type_facts(symbol_id,has_receiver,worktree_id,rel_path) VALUES(?1,1,?2,?3) ON CONFLICT(symbol_id) DO UPDATE SET has_receiver=1").map_err(sqlite_err)?.execute(params![source,worktree_id,rel_path]).map_err(sqlite_err)?;
+        }
+        indexed_files += 1;
+        dirty.insert(rel_path.clone());
+
+        Ok(())
+    };
+    if let Some(pool) = pool {
+        // Overlap parsing with the single SQLite writer. The rendezvous channel
+        // bounds memory to the batch being written and the next one being parsed.
+        std::thread::scope(|scope| -> T3Result<()> {
+            let (send, recv) = std::sync::mpsc::sync_channel(0);
+            let chunks = candidates.chunks(192);
+            let producer = chunks.clone();
+            scope.spawn(move || {
+                for chunk in producer {
+                    let results: Vec<_> = pool.install(|| chunk.par_iter().map(prepare).collect());
+                    if send.send(results).is_err() {
+                        break;
+                    }
+                }
+            });
+            for (chunk, results) in chunks.zip(recv) {
+                for (&file, result) in chunk.iter().zip(results) {
+                    write(file, result)?;
+                }
+            }
+            Ok(())
+        })?;
+    } else {
+        for file in &candidates {
+            write(*file, prepare(file))?;
+        }
+    }
+    if !complete && base_shas.is_none() {
+        snapshot_json = "null".to_owned();
+    }
+    let tx = &*conn;
+    {
+        let mut delete_paths = |path: &String, tombstone: bool| -> T3Result<()> {
+            begin(conn, &mut transaction)?;
+            delete_file_rows(tx, &mut removed_names, worktree_id, path)?;
+            if tombstone {
+                collect_symbol_names(tx, &mut removed_names, "", path)?;
+                tx.prepare_cached("INSERT INTO cg_files
+                    (worktree_id,rel_path,lang,content_sha,size_bytes,mtime_ns,line_count,deleted,indexed_at_ms)
+                    VALUES (?1,?2,'','',0,0,0,1,?3)")
+                    .and_then(|mut stmt|stmt.execute(params![worktree_id,path,now_ms])).map_err(sqlite_err)?;
+            }
+            deleted_files += 1;
+            dirty.insert(path.clone());
+            Ok(())
+        };
+        // A positively identified bundle is safe to remove even on a partial walk.
+        for (path, inherited) in bundles {
+            delete_paths(&path, inherited)?;
+        }
+        if !census.truncated {
+            // Only inherited paths need a tombstone. Never infer a deletion
+            // outside the observed Git delta or from a truncated walk.
+            if let Some(base) = base_shas {
+                for (path, meta) in base {
+                    if !meta.deleted
+                        && !discovered.contains_key(path)
+                        && !existing.get(path).is_some_and(|m| m.deleted)
+                    {
+                        delete_paths(path, true)?;
+                    }
+                }
+            }
+            for path in existing.keys() {
+                if !discovered.contains_key(path)
+                    && base_shas.is_none_or(|base| !base.contains_key(path))
+                    && delta.as_ref().is_none_or(|paths| paths.contains(path))
+                {
+                    delete_paths(path, false)?;
+                }
+            }
+        }
+    }
+    if !complete && !reextract {
+        begin(conn, &mut transaction)?;
+        tx.execute("DELETE FROM cg_meta WHERE key=?1", [&extractor_key])
+            .map_err(sqlite_err)?;
+    }
+    if transaction.is_none() && !full && !rank_stale && !head_changed && previous == snapshot_json {
+        return Ok((
+            SyncReport {
+                unchanged_files,
+                ..SyncReport::default()
+            },
+            head,
+        ));
+    }
+    begin(conn, &mut transaction)?;
+    if previous != snapshot_json {
+        set_meta(tx, "git_dirty_paths", &snapshot_json)?;
+    }
+    // full includes missing summaries and base generation changes.
+    // Isolated new functions preserve bindings but change PageRank and totals.
+    let resolve_needed = full || dirty != reused;
+    if full || !dirty.is_empty() {
+        if resolve_needed {
+            resolve::resolve_edges(
+                tx,
+                &manifest,
+                worktree_id,
+                &dirty,
+                &removed_names,
+                full,
+                !full && removed_names.is_empty() && dirty == local_edits,
+            )?;
+        }
+        if worktree_id.is_empty() {
+            tx.execute_batch("DELETE FROM cg_hook_summary WHERE worktree_id<>''; DELETE FROM cg_arch_slice WHERE worktree_id<>'';").map_err(sqlite_err)?;
+            tx.execute(
+                "INSERT INTO cg_meta(key,value) VALUES ('base_sync_gen','1')
+                ON CONFLICT(key) DO UPDATE SET value=CAST(value AS INTEGER)+1",
+                [],
+            )
+            .map_err(sqlite_err)?;
+        } else if base_changed && complete {
+            set_meta(tx, &seen_key, &generation)?;
+        }
+        if full && complete {
+            set_meta(tx, &manifest_key, &fingerprint)?;
+            set_meta(tx, &filter_key, FILTER_VERSION)?;
+        }
+        if reextract && complete {
+            set_meta(tx, &extractor_key, EXTRACTOR_VERSION)?;
+        }
+        set_meta(tx, &resolver_key, EDGE_RESOLVER_VERSION)?;
+    }
+
+    if resolve_needed || nodes_added || rank_stale {
+        rank::compute_and_store_pagerank(tx, worktree_id, now_ms, full || rank_stale)?;
+        if cold {
+            tx.execute_batch(crate::schema::SECONDARY_INDEXES_SQL)
+                .map_err(sqlite_err)?;
+        }
+        if worktree_id.is_empty() {
+            // Publish base counts atomically with the corresponding graph. Include
+            // files with no declarations, which still contribute to module size.
+            tx.execute_batch(
+                "INSERT OR REPLACE INTO cg_meta(key,value)
+                 SELECT 'base_edge_count',CAST(COUNT(*) AS TEXT) FROM cg_edges WHERE worktree_id='';
+                 INSERT OR REPLACE INTO cg_meta(key,value)
+                 SELECT 'base_file_counts',json_group_object(f.rel_path,COALESCE(s.n,0))
+                 FROM cg_files f LEFT JOIN (
+                    SELECT rel_path,COUNT(*) AS n FROM cg_symbols WHERE worktree_id='' GROUP BY rel_path
+                 ) s ON f.rel_path=s.rel_path WHERE f.worktree_id='' AND f.deleted=0;"
+            ).map_err(sqlite_err)?;
+        }
+        set_meta(tx, &rank_key, PAGERANK_VERSION)?;
+        crate::query::materialize_summary(tx, worktree_id, now_ms)?;
+    }
+    set_meta(tx, &head_key, &head)?;
+    set_meta(tx, "last_sync_ms", &now_ms.to_string())?;
+
+    if let Some(tx) = transaction {
+        tx.commit().map_err(sqlite_err)?;
+        if migrated {
+            crate::schema::reclaim_freelist(conn, 64)?;
+        } else if deleted_files > 0 {
+            crate::schema::reclaim_large_freelist(conn)?;
+        }
+    }
+
+    Ok((
+        SyncReport {
+            skipped_lock_busy: false,
+            is_worktree_overlay: !worktree_id.is_empty(),
+            indexed_files,
+            deleted_files,
+            unchanged_files,
+            elapsed_ms: 0,
+        },
+        head,
+    ))
+}
+
+fn insert_file(
+    tx: &Connection,
+    worktree_id: &str,
+    file_info: &DiscoveredFile,
+    content_sha: &str,
+    extracted: &crate::extract::FileExtraction,
+    now_ms: i64,
+) -> T3Result<()> {
+    let rel_path = &file_info.rel_path;
+    tx.prepare_cached("INSERT INTO cg_files \
+             (worktree_id, rel_path, lang, content_sha, size_bytes, mtime_ns, line_count, deleted, indexed_at_ms) \
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, 0, ?8)",
+            ).map_err(sqlite_err)?.execute(params![
+                worktree_id,
+                rel_path,
+                file_info.lang.as_str(),
+                content_sha,
+                i64::try_from(file_info.size_bytes).unwrap_or(i64::MAX),
+                file_info.mtime_ns,
+                i64::from(extracted.line_count),
+                now_ms
+            ],
+        )
+        .map_err(sqlite_err)?;
+
+    let mut insert_symbol=tx.prepare_cached("INSERT OR REPLACE INTO cg_symbols \
+                 (id, worktree_id, rel_path, name, qualified_name, kind, signature, \
+                  line_start, line_end, line_span, param_count, body_hash, visibility, is_exported) \
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14)").map_err(sqlite_err)?;
+    let mut insert_key=tx.prepare_cached("INSERT OR REPLACE INTO cg_symbol_keys(symbol_id,worktree_id,rel_path,stable_key) VALUES (?1,?2,?3,?4)").map_err(sqlite_err)?;
+    let mut insert_tokens = tx
+        .prepare_cached(
+            "INSERT INTO cg_symbols_fts_tokens(rowid,name_tokens,path_tokens) VALUES (?1,?2,?3)",
+        )
+        .map_err(sqlite_err)?;
+    let mut insert_original=tx.prepare_cached("INSERT INTO cg_symbols_fts(rowid,name,qualified_name,rel_path,signature) VALUES (?1,?2,?3,?4,?5)").map_err(sqlite_err)?;
+    let path_tokens = split_identifier_tokens(rel_path);
+    // Index only the last declaration for each ID so both FTS indexes share its rowid.
+    let last: HashMap<_, _> = extracted
+        .symbols
+        .iter()
+        .enumerate()
+        .map(|(i, s)| (s.id.as_str(), i))
+        .collect();
+    for (i, sym) in extracted.symbols.iter().enumerate() {
+        if last.get(sym.id.as_str()) != Some(&i) {
+            continue;
+        }
+        insert_symbol
+            .execute(params![
+                sym.id,
+                worktree_id,
+                rel_path,
+                sym.name,
+                sym.qualified_name,
+                sym.kind.as_str(),
+                sym.signature,
+                i64::from(sym.line_start),
+                i64::from(sym.line_end),
+                i64::from(sym.line_span),
+                i64::from(sym.param_count),
+                sym.body_hash,
+                sym.visibility,
+                i64::from(sym.is_exported)
+            ])
+            .map_err(sqlite_err)?;
+        let rowid = tx.last_insert_rowid();
+        insert_tokens
+            .execute(params![
+                rowid,
+                split_identifier_tokens(&format!("{} {}", sym.name, sym.qualified_name)),
+                path_tokens
+            ])
+            .map_err(sqlite_err)?;
+        insert_original
+            .execute(params![
+                rowid,
+                sym.name,
+                sym.qualified_name,
+                rel_path,
+                sym.signature
+            ])
+            .map_err(sqlite_err)?;
+        insert_key
+            .execute(params![
+                sym.id,
+                worktree_id,
+                rel_path,
+                crate::extract::make_stable_symbol_key(
+                    worktree_id,
+                    rel_path,
+                    &sym.qualified_name,
+                    sym.kind
+                )
+            ])
+            .map_err(sqlite_err)?;
+    }
+
+    let mut insert_edge=tx.prepare_cached("INSERT INTO cg_edges \
+                 (worktree_id, src_symbol_id, src_rel_path, dst_name, dst_symbol_id, dst_rel_path, edge_kind, line, confidence,dst_qualifier,dst_scope_rel) \
+                 VALUES (?1, ?2, ?3, ?4, NULL, NULL, ?5, ?6, ?7, ?8, ?9)").map_err(sqlite_err)?;
+    for edge in &extracted.edges {
+        insert_edge
+            .execute(params![
+                worktree_id,
+                edge.src_symbol_id,
+                rel_path,
+                edge.dst_name,
+                edge.edge_kind.as_str(),
+                i64::from(edge.line),
+                edge.confidence,
+                edge.dst_qualifier,
+                edge.dst_scope_rel
+            ])
+            .map_err(sqlite_err)?;
+    }
+
+    Ok(())
+}
+
+fn collect_symbol_names(
+    tx: &Connection,
+    removed_names: &mut HashSet<String>,
+    worktree_id: &str,
+    rel_path: &str,
+) -> T3Result<()> {
+    let mut old = tx
+        .prepare_cached(
+            "SELECT name,qualified_name FROM cg_symbols WHERE worktree_id=?1 AND rel_path=?2",
+        )
+        .map_err(sqlite_err)?;
+    for row in old
+        .query_map(params![worktree_id, rel_path], |r| {
+            Ok((r.get(0)?, r.get(1)?))
+        })
+        .map_err(sqlite_err)?
+    {
+        let (name, qualified) = row.map_err(sqlite_err)?;
+        removed_names.insert(name);
+        removed_names.insert(qualified);
+    }
+    Ok(())
+}
+
+fn delete_file_rows(
+    tx: &Connection,
+    removed_names: &mut HashSet<String>,
+    worktree_id: &str,
+    rel_path: &str,
+) -> T3Result<()> {
+    // A deletion can turn a previously ambiguous call into a unique match.
+    collect_symbol_names(tx, removed_names, worktree_id, rel_path)?;
+    tx.prepare_cached("DELETE FROM cg_edges WHERE worktree_id = ?1 AND src_rel_path = ?2")
+        .map_err(sqlite_err)?
+        .execute(params![worktree_id, rel_path])
+        .map_err(sqlite_err)?;
+    delete_file_symbols(tx, worktree_id, rel_path)
+}
+
+fn delete_fts(
+    conn: &Connection,
+    predicate: &str,
+    args: &[&str],
+    external: bool,
+    contentless: bool,
+) -> T3Result<()> {
+    let main = if external {
+        format!(
+            "INSERT INTO cg_symbols_fts(cg_symbols_fts,rowid,name,qualified_name,rel_path,signature) SELECT 'delete',rowid,name,qualified_name,rel_path,signature FROM cg_symbols WHERE {predicate}"
+        )
+    } else {
+        format!("DELETE FROM cg_symbols_fts WHERE {predicate}")
+    };
+    let tokens = if contentless {
+        format!(
+            "DELETE FROM cg_symbols_fts_tokens WHERE rowid IN (SELECT rowid FROM cg_symbols WHERE {predicate})"
+        )
+    } else {
+        format!(
+            "DELETE FROM cg_symbols_fts_tokens WHERE symbol_id IN (SELECT id FROM cg_symbols WHERE {predicate})"
+        )
+    };
+    for sql in [main, tokens] {
+        conn.prepare_cached(&sql)
+            .and_then(|mut q| q.execute(rusqlite::params_from_iter(args)))
+            .map_err(sqlite_err)?;
+    }
+    Ok(())
+}
+
+fn delete_file_symbols(tx: &Connection, worktree_id: &str, rel_path: &str) -> T3Result<()> {
+    // open_rw upgrades both indexes before any file mutation.
+    delete_fts(
+        tx,
+        "worktree_id=?1 AND rel_path=?2",
+        &[worktree_id, rel_path],
+        true,
+        true,
+    )?;
+    for sql in [
+        "DELETE FROM cg_decl_facts WHERE worktree_id=?1 AND rel_path=?2",
+        "DELETE FROM cg_contract_sites WHERE worktree_id=?1 AND rel_path=?2",
+        "DELETE FROM cg_type_facts WHERE worktree_id=?1 AND rel_path=?2",
+        "DELETE FROM cg_symbol_keys WHERE symbol_id IN (SELECT id FROM cg_symbols WHERE worktree_id=?1 AND rel_path=?2)",
+        "DELETE FROM cg_symbols WHERE worktree_id=?1 AND rel_path=?2",
+        "DELETE FROM cg_files WHERE worktree_id=?1 AND rel_path=?2",
+    ] {
+        tx.prepare_cached(sql)
+            .and_then(|mut stmt| stmt.execute([worktree_id, rel_path]))
+            .map_err(sqlite_err)?;
+    }
+    Ok(())
+}
+
+pub(crate) fn lang_family(rel_path: &str) -> LangFamily {
+    Path::new(rel_path)
+        .extension()
+        .and_then(|s| s.to_str())
+        .and_then(crate::Language::from_extension)
+        .map_or(LangFamily::Other, crate::Language::family)
+}
+
+fn has_camel_test_suffix(orig_file: &str, ext: &str) -> bool {
+    let ext_len = ext.len();
+    if orig_file.len() <= ext_len {
+        return false;
+    }
+    let split = orig_file.len() - ext_len;
+    if !orig_file.is_char_boundary(split) || !orig_file[split..].eq_ignore_ascii_case(ext) {
+        return false;
+    }
+    let stem = &orig_file[..split];
+    stem.eq_ignore_ascii_case("test")
+        || stem.eq_ignore_ascii_case("tests")
+        || stem.ends_with("Test")
+        || stem.ends_with("Tests")
+        || {
+            let low = stem.to_ascii_lowercase();
+            low.ends_with("_test")
+                || low.ends_with("_tests")
+                || low.ends_with("-test")
+                || low.ends_with("-tests")
+                || low.ends_with(".test")
+                || low.ends_with(".tests")
+        }
+}
+
+pub(crate) fn is_test_rel_path(rel_path: &str) -> bool {
+    let orig_file = rel_path.rsplit('/').next().unwrap_or("");
+    let lower = rel_path.to_ascii_lowercase();
+    let mut parts = lower.rsplit('/');
+    let file = parts.next().unwrap_or("");
+    parts.any(|seg| {
+        matches!(
+            seg,
+            "test" | "tests" | "__tests__" | "fixtures" | "testdata"
+        )
+    }) || matches!(file, "tests.rs" | "test.rs")
+        || (file.starts_with("tests_") && file.ends_with(".rs"))
+        || (file.starts_with("test_") && file.ends_with(".py"))
+        || file.contains(".test.")
+        || file.contains(".spec.")
+        || file.contains("_test.")
+        || file.ends_with(".tests.ps1")
+        || [".java", ".kt", ".swift", ".m", ".mm"]
+            .iter()
+            .any(|ext| has_camel_test_suffix(orig_file, ext))
+}
+
+fn rust_crate_root(rel_path: &str) -> Option<String> {
+    let parts: Vec<&str> = rel_path.split('/').collect();
+    if parts.len() >= 3 && parts[0] == "rust" && parts[1] == "crates" {
+        return Some(format!("rust/crates/{}/", parts[2]));
+    }
+    if parts.len() >= 2 && parts[0] == "crates" {
+        return Some(format!("crates/{}/", parts[1]));
+    }
+    None
+}
+
+fn resolve_relative_import(
+    src_rel: &str,
+    import_spec: &str,
+    file_set: &HashSet<String>,
+) -> Option<String> {
+    if !(matches!(import_spec, "." | "..")
+        || import_spec.starts_with("./")
+        || import_spec.starts_with("../"))
+    {
+        return None;
+    }
+    let base_dir = Path::new(src_rel).parent().unwrap_or_else(|| Path::new(""));
+    let joined = base_dir.join(import_spec);
+    let mut parts: Vec<&str> = Vec::new();
+    for comp in joined.components() {
+        match comp {
+            std::path::Component::Normal(os) => {
+                if let Some(s) = os.to_str() {
+                    parts.push(s);
+                }
+            }
+            std::path::Component::ParentDir => {
+                parts.pop()?;
+            }
+            _ => {}
+        }
+    }
+    if parts.is_empty() {
+        return None;
+    }
+    let stem = parts.join("/");
+    if file_set.contains(&stem) {
+        return Some(stem);
+    }
+    for suffix in [
+        ".ts",
+        ".tsx",
+        ".js",
+        ".jsx",
+        ".mjs",
+        ".cjs",
+        "/index.ts",
+        "/index.tsx",
+        "/index.js",
+        "/index.mjs",
+    ] {
+        let cand = format!("{stem}{suffix}");
+        if file_set.contains(&cand) {
+            return Some(cand);
+        }
+    }
+    None
+}
+
+pub(crate) fn split_identifier_tokens(raw: &str) -> String {
+    let mut tokens = Vec::new();
+    let mut chars = raw.char_indices().peekable();
+    let mut prev = ' ';
+    let mut start = 0;
+    while let Some((i, c)) = chars.next() {
+        if !c.is_alphanumeric()
+            || (prev.is_alphanumeric()
+                && (prev.is_numeric() != c.is_numeric()
+                    || (c.is_uppercase()
+                        && (prev.is_lowercase()
+                            || (prev.is_uppercase()
+                                && chars.peek().is_some_and(|(_, next)| next.is_lowercase()))))))
+        {
+            push_token(&mut tokens, &raw[start..i]);
+            if tokens.len() == 48 {
+                return tokens.join(" ");
+            }
+            start = if c.is_alphanumeric() {
+                i
+            } else {
+                i + c.len_utf8()
+            };
+        }
+        prev = c;
+    }
+    if raw.chars().nth(1).is_none() && prev.is_alphanumeric() {
+        return raw.to_ascii_lowercase();
+    }
+    push_token(&mut tokens, &raw[start..]);
+    tokens.join(" ")
+}
+
+fn push_token(tokens: &mut Vec<String>, word: &str) {
+    if word.chars().nth(1).is_some() {
+        let lower = word.to_ascii_lowercase();
+        if !tokens.contains(&lower) {
+            tokens.push(lower);
+        }
+    }
+}
+
+enum FileObservation {
+    SkippedBundle,
+    Unreadable,
+    Unchanged {
+        refresh_meta: bool,
+    },
+    Inherit,
+    Replace {
+        sha: String,
+        output: crate::extract::FileExtraction,
+        facts: Vec<TypeFact>,
+        side: crate::extract::SideFacts,
+    },
+}
+
+fn begin<'a>(conn: &'a Connection, tx: &mut Option<rusqlite::Transaction<'a>>) -> T3Result<()> {
+    if tx.is_none() {
+        *tx = Some(conn.unchecked_transaction().map_err(sqlite_err)?);
+    }
+    Ok(())
+}
+
+type Snapshot = (String, std::collections::BTreeSet<String>);
+fn dirty_union(
+    previous: &str,
+    current: Option<&Snapshot>,
+) -> Option<std::collections::BTreeSet<String>> {
+    let (fingerprint, paths) = current?;
+    let (old, mut union): Snapshot = serde_json::from_str(previous).ok()?;
+    union.extend(paths.iter().cloned());
+    if old != *fingerprint
+        || union
+            .iter()
+            .any(|p| p.ends_with('/') || p.rsplit('/').next() == Some(".gitignore"))
+    {
+        return None;
+    }
+    Some(union)
+}
+
+impl RustGraph {
+    /// Stable cache identity, including the complete project scope and overlay.
+    pub fn resident_key(&self) -> crate::resident::ResidentProjectKey {
+        crate::resident::ResidentProjectKey {
+            canonical_slug: self.canonical_slug.clone(),
+            scope_hash: self.scope_hash.clone(),
+            worktree_id: self.public_worktree_id.clone(),
+        }
+    }
+
+    /// Freeze one read transaction. None requests SQLite fallback.
+    pub fn build_resident_snapshot(
+        &self,
+        budget: &crate::resident::MemoryBudget,
+    ) -> T3Result<Option<std::sync::Arc<crate::resident::GraphSnapshot>>> {
+        crate::resident::build(self, budget, |bytes| budget.try_acquire(bytes))
+    }
+}

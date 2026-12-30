@@ -1,0 +1,11 @@
+allow-unwrap-in-tests = true
+allow-expect-in-tests = true
+allow-unwrap-in-consts = false
+allow-expect-in-consts = false
+
+# Ban unbounded channels (no backpressure). Verified: this passes
+# `cargo clippy --all-targets -- -D warnings` even with no tokio dependency,
+# because clippy matches the DefPath only when the call is present.
+disallowed-methods = [
+    { path = "tokio::sync::mpsc::unbounded_channel", reason = "Use a bounded channel with explicit backpressure" },
+]

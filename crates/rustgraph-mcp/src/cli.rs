@@ -1,0 +1,146 @@
+use crate::{Result, Session, diff, serve, tools};
+use serde_json::{Value, json};
+use std::{env, path::PathBuf};
+use t3_core::VerifiedProjectIdentity;
+use t3_rustgraph::{RustGraph, context::ContextView, hook_recall_readonly};
+
+const HELP: &str = "rustgraph [--root DIR] [--data-dir DIR] COMMAND
+  mcp [--readonly]
+  index | status | hook [--prompt TEXT]
+  search QUERY [--lang LANG] [--kind KIND] [--limit N]
+  callers SYMBOL | callees SYMBOL [--depth N] [--limit N]
+  impact SYMBOL [--depth N]
+  context-pack [--query Q] [--symbol S]... [--file F]... [--budget N] [--format markdown|json]
+  review-brief [--base REF] [--changes-json JSON] [--budget N] [--format markdown|json]
+  select-tests [--base REF] [--file F]... [--max-tests N]
+  --version, -V | --help, -h";
+
+fn default_dir() -> PathBuf {
+    let var = |name: &str| {
+        env::var_os(name)
+            .filter(|v| !v.is_empty())
+            .map(PathBuf::from)
+    };
+    var("RUSTGRAPH_DATA_DIR")
+        .or_else(|| var("XDG_CACHE_HOME").map(|p| p.join("rustgraph")))
+        .or_else(|| var("HOME").map(|p| p.join(".cache/rustgraph")))
+        .unwrap_or_else(|| env::temp_dir().join("rustgraph-cache"))
+}
+pub fn run() -> Result<()> {
+    let mut args = env::args().skip(1);
+    let mut root = PathBuf::from(".");
+    let mut data = None;
+    let mut readonly = false;
+    let mut command = String::new();
+    let mut params = json!({});
+    let mut prompt = None;
+    let mut files = Vec::new();
+    let mut symbols = Vec::new();
+    let mut positional = None;
+    while let Some(arg) = args.next() {
+        let mut next = || {
+            args.next()
+                .ok_or_else(|| format!("missing value for {arg}"))
+        };
+        match arg.as_str() {
+            "-h" | "--help" => {
+                println!("{HELP}");
+                return Ok(());
+            }
+            "-V" | "--version" => {
+                println!("rustgraph {}", env!("CARGO_PKG_VERSION"));
+                return Ok(());
+            }
+            "--root" => root = next()?.into(),
+            "--data-dir" => data = Some(PathBuf::from(next()?)),
+            "--readonly" => readonly = true,
+            "--prompt" => prompt = Some(next()?),
+            "--symbol" => symbols.push(next()?),
+            "--file" => files.push(next()?),
+            "--base" => params["base_ref"] = next()?.into(),
+            "--changes-json" => params["changes"] = serde_json::from_str(&next()?)?,
+            "--query" | "--lang" | "--kind" | "--format" => params[&arg[2..]] = next()?.into(),
+            "--depth" | "--limit" | "--budget" | "--max-tests" => {
+                let key = match arg.as_str() {
+                    "--budget" => "budget_bytes",
+                    "--max-tests" => "max_tests",
+                    _ => &arg[2..],
+                };
+                params[key] = next()?.parse::<u32>()?.into();
+            }
+            _ if arg.starts_with('-') => return Err(format!("unknown option {arg}").into()),
+            _ if command.is_empty() => command = arg.replace('-', "_"),
+            _ if positional.is_none() => positional = Some(arg),
+            _ => return Err("too many arguments".into()),
+        }
+    }
+    if command.is_empty() {
+        return Err(HELP.into());
+    }
+    if readonly && command != "mcp" || prompt.is_some() && command != "hook" {
+        return Err("invalid command options".into());
+    }
+    if !symbols.is_empty() {
+        params["symbols"] = json!(symbols);
+    }
+    if !files.is_empty() {
+        params[if command == "select_tests" {
+            "changed_files"
+        } else {
+            "files"
+        }] = json!(files);
+    }
+    if let Some(word) = positional {
+        let key = match command.as_str() {
+            "search" => "query",
+            "callers" | "callees" | "impact" => "symbol",
+            _ => return Err("unexpected positional argument".into()),
+        };
+        params[key] = word.into();
+    }
+    let data = data.unwrap_or_else(default_dir);
+    if matches!(command.as_str(), "index" | "hook" | "mcp") && params != json!({}) {
+        return Err("unexpected command options".into());
+    }
+    match command.as_str() {
+        "mcp" => return serve(Session::new(root, data, readonly)),
+        "index" => {
+            let (_, report) =
+                RustGraph::open_or_sync(&data, &VerifiedProjectIdentity::bind(root)?)?;
+            println!("{}", serde_json::to_string(&report)?);
+        }
+        "hook" => {
+            let id = VerifiedProjectIdentity::bind(root)?;
+            let payload = match crate::storage::readonly(&data, &id)?.0 {
+                Some(graph) => {
+                    let mut v = serde_json::to_value(hook_recall_readonly(
+                        ContextView::Store(&graph),
+                        prompt.as_deref(),
+                        8,
+                        6,
+                        8,
+                    )?)?;
+                    v["available"] = true.into();
+                    v
+                }
+                None => json!({"available":false,"stale":false,"hits":[],"skeleton":null}),
+            };
+            println!("{payload}");
+        }
+        name => {
+            if name == "select_tests" {
+                let base = params.as_object_mut().and_then(|p| p.remove("base_ref"));
+                if params.get("changed_files").is_none() {
+                    let paths = diff::changes(&root, base.as_ref().and_then(Value::as_str))?
+                        .into_iter()
+                        .map(|c| c.rel_path)
+                        .collect::<std::collections::BTreeSet<_>>();
+                    params["changed_files"] = json!(paths);
+                }
+            }
+            let args = tools::validate(name, params)?;
+            println!("{}", Session::new(root, data, false).call(name, args)?);
+        }
+    }
+    Ok(())
+}

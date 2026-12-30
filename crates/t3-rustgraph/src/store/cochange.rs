@@ -1,0 +1,347 @@
+//! Bounded Git history, computed after structural sync releases its SQLite transaction.
+use super::*;
+use crate::census::is_ignored_rel_path;
+use std::{
+    cmp::Reverse,
+    io::Read,
+    process::{Command, Stdio},
+    rc::Rc,
+    sync::mpsc,
+    thread,
+    time::Duration,
+};
+
+const COCHANGE_VERSION: &str = "1";
+const MAX_COCHANGE_COMMITS: usize = 300;
+const MAX_FILES_PER_COMMIT: usize = 30;
+const MIN_COCHANGE_COMMITS: u32 = 3;
+const MIN_COCHANGE_JACCARD: f64 = 0.25;
+const MAX_PEERS_PER_FILE: usize = 16;
+const MAX_COCHANGE_ROWS: usize = 50_000;
+const MAX_GIT_LOG_BYTES: usize = 4 * 1024 * 1024;
+const GIT_LOG_TIMEOUT_MS: u64 = 3000;
+
+fn shallow_sig(root: &Path) -> String {
+    let Some(parent) = root.ancestors().find(|d| d.join(".git").exists()) else {
+        return "absent".into();
+    };
+    let mut git = parent.join(".git");
+    if git.is_file()
+        && let Ok(pointer) = fs::read_to_string(&git)
+        && let Some(dir) = pointer.strip_prefix("gitdir: ")
+    {
+        git = parent.join(dir.trim_end());
+    }
+    if let Ok(dir) = fs::read_to_string(git.join("commondir")) {
+        git = git.join(dir.trim_end());
+    }
+    let Ok(meta) = fs::metadata(git.join("shallow")) else {
+        return "absent".into();
+    };
+    let ns = meta
+        .modified()
+        .ok()
+        .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
+        .map_or(0, |d| d.as_nanos());
+    format!("exists:{}:{ns}", meta.len())
+}
+
+fn git(root: &Path, args: &[&str], deadline: Instant) -> Option<Vec<u8>> {
+    let mut cmd = Command::new("git");
+    for key in [
+        "GIT_TRACE",
+        "GIT_TRACE_SETUP",
+        "GIT_TRACE_PERFORMANCE",
+        "GIT_TRACE_PACKET",
+        "GIT_TRACE2",
+        "GIT_TRACE2_EVENT",
+        "GIT_TRACE2_PERF",
+    ] {
+        cmd.env_remove(key);
+    }
+    let mut child = cmd
+        .arg("-C")
+        .arg(root)
+        .args(args)
+        .env("GIT_OPTIONAL_LOCKS", "0")
+        .env("GIT_NO_LAZY_FETCH", "1")
+        .env("GIT_TERMINAL_PROMPT", "0")
+        .stdin(Stdio::null())
+        .stderr(Stdio::null())
+        .stdout(Stdio::piped())
+        .spawn()
+        .ok()?;
+    let result = (|| {
+        let stdout = child.stdout.take()?;
+        let (tx, rx) = mpsc::channel();
+        thread::Builder::new()
+            .spawn(move || {
+                let mut bytes = Vec::new();
+                let read = stdout
+                    .take((MAX_GIT_LOG_BYTES + 1) as u64)
+                    .read_to_end(&mut bytes);
+                let _ = tx.send(read.map(|_| bytes));
+            })
+            .ok()?;
+        let bytes = rx
+            .recv_timeout(deadline.checked_duration_since(Instant::now())?)
+            .ok()?
+            .ok()?;
+        if bytes.len() > MAX_GIT_LOG_BYTES {
+            return None;
+        }
+        // EOF alone does not guarantee the child exited.
+        while Instant::now() < deadline {
+            if let Some(status) = child.try_wait().ok()? {
+                return status.success().then_some(bytes);
+            }
+            thread::sleep(Duration::from_millis(1));
+        }
+        None
+    })();
+    if result.is_none() {
+        let _ = child.kill();
+        let _ = child.wait();
+    }
+    result
+}
+
+fn commits<'a>(bytes: &'a [u8], mut visit: impl FnMut(&[&'a [u8]])) {
+    let mut files = Vec::new();
+    let mut first = false;
+    let mut seen_header = false;
+    for token in bytes.split(|&b| b == 0) {
+        if matches!(token.len(), 41 | 65)
+            && token[0] == 0x1e
+            && token[1..].iter().all(u8::is_ascii_hexdigit)
+        {
+            visit(&files);
+            files.clear();
+            first = true;
+            seen_header = true;
+        } else if seen_header && files.len() <= MAX_FILES_PER_COMMIT {
+            let name = if first {
+                first = false;
+                token.strip_prefix(b"\n").unwrap_or(token)
+            } else {
+                token
+            };
+            if !name.is_empty() && !files.contains(&name) {
+                files.push(name);
+            }
+        }
+    }
+    visit(&files);
+}
+
+struct Pair {
+    a: Rc<str>,
+    b: Rc<str>,
+    count: u32,
+    weight_x10000: u16,
+}
+pub(crate) fn quantize(weight: f64) -> u16 {
+    (weight * 10_000.0).round().clamp(0.0, 10_000.0) as u16
+}
+pub(crate) fn weight(value: u16) -> f64 {
+    f64::from(value) / 10_000.0
+}
+
+fn compute(root: &Path) -> Option<Vec<Pair>> {
+    let deadline = Instant::now() + Duration::from_millis(GIT_LOG_TIMEOUT_MS);
+    let prefix = if root.join(".git").exists() {
+        String::new()
+    } else {
+        let s = String::from_utf8(git(root, &["rev-parse", "--show-prefix"], deadline)?).ok()?;
+        s.strip_suffix('\n')?.to_owned()
+    };
+    let bytes = git(
+        root,
+        &[
+            "log",
+            "--no-show-signature",
+            "--no-merges",
+            "--no-renames",
+            "-z",
+            "--name-only",
+            "--format=tformat:%x1e%H",
+            "-n",
+            &MAX_COCHANGE_COMMITS.to_string(),
+            "--",
+            ".",
+        ],
+        deadline,
+    )?;
+    let guard = SafePathGuard::open_existing_dir_no_follow(root).ok()?;
+    let mut cache = HashMap::new();
+    let mut singles = HashMap::new();
+    let mut pairs = HashMap::<_, u32>::new();
+    commits(&bytes, |raw| {
+        if raw.is_empty() || raw.len() > MAX_FILES_PER_COMMIT {
+            return;
+        }
+        let mut files = Vec::new();
+        for name in raw {
+            let Ok(name) = std::str::from_utf8(name) else {
+                continue;
+            };
+            let normalized = name.replace('\\', "/");
+            let Some(rel) = normalized.strip_prefix(&prefix) else {
+                continue;
+            };
+            let p = rel.strip_prefix("./").unwrap_or(rel);
+            if *cache.entry(p.to_owned()).or_insert_with(|| {
+                !is_ignored_rel_path(p) && guard.open_regular_nofollow(p).is_ok()
+            }) {
+                files.push(Rc::<str>::from(p));
+            }
+        }
+        files.sort_unstable();
+        files.dedup();
+        for (i, a) in files.iter().enumerate() {
+            *singles.entry(a.clone()).or_insert(0u32) += 1;
+            for b in &files[i + 1..] {
+                *pairs.entry((a.clone(), b.clone())).or_default() += 1;
+            }
+        }
+    });
+    let mut rows: Vec<_> = pairs
+        .into_iter()
+        .filter_map(|((a, b), count)| {
+            if count < MIN_COCHANGE_COMMITS {
+                return None;
+            }
+            let w = f64::from(count) / f64::from(singles[&a] + singles[&b] - count);
+            (w >= MIN_COCHANGE_JACCARD).then(|| Pair {
+                a,
+                b,
+                count,
+                weight_x10000: quantize(w),
+            })
+        })
+        .collect();
+    rows.sort_unstable_by(|a, b| {
+        let score = |p: &Pair| (Reverse(p.weight_x10000), Reverse(p.count));
+        score(a)
+            .cmp(&score(b))
+            .then_with(|| (&a.a, &a.b).cmp(&(&b.a, &b.b)))
+    });
+    let mut ranks = HashMap::new();
+    rows.retain(|p| {
+        let mut top = false;
+        for f in [&p.a, &p.b] {
+            let n = ranks.entry(f.clone()).or_insert(0);
+            *n += 1;
+            top |= *n <= MAX_PEERS_PER_FILE;
+        }
+        top
+    });
+    rows.truncate(MAX_COCHANGE_ROWS);
+    Some(rows)
+}
+
+pub(super) fn refresh(conn: &mut Connection, root: &Path, wt: &str, head: &str) -> T3Result<()> {
+    let input = if head.is_empty() {
+        "none".into()
+    } else {
+        format!("v{COCHANGE_VERSION}:{head}:shallow={}", shallow_sig(root))
+    };
+    let [v, i, c] =
+        ["cochange_version", "cochange_input", "cochange_complete"].map(|k| scope_key(k, wt));
+    // A failed attempt is also cached until the history boundary changes.
+    if version_matches(conn, &v, COCHANGE_VERSION)?
+        && version_matches(conn, &i, &input)?
+        && matches!(meta_or(conn, &c, "")?.as_str(), "0" | "1")
+    {
+        return Ok(());
+    }
+    let rows = if head.is_empty() {
+        Some(vec![])
+    } else {
+        compute(root)
+    };
+    let tx = conn
+        .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
+        .map_err(sqlite_err)?;
+    tx.execute("DELETE FROM cg_cochange WHERE worktree_id=?1", [wt])
+        .map_err(sqlite_err)?;
+    if let Some(rows) = &rows {
+        let now = now_epoch_ms();
+        let mut insert = tx
+            .prepare(
+                "INSERT INTO cg_cochange(worktree_id,file_a,file_b,co_commits,weight,updated_at_ms)
+             VALUES(?1,?2,?3,?4,?5,?6)",
+            )
+            .map_err(sqlite_err)?;
+        for p in rows {
+            insert
+                .execute(params![
+                    wt,
+                    &*p.a,
+                    &*p.b,
+                    p.count,
+                    weight(p.weight_x10000),
+                    now
+                ])
+                .map_err(sqlite_err)?;
+        }
+    }
+    set_meta(&tx, &v, COCHANGE_VERSION)?;
+    set_meta(&tx, &i, &input)?;
+    set_meta(&tx, &c, if rows.is_some() { "1" } else { "0" })?;
+    tx.commit().map_err(sqlite_err)
+}
+
+pub(crate) fn scan(
+    g: &RustGraph,
+    path: Option<&str>,
+    mut visit: impl FnMut(&str, &str, u32, u16) -> bool,
+) -> T3Result<bool> {
+    let conn = &g.conn;
+    if !has_table(conn, "cg_cochange")? || !has_table(conn, "cg_meta")? {
+        return Ok(true);
+    }
+    let scope_id = g.storage_wt();
+    let mut wt = scope_id.as_str();
+    if !wt.is_empty()
+        && !conn
+            .query_row(
+                "SELECT EXISTS(SELECT 1 FROM cg_meta WHERE key=?1)",
+                [scope_key("cochange_version", wt)],
+                |r| r.get::<_, bool>(0),
+            )
+            .map_err(sqlite_err)?
+    {
+        wt = "";
+    }
+    if !version_matches(conn, &scope_key("cochange_version", wt), COCHANGE_VERSION)?
+        || !version_matches(conn, &scope_key("cochange_complete", wt), "1")?
+    {
+        return Ok(true);
+    }
+    let sql = if path.is_some() {
+        "SELECT file_a,file_b,co_commits,weight FROM cg_cochange WHERE worktree_id=?1 AND file_a=?2
+         UNION ALL
+         SELECT file_a,file_b,co_commits,weight FROM cg_cochange WHERE worktree_id=?1 AND file_b=?2"
+    } else {
+        "SELECT file_a,file_b,co_commits,weight FROM cg_cochange WHERE worktree_id=?1"
+    };
+    let mut stmt = conn.prepare_cached(sql).map_err(sqlite_err)?;
+    let mut rows = if let Some(p) = path {
+        stmt.query([wt, p])
+    } else {
+        stmt.query([wt])
+    }
+    .map_err(sqlite_err)?;
+    while let Some(r) = rows.next().map_err(sqlite_err)? {
+        if !visit(
+            text_field(r, 0)?,
+            text_field(r, 1)?,
+            r.get(2).map_err(sqlite_err)?,
+            quantize(r.get(3).map_err(sqlite_err)?),
+        ) {
+            return Ok(false);
+        }
+    }
+    Ok(true)
+}

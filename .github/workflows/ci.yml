@@ -1,0 +1,115 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+
+permissions: { contents: read }
+
+jobs:
+  ci:
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, macos-latest]
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: "1.100.1"
+          components: "rustfmt, clippy"
+      - uses: Swatinem/rust-cache@v2
+      - name: Format check
+        run: cargo fmt --all -- --check
+      - name: Clippy
+        run: cargo clippy --workspace --all-targets -- -D warnings
+      - name: Test
+        run: cargo test --workspace
+      - name: Build release binary
+        run: cargo build --release -p rustgraph-mcp
+      - name: Smoke test (version and MCP handshake)
+        run: |
+          ./target/release/rustgraph --version
+          python3 - <<'PY'
+          import json
+          import shutil
+          import subprocess
+          import tempfile
+          from pathlib import Path
+
+          binary = str(Path("./target/release/rustgraph").resolve())
+          version_out = subprocess.run(
+              [binary, "--version"], check=True, capture_output=True, text=True
+          ).stdout.strip()
+          expected_version = version_out.split()[-1]
+          expected_tools = [
+              "rustgraph_status",
+              "rustgraph_skeleton",
+              "rustgraph_search",
+              "rustgraph_callers",
+              "rustgraph_callees",
+              "rustgraph_impact",
+              "rustgraph_blast_siblings",
+              "rustgraph_context_pack",
+              "rustgraph_read_evidence",
+              "rustgraph_review_brief",
+              "rustgraph_cochange_peers",
+              "rustgraph_select_tests",
+          ]
+          tmp = tempfile.mkdtemp(prefix="rustgraph-smoke-")
+          proc = None
+          try:
+              proc = subprocess.Popen(
+                  [binary, "--data-dir", tmp, "mcp", "--root", tmp],
+                  stdin=subprocess.PIPE,
+                  stdout=subprocess.PIPE,
+                  text=True,
+              )
+
+              def send(obj):
+                  proc.stdin.write(json.dumps(obj) + "\n")
+                  proc.stdin.flush()
+
+              def recv():
+                  line = proc.stdout.readline()
+                  assert line, "server closed stdout unexpectedly"
+                  return json.loads(line)
+
+              send({
+                  "jsonrpc": "2.0",
+                  "id": 1,
+                  "method": "initialize",
+                  "params": {"protocolVersion": "2024-11-05"},
+              })
+              init = recv()
+              info = init["result"]["serverInfo"]
+              assert info["name"] == "rustgraph", info
+              assert info["version"] == expected_version, (info, expected_version)
+              send({"jsonrpc": "2.0", "method": "notifications/initialized"})
+              send({"jsonrpc": "2.0", "id": 2, "method": "tools/list", "params": {}})
+              tools = recv()
+              names = sorted(tool["name"] for tool in tools["result"]["tools"])
+              assert names == sorted(expected_tools), names
+              print("MCP smoke OK:", info["name"], info["version"], len(names), "tools")
+          finally:
+              if proc is not None:
+                  try:
+                      proc.stdin.close()
+                  except Exception:
+                      pass
+                  proc.terminate()
+                  proc.wait(timeout=10)
+              shutil.rmtree(tmp, ignore_errors=True)
+          PY
+
+  deny:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: "1.100.1"
+      - uses: EmbarkStudios/cargo-deny-action@v2

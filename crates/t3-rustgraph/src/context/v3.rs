@@ -1,0 +1,846 @@
+use super::*;
+use crate::{ContractSiteHit, MultiSeedRequest};
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ContextRequestV3 {
+    #[serde(default)]
+    pub query: Option<String>,
+    #[serde(default)]
+    pub symbols: Vec<String>,
+    #[serde(default)]
+    pub files: Vec<String>,
+    #[serde(default)]
+    pub lang: Option<String>,
+    #[serde(default)]
+    pub changes: Vec<ChangedRange>,
+    #[serde(default = "default_v3_budget")]
+    pub budget_bytes: usize,
+    #[serde(default = "default_v3_anchors")]
+    pub max_anchors: usize,
+    #[serde(default = "default_v3_evidence")]
+    pub max_evidence: usize,
+    /// Per-anchor window before merging nearby ranges. Zero selects 48 lines.
+    #[serde(default)]
+    pub max_evidence_span_lines: u32,
+    #[serde(default = "default_v3_tests")]
+    pub max_tests: usize,
+    #[serde(default = "default_true")]
+    pub include_contract_peers: bool,
+    #[serde(default)]
+    pub test_profile: Option<TestCostProfile>,
+}
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct EvidenceRef {
+    pub id: String,
+    pub rel_path: String,
+    pub file_sha: String,
+    pub line_start: u32,
+    pub line_end: u32,
+    pub reason: String,
+    pub obligation_ids: Vec<String>,
+    pub stamp: String,
+}
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct TieredSummaryItem {
+    pub tier: u8,
+    pub rel_path: String,
+    pub qualified_name: String,
+    pub kind: String,
+    pub line_start: u32,
+    pub line_end: u32,
+    pub signature: String,
+    pub relation: String,
+}
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ContextPackV3 {
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub cochange_related: Vec<crate::CoChangeHit>,
+    pub freshness: String,
+    pub coverage: String,
+    pub anchors: Vec<AnchorFact>,
+    pub tiered_items: Vec<TieredSummaryItem>,
+    pub evidence_refs: Vec<EvidenceRef>,
+    pub unresolved_obligations: Vec<ChangeObligation>,
+    pub contract_peers: Vec<ContractSiteHit>,
+    pub test_plan: ObligationTestPlan,
+    pub affected_files: Vec<String>,
+    pub estimated_bytes: usize,
+    pub truncated: bool,
+    pub unknowns: Vec<String>,
+}
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct EvidenceSnippet {
+    pub id: String,
+    pub rel_path: String,
+    pub line_start: u32,
+    pub line_end: u32,
+    pub stamp: String,
+    pub status: String,
+    pub content: Option<String>,
+    pub current_file_sha: Option<String>,
+}
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "camelCase")]
+pub struct ReadEvidenceReport {
+    pub snippets: Vec<EvidenceSnippet>,
+    pub total_bytes: usize,
+    pub truncated: bool,
+}
+
+fn default_v3_budget() -> usize {
+    8000
+}
+fn default_v3_anchors() -> usize {
+    12
+}
+fn default_v3_evidence() -> usize {
+    16
+}
+fn default_v3_tests() -> usize {
+    10
+}
+impl Default for ContextRequestV3 {
+    fn default() -> Self {
+        Self {
+            query: None,
+            symbols: vec![],
+            files: vec![],
+            lang: None,
+            changes: vec![],
+            budget_bytes: default_v3_budget(),
+            max_anchors: default_v3_anchors(),
+            max_evidence: default_v3_evidence(),
+            max_evidence_span_lines: 0,
+            max_tests: default_v3_tests(),
+            include_contract_peers: true,
+            test_profile: None,
+        }
+    }
+}
+
+fn item(s: &SymbolHit, tier: u8, relation: &str) -> TieredSummaryItem {
+    TieredSummaryItem {
+        tier,
+        rel_path: s.rel_path.clone(),
+        qualified_name: s.qualified_name.clone(),
+        kind: s.kind.clone(),
+        line_start: s.line_start,
+        line_end: s.line_end,
+        signature: s.signature.clone(),
+        relation: relation.into(),
+    }
+}
+fn seeds(
+    a: &dyn ContextAdapter,
+    r: &ContextRequestV3,
+    unknowns: &mut Vec<String>,
+) -> T3Result<Vec<String>> {
+    let mut ids = Vec::new();
+    let mut seen = HashSet::new();
+    let mut add = |s: SymbolHit| {
+        if r.lang
+            .as_deref()
+            .is_none_or(|l| same_lang_family(&s.lang, l))
+            && seen.insert(s.id.clone())
+        {
+            ids.push(s.id);
+        }
+    };
+    for t in r
+        .symbols
+        .iter()
+        .chain(extract_prompt_code_tokens(r.query.as_deref().unwrap_or_default()).iter())
+    {
+        let t = t.trim();
+        if t.is_empty() {
+            continue;
+        }
+        let mut found = a.resolve(t)?;
+        if found.is_empty() {
+            found = a.search(t, r.lang.as_deref(), None, 64)?;
+        }
+        if found.is_empty() {
+            unknowns.push(format!("unmatched_term:{t}"));
+        }
+        for s in found {
+            add(s);
+        }
+    }
+    for p in &r.files {
+        let found = a.symbols_in_file(&normalize_rel_path(p))?;
+        if found.is_empty() {
+            unknowns.push(format!("unmatched_file:{p}"));
+        }
+        for s in found {
+            add(s);
+        }
+    }
+    for c in &r.changes {
+        for s in a.symbols_in_file(&normalize_rel_path(&c.rel_path))? {
+            if (c.new_line_start, c.new_line_end) == (0, 0)
+                || s.line_start <= c.new_line_end && s.line_end >= c.new_line_start
+            {
+                add(s);
+            }
+        }
+    }
+    Ok(ids)
+}
+fn interval(path: &str, start: u32, end: u32, reason: &str) -> EvidenceRef {
+    EvidenceRef {
+        id: String::new(),
+        rel_path: path.into(),
+        file_sha: String::new(),
+        line_start: start.max(1),
+        line_end: end.max(start).max(1),
+        reason: reason.into(),
+        obligation_ids: vec![],
+        stamp: String::new(),
+    }
+}
+fn evidence(a: &dyn ContextAdapter, p: &ContextPackV3, cap: u32) -> T3Result<Vec<EvidenceRef>> {
+    let cap = if cap == 0 { 48 } else { cap };
+    let mut ranges = vec![];
+    let mut weights = BTreeMap::new();
+    for s in &p.anchors {
+        ranges.push(interval(
+            &s.rel_path,
+            s.line_start,
+            s.line_end
+                .min(s.line_start.saturating_add(cap.saturating_sub(1))),
+            "anchor",
+        ));
+    }
+    for o in &p.unresolved_obligations {
+        let mut r = interval(
+            &o.target_path,
+            o.line.saturating_sub(2),
+            o.line.saturating_add(2),
+            "obligation",
+        );
+        weights.insert(&o.id, obligations::rank(&o.priority));
+        r.obligation_ids.push(o.id.clone());
+        ranges.push(r);
+    }
+    for site in &p.contract_peers {
+        ranges.push(interval(&site.rel_path, site.line, site.line, "contract"));
+    }
+    ranges.sort_by(|a, b| {
+        (&a.rel_path, a.line_start, a.line_end).cmp(&(&b.rel_path, b.line_start, b.line_end))
+    });
+    let mut merged: Vec<EvidenceRef> = vec![];
+    for mut r in ranges {
+        if let Some(last) = merged.last_mut()
+            && last.rel_path == r.rel_path
+            && r.line_start <= last.line_end.saturating_add(4)
+        {
+            last.line_end = last.line_end.max(r.line_end);
+            last.obligation_ids.append(&mut r.obligation_ids);
+            if !last.obligation_ids.is_empty() {
+                last.reason = "obligation".into();
+            }
+            continue;
+        }
+        let Some(sha) = a.file_sha(&r.rel_path)? else {
+            continue;
+        };
+        r.file_sha = sha;
+        merged.push(r);
+    }
+    for r in &mut merged {
+        r.stamp = format!("{}:{}-{}", r.file_sha, r.line_start, r.line_end);
+        r.id = sha256_hex(format!("{}:{}-{}", r.rel_path, r.line_start, r.line_end).as_bytes())
+            [..20]
+            .into();
+    }
+    let score = |r: &EvidenceRef| {
+        r.obligation_ids
+            .iter()
+            .map(|id| u64::from(weights[id]) + 1)
+            .sum::<u64>()
+    };
+    let span = |r: &EvidenceRef| u64::from(r.line_end - r.line_start) + 1;
+    merged.sort_by(|a, b| {
+        (score(b) * span(a))
+            .cmp(&(score(a) * span(b)))
+            .then_with(|| a.reason.cmp(&b.reason))
+            .then_with(|| {
+                (&a.rel_path, a.line_start, a.line_end).cmp(&(
+                    &b.rel_path,
+                    b.line_start,
+                    b.line_end,
+                ))
+            })
+    });
+    Ok(merged)
+}
+/// Build a layered summary from one shared reverse traversal.
+pub fn context_pack_v3(view: ContextView<'_>, req: &ContextRequestV3) -> T3Result<ContextPackV3> {
+    let _pin = pin(view)?;
+    with_adapter(view, |a| {
+        let mut unknowns = vec![];
+        let mut targets = seeds(a, req, &mut unknowns)?;
+        let cap = req.max_anchors.clamp(1, 64);
+        let mut truncated = targets.len() > cap;
+        targets.truncate(cap);
+        let bfs = multi_source_bfs(
+            view,
+            &MultiSeedRequest {
+                targets,
+                incoming: true,
+                max_depth: 2,
+                max_nodes: 2048,
+                include_contract_peers: req.include_contract_peers,
+            },
+        )?;
+        truncated |= bfs.truncated_seed_mask != 0 || bfs.seeds_truncated;
+        let mut peers: BTreeSet<_> = bfs.contract_peers.iter().cloned().collect();
+        let mut anchors = vec![];
+        let mut tiered_items = vec![];
+        let mut files = BTreeSet::new();
+        let mut seen = HashSet::new();
+        for s in bfs.seeds.iter().cloned() {
+            if req.include_contract_peers {
+                foundation::peers(a, &s.id, Some("consumer"), &mut peers)?;
+            }
+            files.insert(s.rel_path.clone());
+            seen.insert(s.id.clone());
+            tiered_items.push(item(&s, 0, "anchor"));
+            anchors.push(AnchorFact {
+                id: s.id,
+                rel_path: s.rel_path,
+                qualified_name: s.qualified_name,
+                kind: s.kind,
+                line_start: s.line_start,
+                line_end: s.line_end,
+                caller_count: s.caller_count,
+                callee_count: s.callee_count,
+                score: 1.0,
+            });
+        }
+        // The reverse traversal owns the seed masks. Fetch immediate callees
+        // in one forward batch without starting per-anchor walks.
+        let ids: Vec<_> = anchors.iter().map(|s| s.id.clone()).collect();
+        let mut forward = a.batch_neighbors(&ids, false, 2049)?;
+        let mut callees = vec![];
+        for id in &ids {
+            for edge in forward.remove(id).unwrap_or_default() {
+                if callees.len() >= 2048 {
+                    truncated = true;
+                    break;
+                }
+                if let (Some(id), Some(path)) = (edge.dst_symbol_id, edge.dst_rel_path) {
+                    callees.push((id, path));
+                }
+            }
+        }
+        let mut cache = HashMap::new();
+        for (id, path, tier, relation) in callees
+            .iter()
+            .map(|(id, path)| (id, path, 1, "callee"))
+            .chain(
+                bfs.nodes
+                    .iter()
+                    .map(|n| (&n.symbol_id, &n.rel_path, n.min_depth as u8, "caller")),
+            )
+            .chain(
+                peers
+                    .iter()
+                    .map(|s| (&s.owner_symbol_id, &s.rel_path, 2, "contract")),
+            )
+        {
+            files.insert(path.clone());
+            if !seen.insert(id.clone()) {
+                continue;
+            }
+            if bfs.nodes.len() + callees.len() + peers.len() <= 8 {
+                if let Some(s) = a.resolve(id)?.iter().find(|s| s.id == *id) {
+                    tiered_items.push(item(s, tier, relation));
+                }
+                continue;
+            }
+            if !cache.contains_key(path) {
+                cache.insert(path, a.symbols_in_file(path)?);
+            }
+            if let Some(s) = cache[path].iter().find(|s| s.id == *id) {
+                tiered_items.push(item(s, tier, relation));
+            }
+        }
+        let (unresolved_obligations, test_plan) = if req.changes.is_empty() {
+            (
+                vec![],
+                test_select::select(
+                    view,
+                    &[],
+                    &files
+                        .iter()
+                        .filter(|p| !is_test_rel_path(p))
+                        .cloned()
+                        .collect::<Vec<_>>(),
+                    req.test_profile.as_ref(),
+                    req.max_tests,
+                    Some(&bfs),
+                )?,
+            )
+        } else {
+            let report = obligations::impact_between_inner(
+                None,
+                view,
+                &ImpactBetweenRequest {
+                    changes: req.changes.clone(),
+                    max_tests: req.max_tests,
+                    test_profile: req.test_profile.clone(),
+                    ..Default::default()
+                },
+                false,
+            )?;
+            unknowns.extend(report.degraded_reasons);
+            unknowns.extend(report.unknowns);
+            files.extend(req.changes.iter().map(|c| normalize_rel_path(&c.rel_path)));
+            files.extend(report.obligations.iter().map(|o| o.target_path.clone()));
+            (report.unresolved_obligations, report.test_plan)
+        };
+        let paths: Vec<_> = req
+            .files
+            .iter()
+            .chain(req.changes.iter().map(|c| &c.rel_path))
+            .chain(anchors.iter().map(|a| &a.rel_path))
+            .cloned()
+            .collect();
+        let mut p = ContextPackV3 {
+            cochange_related: cochange_peers(view, &paths, 12)?,
+            freshness: if a.snapshot_stale()? {
+                "stale"
+            } else {
+                "fresh"
+            }
+            .into(),
+            coverage: if anchors.is_empty() {
+                "none"
+            } else if unknowns.is_empty() && !truncated {
+                "full"
+            } else {
+                "partial"
+            }
+            .into(),
+            anchors,
+            tiered_items,
+            evidence_refs: vec![],
+            unresolved_obligations,
+            contract_peers: peers.into_iter().collect(),
+            test_plan,
+            affected_files: files.into_iter().collect(),
+            estimated_bytes: 0,
+            truncated,
+            unknowns,
+        };
+        p.evidence_refs = evidence(a, &p, req.max_evidence_span_lines)?;
+        if p.evidence_refs.len() > req.max_evidence {
+            p.truncated = true;
+            p.evidence_refs.truncate(req.max_evidence);
+        }
+        p.tiered_items.sort_by(|a, b| item_key(a).cmp(&item_key(b)));
+        fit(&mut p, req.budget_bytes.clamp(600, 32000))?;
+        Ok(p)
+    })
+}
+fn item_key(s: &TieredSummaryItem) -> (u8, bool, u8, &str, u32, &str) {
+    let priority = match s.relation.as_str() {
+        "anchor" => 0,
+        "obligation" | "contract" => 1,
+        "caller" => 2,
+        "callee" => 3,
+        _ => 4,
+    };
+    (
+        s.tier,
+        is_test_rel_path(&s.rel_path),
+        priority,
+        &s.rel_path,
+        s.line_start,
+        &s.qualified_name,
+    )
+}
+
+fn size(p: &mut ContextPackV3) -> T3Result<usize> {
+    // Only the decimal width of estimatedBytes changes when writing its value.
+    let digits = |n: usize| n.max(1).ilog10() as usize + 1;
+    let fixed = serde_json::to_vec(p)
+        .map_err(|e| t3_core::T3Error::Other(e.to_string()))?
+        .len()
+        - digits(p.estimated_bytes);
+    let mut n = fixed + 1;
+    while n != fixed + digits(n) {
+        n = fixed + digits(n);
+    }
+    p.estimated_bytes = n;
+    Ok(n)
+}
+fn fit(p: &mut ContextPackV3, budget: usize) -> T3Result<()> {
+    if size(p)? <= budget {
+        return Ok(());
+    }
+    p.truncated = true;
+    if p.coverage == "full" {
+        p.coverage = "partial".into();
+    }
+    // Binary search the longest affordable prefix at each priority level.
+    macro_rules! trim {
+        ($field:expr,$min:expr) => {{
+            let min = $min;
+            if $field.len() > min {
+                let mut suffix = $field.split_off(min);
+                if size(p)? <= budget {
+                    let mut lo = 0;
+                    let mut hi = suffix.len();
+                    while lo < hi {
+                        let mid = (lo + hi).div_ceil(2);
+                        $field.extend_from_slice(&suffix[..mid]);
+                        if size(p)? <= budget {
+                            lo = mid;
+                        } else {
+                            hi = mid - 1;
+                        }
+                        $field.truncate(min);
+                    }
+                    $field.extend(suffix.drain(..lo));
+                    size(p)?;
+                    return Ok(());
+                }
+            }
+        }};
+    }
+    let core: HashSet<_> = p
+        .anchors
+        .iter()
+        .map(|s| &s.rel_path)
+        .chain(
+            p.unresolved_obligations
+                .iter()
+                .flat_map(|o| [&o.source_path, &o.target_path]),
+        )
+        .chain(p.evidence_refs.iter().map(|r| &r.rel_path))
+        .chain(p.contract_peers.iter().map(|s| &s.rel_path))
+        .collect();
+    p.affected_files.sort_by(|a, b| {
+        (!core.contains(a), is_test_rel_path(a), a).cmp(&(
+            !core.contains(b),
+            is_test_rel_path(b),
+            b,
+        ))
+    });
+    let core_count = p.affected_files.partition_point(|f| core.contains(f));
+    trim!(p.affected_files, core_count);
+    let mut shortened = false;
+    for s in &mut p.tiered_items {
+        if s.signature.len() > 96 {
+            s.signature.truncate(s.signature.floor_char_boundary(96));
+            shortened = true;
+        }
+    }
+    if shortened && size(p)? <= budget {
+        return Ok(());
+    }
+    trim!(p.unknowns, 0);
+    let k2 = p.tiered_items.partition_point(|s| s.tier < 2);
+    trim!(p.tiered_items, k2);
+    trim!(p.cochange_related, 2);
+    let k1 = p.tiered_items.partition_point(|s| s.tier < 1);
+    trim!(p.tiered_items, (k1 + 4).min(p.tiered_items.len()));
+    trim!(p.evidence_refs, 4);
+    trim!(p.unresolved_obligations, 6);
+    trim!(p.contract_peers, 4);
+    trim!(p.cochange_related, 0);
+    trim!(p.affected_files, 0);
+    trim!(p.tiered_items, k1 + 2);
+    trim!(p.evidence_refs, 2);
+    trim!(p.unresolved_obligations, 3);
+    trim!(p.contract_peers, 2);
+    trim!(p.tiered_items, k1);
+    trim!(p.contract_peers, 0);
+    trim!(p.evidence_refs, 0);
+    trim!(p.unresolved_obligations, 0);
+    trim!(p.test_plan.selected_tests, 0);
+    trim!(p.test_plan.covered_obligation_ids, 0);
+    trim!(p.test_plan.uncovered_obligation_ids, 0);
+    trim!(p.test_plan.modules, 0);
+    trim!(p.tiered_items, 0);
+    trim!(p.anchors, 0);
+    p.test_plan.escalation_reason = p
+        .test_plan
+        .escalation_reason
+        .as_ref()
+        .map(|_| "risk escalation".into());
+    size(p)?;
+    Ok(())
+}
+/// Validate the live content hash before suppressing or returning a snippet.
+pub fn read_evidence(
+    project_root: &Path,
+    refs: &[EvidenceRef],
+    prev_stamps: &BTreeMap<String, String>,
+    max_total_bytes: usize,
+) -> T3Result<ReadEvidenceReport> {
+    let guard = t3_core::SafePathGuard::open_existing_dir_no_follow(project_root).ok();
+    let mut out = ReadEvidenceReport::default();
+    for r in refs {
+        let mut s = EvidenceSnippet {
+            id: r.id.clone(),
+            rel_path: r.rel_path.clone(),
+            line_start: r.line_start,
+            line_end: r.line_end,
+            stamp: r.stamp.clone(),
+            status: "missing".into(),
+            content: None,
+            current_file_sha: None,
+        };
+        let path = Path::new(&r.rel_path);
+        if r.line_start > 0
+            && r.line_end >= r.line_start
+            && path
+                .components()
+                .all(|c| matches!(c, std::path::Component::Normal(_)))
+            && let Some(g) = &guard
+            && let Ok(bytes) = g.read_regular_limited(path, 512 * 1024)
+        {
+            let sha = sha256_hex(&bytes);
+            if sha != r.file_sha {
+                s.status = "stale".into();
+                s.current_file_sha = Some(sha);
+            } else if prev_stamps.get(&r.id) == Some(&r.stamp)
+                && r.stamp == format!("{sha}:{}-{}", r.line_start, r.line_end)
+            {
+                s.status = "unchanged".into();
+            } else if out.truncated || out.total_bytes >= max_total_bytes {
+                out.truncated = true;
+                s.status = "truncated".into();
+            } else if let Ok(text) = std::str::from_utf8(&bytes) {
+                let mut lines = text
+                    .lines()
+                    .skip(r.line_start as usize - 1)
+                    .take((r.line_end - r.line_start + 1) as usize)
+                    .peekable();
+                if lines.peek().is_some() {
+                    let raw = lines.collect::<Vec<_>>().join("\n");
+                    let cut = truncate_utf8(&raw, max_total_bytes - out.total_bytes);
+                    out.truncated |= cut.len() < raw.len();
+                    out.total_bytes += cut.len();
+                    s.status = "ok".into();
+                    s.content = Some(cut.into());
+                }
+            }
+        }
+        out.snippets.push(s);
+    }
+    Ok(out)
+}
+
+/// Allocate only across live, changed slices. A zero per-slice cap shares the
+/// remaining bytes equally, carrying unused bytes forward.
+pub fn read_evidence_fair(
+    project_root: &Path,
+    refs: &[EvidenceRef],
+    prev_stamps: &BTreeMap<String, String>,
+    max_total_bytes: usize,
+    max_bytes_per_snippet: usize,
+) -> T3Result<ReadEvidenceReport> {
+    let mut out = ReadEvidenceReport::default();
+    let guard = t3_core::SafePathGuard::open_existing_dir_no_follow(project_root).ok();
+    let mut files = HashMap::new();
+    let mut remaining = 0;
+    for r in refs {
+        let mut s = EvidenceSnippet {
+            id: r.id.clone(),
+            rel_path: r.rel_path.clone(),
+            line_start: r.line_start,
+            line_end: r.line_end,
+            stamp: r.stamp.clone(),
+            status: "missing".into(),
+            content: None,
+            current_file_sha: None,
+        };
+        let path = Path::new(&r.rel_path);
+        if r.line_start > 0
+            && r.line_end >= r.line_start
+            && path
+                .components()
+                .all(|c| matches!(c, std::path::Component::Normal(_)))
+            && let Some((text, sha)) = files
+                .entry(r.rel_path.as_str())
+                .or_insert_with(|| {
+                    let bytes = guard
+                        .as_ref()?
+                        .read_regular_limited(path, 512 * 1024)
+                        .ok()?;
+                    let sha = sha256_hex(&bytes);
+                    Some((String::from_utf8(bytes).ok(), sha))
+                })
+                .as_ref()
+        {
+            if sha != &r.file_sha {
+                s.status = "stale".into();
+                s.current_file_sha = Some(sha.clone());
+            } else if prev_stamps.get(&r.id) == Some(&r.stamp)
+                && r.stamp == format!("{sha}:{}-{}", r.line_start, r.line_end)
+            {
+                s.status = "unchanged".into();
+            } else if let Some(text) = text {
+                let mut lines = text
+                    .lines()
+                    .skip(r.line_start as usize - 1)
+                    .take((r.line_end - r.line_start + 1) as usize)
+                    .peekable();
+                if lines.peek().is_some() {
+                    s.status = "ok".into();
+                    s.content = Some(lines.collect::<Vec<_>>().join("\n"));
+                    remaining += 1;
+                }
+            }
+        }
+        out.snippets.push(s);
+    }
+    for s in &mut out.snippets {
+        let Some(raw) = s.content.take() else {
+            continue;
+        };
+        let available = max_total_bytes - out.total_bytes;
+        let quota = if max_bytes_per_snippet == 0 {
+            available.div_ceil(remaining)
+        } else {
+            available.min(max_bytes_per_snippet)
+        };
+        remaining -= 1;
+        let cut = truncate_utf8(&raw, quota);
+        out.truncated |= cut.len() < raw.len();
+        if cut.is_empty() && !raw.is_empty() {
+            s.status = "truncated".into();
+        } else {
+            out.total_bytes += cut.len();
+            s.content = Some(cut.into());
+        }
+    }
+    Ok(out)
+}
+
+impl ContextPackV3 {
+    /// Render a byte-bounded Markdown outline.
+    pub fn render_prompt(&self, max_bytes: usize) -> String {
+        format_context_pack_v3(self, max_bytes)
+    }
+}
+
+/// Admit one complete row per section per round, then emit in section order.
+pub fn format_context_pack_v3(pack: &ContextPackV3, max_bytes: usize) -> String {
+    let headings = [
+        "## Anchors\n",
+        "## Obligations & Contracts\n",
+        "## Direct Callers/Callees\n",
+        "## Read Slices\n",
+        "## Co-change Peers\n",
+        "## Suggested Tests\n",
+    ];
+    let mut sections: [Vec<String>; 6] = Default::default();
+    let site = |path: &str, start: u32, end: u32| format!("{path}:L{start}-L{end}");
+    for a in &pack.anchors {
+        sections[0].push(format!(
+            "- {} {}\n",
+            site(&a.rel_path, a.line_start, a.line_end),
+            a.qualified_name
+        ));
+    }
+    for o in &pack.unresolved_obligations {
+        sections[1].push(format!(
+            "- {} {} {} → {}\n",
+            site(&o.target_path, o.line, o.line),
+            o.priority,
+            o.source_symbol,
+            o.target_symbol.as_deref().unwrap_or(&o.reason)
+        ));
+    }
+    for c in &pack.contract_peers {
+        sections[1].push(format!(
+            "- {} {} {}\n",
+            site(&c.rel_path, c.line, c.line),
+            c.role,
+            c.contract_key
+        ));
+    }
+    let mut calls: Vec<_> = pack
+        .tiered_items
+        .iter()
+        .filter(|s| s.tier >= 1 && matches!(s.relation.as_str(), "caller" | "callee"))
+        .collect();
+    calls.sort_by(|a, b| item_key(a).cmp(&item_key(b)));
+    for s in calls {
+        sections[2].push(format!(
+            "- T{} {} {} {}\n",
+            s.tier,
+            s.relation,
+            site(&s.rel_path, s.line_start, s.line_end),
+            s.qualified_name
+        ));
+    }
+    for r in &pack.evidence_refs {
+        sections[3].push(format!(
+            "- {} {}\n",
+            site(&r.rel_path, r.line_start, r.line_end),
+            r.reason
+        ));
+    }
+    for c in &pack.cochange_related {
+        sections[4].push(format!(
+            "- {} → {} ({})\n",
+            c.rel_path, c.peer_path, c.weight
+        ));
+    }
+    for t in &pack.test_plan.selected_tests {
+        sections[5].push(format!(
+            "- {} {}\n",
+            t.rel_path,
+            t.test_symbol.as_deref().unwrap_or(&t.evidence_reason)
+        ));
+    }
+    let mut output: [String; 6] = Default::default();
+    let mut left = max_bytes;
+    let mut stopped = [false; 6];
+    for row in 0..sections.iter().map(Vec::len).max().unwrap_or_default() {
+        for (i, section) in sections.iter().enumerate() {
+            if stopped[i] {
+                continue;
+            }
+            let Some(line) = section.get(row) else {
+                continue;
+            };
+            let heading = if output[i].is_empty() {
+                headings[i]
+            } else {
+                ""
+            };
+            let cost = heading.len() + line.len();
+            if cost <= left {
+                output[i].push_str(heading);
+                output[i].push_str(line);
+                left -= cost;
+            } else {
+                stopped[i] = true;
+            }
+        }
+    }
+    if left == max_bytes
+        && let Some((heading, line)) = headings
+            .into_iter()
+            .zip(&sections)
+            .find_map(|(h, rows)| rows.first().map(|line| (h, line)))
+        && max_bytes > heading.len() + 1
+    {
+        let cut = truncate_utf8(line, max_bytes - heading.len() - 1);
+        if !cut.is_empty() {
+            return format!("{heading}{cut}\n");
+        }
+    }
+    output.concat()
+}

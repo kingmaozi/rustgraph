@@ -1,0 +1,436 @@
+use super::*;
+use crate::MultiSeedRequest;
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "camelCase")]
+pub struct TestCostEntry {
+    pub rel_path: String,
+    #[serde(default)]
+    pub test_symbol: Option<String>,
+    pub avg_duration_ms: u32,
+    #[serde(default)]
+    pub recent_failures: u32,
+    #[serde(default)]
+    pub covered_paths: Vec<String>,
+}
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "camelCase")]
+pub struct TestCostProfile {
+    #[serde(default)]
+    pub entries: Vec<TestCostEntry>,
+}
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SelectedTest {
+    pub rel_path: String,
+    pub test_symbol: Option<String>,
+    pub covered_obligation_ids: Vec<String>,
+    pub evidence_reason: String,
+    pub estimated_ms: u32,
+}
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "camelCase")]
+pub struct ObligationTestPlan {
+    pub mode: String,
+    pub escalation_reason: Option<String>,
+    pub selected_tests: Vec<SelectedTest>,
+    pub covered_obligation_ids: Vec<String>,
+    pub uncovered_obligation_ids: Vec<String>,
+    pub modules: Vec<String>,
+}
+
+type Key = (String, Option<String>);
+struct Candidate {
+    bits: Vec<u64>,
+    direct: Vec<u64>,
+    profile: Vec<u64>,
+    cost: u32,
+    failures: u32,
+}
+impl Candidate {
+    fn new(n: usize) -> Self {
+        let bits = vec![0; n.div_ceil(64)];
+        Self {
+            direct: bits.clone(),
+            profile: bits.clone(),
+            bits,
+            cost: 100,
+            failures: 0,
+        }
+    }
+    fn mark(&mut self, i: usize, strength: u8) {
+        let mask = 1u64 << (i % 64);
+        self.bits[i / 64] |= mask;
+        if strength == 3 {
+            self.direct[i / 64] |= mask;
+        } else if strength == 2 {
+            self.profile[i / 64] |= mask;
+        }
+    }
+    fn gain(&self, covered: &[u64], obs: &[ChangeObligation]) -> u128 {
+        let mut gain = 0u128;
+        for (j, word) in self.bits.iter().enumerate() {
+            let mut fresh = word & !covered[j];
+            while fresh != 0 {
+                let i = j * 64 + fresh.trailing_zeros() as usize;
+                let bit = 1 << (i % 64);
+                let strength = if self.direct[j] & bit != 0 {
+                    10
+                } else if self.profile[j] & bit != 0 {
+                    5
+                } else {
+                    1
+                };
+                gain +=
+                    strength * u128::from(obs.get(i).map_or(1, |o| obligations::rank(&o.priority)));
+                fresh &= fresh - 1;
+            }
+        }
+        gain * (1 + u128::from(self.failures.min(10)))
+    }
+}
+fn set(bits: &[u64], i: usize) -> bool {
+    bits[i / 64] & (1 << (i % 64)) != 0
+}
+fn test_stem(path: &str) -> &str {
+    Path::new(path)
+        .file_stem()
+        .and_then(|s| s.to_str())
+        .unwrap_or_default()
+}
+fn strip_suffix(stem: &str) -> Option<&str> {
+    [
+        "Test", "Tests", "Spec", "Specs", "_test", "-test", ".test", ".spec", "_tests", "-tests",
+        ".tests",
+    ]
+    .into_iter()
+    .find_map(|suffix| stem.strip_suffix(suffix))
+}
+fn extension(path: &str) -> String {
+    path.rsplit_once('.')
+        .map_or_else(String::new, |(_, ext)| ext.to_ascii_lowercase())
+}
+fn is_test_path(path: &str) -> bool {
+    if is_test_rel_path(path) {
+        return true;
+    }
+    let stem = test_stem(path);
+    let lower_stem = stem.to_ascii_lowercase();
+    match extension(path).as_str() {
+        "kts" => {
+            lower_stem == "test"
+                || lower_stem == "tests"
+                || stem.ends_with("Test")
+                || stem.ends_with("Tests")
+                || ["_test", "_tests", "-test", "-tests", ".test", ".tests"]
+                    .iter()
+                    .any(|s| lower_stem.ends_with(s))
+        }
+        "js" | "ts" | "tsx" | "jsx" | "cjs" | "mjs" | "mts" | "cts" => {
+            ["-test", "-tests", "_tests", ".tests"]
+                .iter()
+                .any(|s| lower_stem.ends_with(s))
+        }
+        _ => false,
+    }
+}
+fn matches_stem(test: &str, path: &str) -> bool {
+    let stem = file_stem_lower(path);
+    if stem.is_empty() {
+        return false;
+    }
+    let name = test_stem(test);
+    let base = name
+        .strip_prefix("test_")
+        .or_else(|| name.strip_prefix("tests_"))
+        .unwrap_or(name);
+    if base.eq_ignore_ascii_case(&stem)
+        || strip_suffix(base).is_some_and(|b| b.eq_ignore_ascii_case(&stem))
+    {
+        return true;
+    }
+    let lower = test.to_ascii_lowercase();
+    stem.len() >= 3
+        && lower.match_indices(&stem).any(|(pos, _)| {
+            let left = lower[..pos].chars().next_back();
+            let right = lower[pos + stem.len()..].chars().next();
+            !left.is_some_and(char::is_alphanumeric) && !right.is_some_and(char::is_alphanumeric)
+        })
+}
+fn named_test(path: &str, name: &str) -> bool {
+    let n = name.rsplit("::").next().unwrap_or(name);
+    let n = n.rsplit('.').next().unwrap_or(n);
+    let ext = extension(path);
+    if ext == "rs" {
+        return n.starts_with("test_") || n.ends_with("_test") || n.starts_with("regression_");
+    }
+    if !is_test_path(path) {
+        return false;
+    }
+    let test_prefix = n
+        .strip_prefix("test")
+        .is_some_and(|tail| tail.starts_with(|c: char| c == '_' || c.is_ascii_uppercase()));
+    match ext.as_str() {
+        "go" => {
+            test_stem(path).ends_with("_test")
+                && ["Test", "Benchmark", "Fuzz", "Example"]
+                    .iter()
+                    .any(|prefix| {
+                        n.strip_prefix(prefix)
+                            .is_some_and(|tail| !tail.starts_with(|c: char| c.is_ascii_lowercase()))
+                    })
+        }
+        "py" => n.starts_with("test_"),
+        "js" | "ts" | "tsx" | "jsx" | "mjs" | "cjs" | "mts" | "cts" => {
+            matches!(n, "test" | "it") || test_prefix
+        }
+        "java" | "kt" | "kts" => {
+            test_prefix || n.ends_with("_test") || (n.ends_with("Test") && n != test_stem(path))
+        }
+        "swift" => test_prefix,
+        _ => false,
+    }
+}
+fn is_direct(path: &str, name: &str) -> bool {
+    is_test_path(path) || (extension(path) == "rs" && named_test(path, name))
+}
+/// Greedy weighted set cover. Changed files without obligations receive internal
+/// coverage bits so a standalone file change can still select direct tests.
+pub fn select_minimal_tests(
+    view: ContextView<'_>,
+    obligations: &[ChangeObligation],
+    changed_files: &[String],
+    profile: Option<&TestCostProfile>,
+    max_tests: usize,
+) -> T3Result<ObligationTestPlan> {
+    select(view, obligations, changed_files, profile, max_tests, None)
+}
+pub(super) fn select(
+    view: ContextView<'_>,
+    obligations: &[ChangeObligation],
+    changed_files: &[String],
+    profile: Option<&TestCostProfile>,
+    max_tests: usize,
+    walk: Option<&crate::MultiSeedTraversal>,
+) -> T3Result<ObligationTestPlan> {
+    let _pin = pin(view)?;
+    let mut paths = BTreeMap::<&str, BTreeSet<usize>>::new();
+    let norm_obligations: Vec<_> = obligations
+        .iter()
+        .map(|o| {
+            (
+                normalize_rel_path(&o.source_path),
+                normalize_rel_path(&o.target_path),
+            )
+        })
+        .collect();
+    for (i, (source, target)) in norm_obligations.iter().enumerate() {
+        for p in [source, target].into_iter().filter(|p| !p.is_empty()) {
+            paths.entry(p).or_default().insert(i);
+        }
+    }
+    let changed_files: Vec<_> = changed_files
+        .iter()
+        .map(|p| normalize_rel_path(p))
+        .filter(|p| !p.is_empty())
+        .collect();
+    let mut n = obligations.len();
+    for file in &changed_files {
+        paths.entry(file).or_insert_with(|| {
+            n += 1;
+            BTreeSet::from([n - 1])
+        });
+    }
+    let mut candidates = BTreeMap::<Key, Candidate>::new();
+    let mut targets = BTreeMap::<String, BTreeSet<usize>>::new();
+    with_adapter(view, |a| {
+        if let Some(walk) = walk {
+            for seed in &walk.seeds {
+                if let Some(indices) = paths.get(seed.rel_path.as_str()) {
+                    targets.insert(seed.id.clone(), indices.clone());
+                }
+            }
+        } else {
+            for (&path, indices) in &paths {
+                for s in a.symbols_in_file(path)? {
+                    for &i in indices {
+                        if let Some(o) = obligations.get(i) {
+                            let matches = |x: &String| x == &s.name || x == &s.qualified_name;
+                            if !(norm_obligations[i].0 == path && matches(&o.source_symbol)
+                                || norm_obligations[i].1 == path
+                                    && o.target_symbol.as_ref().is_some_and(matches))
+                            {
+                                continue;
+                            }
+                        }
+                        targets.entry(s.id.clone()).or_default().insert(i);
+                    }
+                }
+            }
+        }
+        for (test, _) in a.file_languages()? {
+            if !is_test_path(&test) {
+                continue;
+            }
+            let module = module_bucket_for_path(&test);
+            for (&path, indices) in &paths {
+                let fallback = if is_test_path(path) {
+                    test == path
+                } else {
+                    matches_stem(&test, path)
+                        || (!matches!(
+                            module.as_str(),
+                            "root" | "tests" | "test" | "__tests__" | "spec"
+                        ) && module_bucket_for_path(path) == module)
+                };
+                if fallback {
+                    let c = candidates
+                        .entry((test.clone(), None))
+                        .or_insert_with(|| Candidate::new(n));
+                    for &i in indices {
+                        c.mark(i, 1);
+                    }
+                }
+            }
+        }
+        Ok(())
+    })?;
+    let mut direct = |bfs: &crate::MultiSeedTraversal| {
+        for w in bfs.evidence_edges.iter().filter(|w| w.depth == 1) {
+            let e = &w.edge;
+            if !is_direct(&e.src_rel_path, &e.src_name) {
+                continue;
+            }
+            let Some(indices) = targets.get(&bfs.seeds[w.seed_index as usize].id) else {
+                continue;
+            };
+            let c = candidates
+                .entry((e.src_rel_path.clone(), Some(e.src_name.clone())))
+                .or_insert_with(|| Candidate::new(n));
+            for &i in indices {
+                c.mark(i, 3);
+            }
+        }
+    };
+    if let Some(walk) = walk {
+        direct(walk);
+    } else {
+        for chunk in targets.keys().cloned().collect::<Vec<_>>().chunks(64) {
+            direct(&multi_source_bfs(
+                view,
+                &MultiSeedRequest {
+                    targets: chunk.to_vec(),
+                    incoming: true,
+                    max_depth: 1,
+                    max_nodes: 16384,
+                    include_contract_peers: false,
+                },
+            )?);
+        }
+    }
+    for entry in profile.into_iter().flat_map(|p| &p.entries) {
+        let rel = normalize_rel_path(&entry.rel_path);
+        if rel.is_empty() {
+            continue;
+        }
+        let key = (rel, entry.test_symbol.clone());
+        let c = candidates.entry(key).or_insert_with(|| Candidate::new(n));
+        c.cost = entry.avg_duration_ms;
+        c.failures = entry.recent_failures;
+        for path in &entry.covered_paths {
+            let path = normalize_rel_path(path);
+            if !path.is_empty()
+                && let Some(indices) = paths.get(path.as_str())
+            {
+                for &i in indices {
+                    c.mark(i, 2);
+                }
+            }
+        }
+    }
+    let mut covered = vec![0u64; n.div_ceil(64)];
+    let mut plan = ObligationTestPlan::default();
+    for _ in 0..if max_tests == 0 {
+        10
+    } else {
+        max_tests.min(30)
+    } {
+        let mut best = None;
+        let mut top = 0;
+        let mut denom = 1;
+        let mut best_named = false;
+        for (key, c) in &candidates {
+            let score = c.gain(&covered, obligations);
+            let cost = u128::from(c.cost.max(1));
+            if score == 0 || score * denom < top * cost {
+                continue;
+            }
+            let named = key
+                .1
+                .as_deref()
+                .is_some_and(|name| named_test(&key.0, name));
+            if score * denom > top * cost || named && !best_named {
+                best_named = named;
+                top = score;
+                denom = cost;
+                best = Some((key, c));
+            }
+        }
+        let Some(((path, name), c)) = best else { break };
+        let ids = obligations
+            .iter()
+            .enumerate()
+            .filter(|(i, _)| set(&c.bits, *i))
+            .map(|(_, o)| o.id.clone())
+            .collect();
+        let reason = if c.direct.iter().any(|&v| v != 0) {
+            "direct_call"
+        } else if c.profile.iter().any(|&v| v != 0) {
+            "profile_coverage"
+        } else {
+            "module_or_stem"
+        };
+        plan.selected_tests.push(SelectedTest {
+            rel_path: path.clone(),
+            test_symbol: name.clone(),
+            covered_obligation_ids: ids,
+            evidence_reason: reason.into(),
+            estimated_ms: c.cost,
+        });
+        for (dst, src) in covered.iter_mut().zip(&c.bits) {
+            *dst |= src;
+        }
+    }
+    let mut critical = false;
+    for (i, o) in obligations.iter().enumerate() {
+        if set(&covered, i) {
+            plan.covered_obligation_ids.push(o.id.clone());
+        } else {
+            critical |= o.priority == "critical";
+            plan.uncovered_obligation_ids.push(o.id.clone());
+        }
+    }
+    plan.modules = paths
+        .keys()
+        .map(|p| module_bucket_for_path(p))
+        .collect::<BTreeSet<_>>()
+        .into_iter()
+        .collect();
+    plan.escalation_reason = paths
+        .keys()
+        .find(|p| {
+            p.to_ascii_lowercase()
+                .split(['/', '.', '_', '-'])
+                .any(|w| HARD_PATH_KEYWORDS.contains(&w))
+        })
+        .map(|p| format!("hard path touched: {p}"))
+        .or_else(|| critical.then(|| "uncovered critical obligation".into()));
+    plan.mode = if plan.escalation_reason.is_some() {
+        "full_regression"
+    } else if (0..n).any(|i| !set(&covered, i)) {
+        "module"
+    } else {
+        "targeted"
+    }
+    .into();
+    Ok(plan)
+}

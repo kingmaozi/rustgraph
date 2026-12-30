@@ -1,0 +1,1709 @@
+//! Resolve imports before calls. Keep ambiguity explicit and only update changed bindings.
+use super::*;
+use crate::manifest::ManifestIndex;
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ResolutionEvidence {
+    LocalFile,
+    SameModule,
+    ExplicitImport,
+    WildcardImport,
+    TypeFactChain,
+    HeritageWalk,
+    GlobalUnique,
+    None,
+}
+
+fn relative(src: &str, scope: &str) -> Option<String> {
+    if scope.starts_with('/') {
+        return None;
+    }
+    let mut parts: Vec<_> = dir(src).split('/').filter(|s| !s.is_empty()).collect();
+    for part in scope.split('/') {
+        match part {
+            "" | "." => {}
+            ".." => {
+                parts.pop()?;
+            }
+            _ => parts.push(part),
+        }
+    }
+    Some(parts.join("/"))
+}
+fn import_leaf(family: LangFamily, scope: &str) -> String {
+    match family {
+        LangFamily::Swift => format!("{scope}.swift"),
+        LangFamily::PowerShell if !scope.contains('.') => format!("{scope}.psm1"),
+        LangFamily::Jvm => scope.replace('.', "/"),
+        _ => scope.to_owned(),
+    }
+}
+fn suffix(file: &str, path: &str) -> bool {
+    file == path || file.strip_suffix(path).is_some_and(|s| s.ends_with('/'))
+}
+fn jvm_class(file: &str, path: &str) -> bool {
+    file.rsplit_once('.')
+        .is_some_and(|(stem, ext)| matches!(ext, "java" | "kt" | "kts") && suffix(stem, path))
+}
+fn is_swift_base(src: &str, kind: &str) -> bool {
+    matches!(kind, "extends" | "implements") && lang_family(src) == LangFamily::Swift
+}
+
+#[derive(Debug, Clone)]
+struct Symbol {
+    id: String,
+    file: String,
+    name: String,
+    qualified: String,
+    kind: String,
+    exported: bool,
+    default: bool,
+    returns_self: bool,
+    declaration: bool,
+    objc_impl: bool,
+    result: Option<(String, bool)>,
+}
+fn prefer_definitions(candidates: &mut Vec<&Symbol>) {
+    if candidates.iter().any(|s| !s.declaration) {
+        candidates.retain(|s| !s.declaration);
+    }
+}
+#[derive(Default)]
+struct Index {
+    files: HashSet<String>,
+    symbols: HashMap<String, Vec<Symbol>>,
+    imports: HashMap<String, Vec<Binding>>,
+    parents: HashMap<String, Vec<Symbol>>,
+    cpp_scopes: HashMap<String, String>,
+}
+struct Binding {
+    id: i64,
+    local: String,
+    original: String,
+    scope: String,
+    files: Vec<String>,
+    reexport: bool,
+    owned: bool,
+    old_file: Option<String>,
+}
+fn dir(file: &str) -> &str {
+    file.rsplit_once('/').map_or("", |(p, _)| p)
+}
+fn join(base: &str, leaf: &str) -> String {
+    format!("{base}/{leaf}").trim_matches('/').to_owned()
+}
+fn unique<T>(mut iter: impl Iterator<Item = T>) -> Option<T> {
+    let first = iter.next()?;
+    iter.next().is_none().then_some(first)
+}
+fn member_name(name: &str) -> &str {
+    name.rsplit("::")
+        .next()
+        .unwrap_or(name)
+        .rsplit('.')
+        .next()
+        .unwrap_or(name)
+}
+fn add_cpp_variants(names: &mut HashSet<String>, qualified: &str) {
+    // Both ::ns::Foo::bar and a lexical Foo::bar can name ns::Foo::bar.
+    names.insert(format!("::{qualified}"));
+    if let Some((owner, method)) = qualified.rsplit_once("::")
+        && owner.contains("::")
+    {
+        names.insert(format!("{}::{method}", member_name(owner)));
+    }
+}
+fn accepts(edge: &str, kind: &str) -> bool {
+    match edge {
+        "type_ref" => matches!(
+            kind,
+            "class" | "struct" | "enum" | "trait" | "interface" | "type_alias"
+        ),
+        "calls" => matches!(kind, "function" | "method"),
+        "extends" => matches!(kind, "class" | "interface" | "struct" | "trait" | "table"),
+        "implements" => matches!(kind, "trait" | "interface"),
+        "sql_table" => matches!(kind, "table" | "view"),
+        "route_handler" | "rpc_dispatch" => false,
+        _ => true,
+    }
+}
+// The graph may contain cycles and several aliases for the same symbol.
+fn walk<'a, T: Copy>(
+    mut pending: Vec<T>,
+    key: impl Fn(T) -> &'a str,
+    mut visit: impl FnMut(T, &mut Vec<T>),
+) {
+    let mut seen = HashSet::new();
+    while let Some(node) = pending.pop() {
+        if seen.insert(key(node)) {
+            visit(node, &mut pending);
+        }
+    }
+}
+
+impl Index {
+    fn load(
+        tx: &Connection,
+        wt: &str,
+        manifest: &ManifestIndex,
+        local: Option<&HashSet<String>>,
+    ) -> T3Result<Self> {
+        let mut index = Self::default();
+        let scope = VisibleScope::new(wt);
+        let mut stmt = tx
+            .prepare(&format!(
+                "SELECT rel_path FROM cg_files WHERE {}",
+                scope.file_visible("cg_files", 1, true)
+            ))
+            .map_err(sqlite_err)?;
+        index.files = stmt
+            .query_map([wt], |r| r.get(0))
+            .map_err(sqlite_err)?
+            .collect::<rusqlite::Result<_>>()
+            .map_err(sqlite_err)?;
+        let mut stmt=tx.prepare(&format!(
+            "SELECT id,cg_symbols.rel_path,name,qualified_name,kind,is_exported,signature LIKE 'export default %',replace(signature,' ','') LIKE '%):this',visibility='declaration',CASE WHEN kind='class' THEN signature LIKE '@implementation %' ELSE 0 END,t.target,t.factory
+ FROM cg_symbols LEFT JOIN cg_type_facts t ON t.symbol_id=cg_symbols.id WHERE {}",scope.symbol_visible("cg_symbols",1))).map_err(sqlite_err)?;
+        let rows = stmt
+            .query_map([wt], |r| {
+                Ok(Symbol {
+                    id: r.get(0)?,
+                    file: r.get(1)?,
+                    name: r.get(2)?,
+                    qualified: r.get(3)?,
+                    kind: r.get(4)?,
+                    exported: r.get(5)?,
+                    default: r.get(6)?,
+                    returns_self: r.get(7)?,
+                    declaration: r.get(8)?,
+                    objc_impl: r.get(9)?,
+                    result: r.get::<_, Option<String>>(10)?.zip(r.get(11)?),
+                })
+            })
+            .map_err(sqlite_err)?;
+        for row in rows {
+            let s = row.map_err(sqlite_err)?;
+            if let Some((scope, _)) = s.qualified.rsplit_once("::")
+                && lang_family(&s.file) == LangFamily::CCpp
+            {
+                index.cpp_scopes.insert(s.id.clone(), scope.to_owned());
+            }
+            if s.default && s.name != "default" {
+                index
+                    .symbols
+                    .entry("default".to_owned())
+                    .or_default()
+                    .push(s.clone());
+            }
+            index.symbols.entry(s.name.clone()).or_default().push(s);
+        }
+        // Prefer the selective non-call index over all edges of the base scope.
+        // Cold builds temporarily drop secondary indexes, so INDEXED BY is unsafe.
+        let visible = if scope.is_overlay() {
+            scope.edge_visible("cg_edges", 1)
+        } else {
+            "+cg_edges.worktree_id=?1".to_owned()
+        };
+        let mut sql = format!(
+            "SELECT id,src_rel_path,dst_name,dst_qualifier,dst_scope_rel,worktree_id=?1,dst_rel_path
+             FROM cg_edges WHERE edge_kind='imports' AND edge_kind <> 'calls' AND {visible}"
+        );
+        // A C-family call can be disambiguated by an unchanged implementation
+        // including the same header. Other local edits need no such bindings.
+        if local.is_some() {
+            sql.push_str(&format!(
+                " AND (src_rel_path IN (SELECT value FROM json_each(?2))
+                 OR dst_name GLOB 'export:*' OR src_rel_path IN (SELECT rel_path FROM cg_type_facts WHERE worktree_id=?1 AND target IS NOT NULL) OR src_rel_path IN
+                    (SELECT src_rel_path FROM cg_edges WHERE edge_kind IN ('extends','implements') AND edge_kind <> 'calls' AND {visible})
+                 OR (?3 AND EXISTS (SELECT 1 FROM cg_files f WHERE f.worktree_id=cg_edges.worktree_id
+                    AND f.rel_path=cg_edges.src_rel_path AND f.deleted=0 AND f.lang IN ('c','cpp','objc'))))"
+            ));
+        }
+        let mut stmt = tx.prepare(&sql).map_err(sqlite_err)?;
+        let mut rows = if let Some(files) = local {
+            let includes = files.iter().any(|p| lang_family(p) == LangFamily::CCpp);
+            stmt.query(params![wt, json!(files).to_string(), includes])
+        } else {
+            stmt.query([wt])
+        }
+        .map_err(sqlite_err)?;
+        while let Some(r) = rows.next().map_err(sqlite_err)? {
+            let src = text_field(r, 1)?.to_owned();
+            let name = text_field(r, 2)?;
+            let scope = text_field(r, 4)?.to_owned();
+            let (mut files, mut original) = index.targets(&src, name, &scope);
+            let family = lang_family(&src);
+            if (files.is_empty() || family == LangFamily::Go)
+                && let Some(path) = manifest.resolve(&src, &scope, family, &index.files)
+            {
+                if family == LangFamily::Go {
+                    original = "*".to_owned();
+                    files = index
+                        .files
+                        .iter()
+                        .filter(|p| p.ends_with(".go") && dir(p) == dir(&path))
+                        .cloned()
+                        .collect();
+                } else {
+                    files = vec![path];
+                }
+            }
+            index.imports.entry(src).or_default().push(Binding {
+                id: r.get(0).map_err(sqlite_err)?,
+                local: r.get(3).map_err(sqlite_err)?,
+                original,
+                scope,
+                files,
+                reexport: name.starts_with("export:"),
+                owned: r.get(5).map_err(sqlite_err)?,
+                old_file: r.get(6).map_err(sqlite_err)?,
+            });
+        }
+        let mut stmt = tx
+            .prepare(&format!(
+                "SELECT src_symbol_id,src_rel_path,edge_kind,dst_name,dst_qualifier FROM cg_edges
+            WHERE edge_kind IN ('extends','implements') AND edge_kind <> 'calls' AND {visible}
+            ORDER BY edge_kind,id"
+            ))
+            .map_err(sqlite_err)?;
+        let mut rows = stmt.query([wt]).map_err(sqlite_err)?;
+        while let Some(r) = rows.next().map_err(sqlite_err)? {
+            let src = text_field(r, 1)?;
+            let kind = text_field(r, 2)?;
+            // Swift conformance may still reflect the previous version of the parent.
+            let kind = if is_swift_base(src, kind) {
+                "extends"
+            } else {
+                kind
+            };
+            let id = text_field(r, 0)?;
+            let name = text_field(r, 3)?;
+            let name = index.cpp_type(id, name).unwrap_or(name);
+            if let Some(parent) = index.pick(src, kind, name, text_field(r, 4)?).cloned() {
+                index.parents.entry(id.to_owned()).or_default().push(parent);
+            }
+        }
+        // Objective-C puts the inheritance list on the interface, but
+        // message sends resolve against the implementation, often in another file.
+        if !index.parents.is_empty() {
+            for group in index.symbols.values() {
+                let Some(implementation) = unique(group.iter().filter(|s| s.objc_impl)) else {
+                    continue;
+                };
+                for interface in group.iter().filter(|s| {
+                    s.kind == "class" && s.declaration && lang_family(&s.file) == LangFamily::CCpp
+                }) {
+                    if let Some(parents) = index.parents.get(&interface.id).cloned() {
+                        index
+                            .parents
+                            .entry(implementation.id.clone())
+                            .or_default()
+                            .extend(parents);
+                    }
+                }
+            }
+        }
+        Ok(index)
+    }
+    fn rust_target(&self, src: &str, name: &str, decl: bool) -> (Option<String>, String) {
+        let mut parts: Vec<_> = name.split("::").collect();
+        let root = rust_crate_root(src).map_or_else(
+            || {
+                src.rsplit_once("/src/").map_or_else(
+                    || {
+                        if src.starts_with("src/") {
+                            "src".to_owned()
+                        } else {
+                            String::new()
+                        }
+                    },
+                    |(p, _)| format!("{p}/src"),
+                )
+            },
+            |p| format!("{p}src"),
+        );
+        let mut base = dir(src).to_owned();
+        if !decl && !matches!(parts.first(), Some(&"crate" | &"self" | &"super")) && base != root {
+            let stem = join(&base, &name.replace("::", "/"));
+            for (candidate, item) in [
+                (stem.as_str(), "*"),
+                (dir(&stem), parts.last().copied().unwrap_or("*")),
+            ] {
+                if candidate == base {
+                    continue;
+                }
+                for path in [
+                    format!("{candidate}.rs"),
+                    format!("{candidate}/mod.rs"),
+                    format!("{candidate}/lib.rs"),
+                ] {
+                    if self.files.contains(&path) {
+                        return (Some(path), item.to_owned());
+                    }
+                }
+            }
+        }
+        if decl
+            && !matches!(
+                src.rsplit('/').next(),
+                Some("lib.rs" | "main.rs" | "mod.rs")
+            )
+        {
+            let stem = join(src.trim_end_matches(".rs"), name);
+            if let Some(file) = [format!("{stem}.rs"), format!("{stem}/mod.rs")]
+                .into_iter()
+                .find(|p| self.files.contains(p))
+            {
+                return (Some(file), "*".to_owned());
+            }
+        }
+        if !decl {
+            match parts.first().copied() {
+                Some("crate") => {
+                    parts.remove(0);
+                    base = root;
+                }
+                Some("super" | "self") => {
+                    if !matches!(
+                        src.rsplit('/').next(),
+                        Some("lib.rs" | "main.rs" | "mod.rs")
+                    ) {
+                        base = src.trim_end_matches(".rs").to_owned();
+                    }
+                    while let Some("self" | "super") = parts.first().copied() {
+                        if parts.remove(0) == "super" {
+                            base = dir(&base).to_owned();
+                        }
+                    }
+                }
+                Some(first) => {
+                    let krate = first.replace('_', "-");
+                    if let Some(path) = ["rust/crates", "crates"]
+                        .iter()
+                        .map(|d| format!("{d}/{krate}/src"))
+                        .find(|d| {
+                            self.files.contains(&format!("{d}/lib.rs"))
+                                || self.files.contains(&format!("{d}/main.rs"))
+                        })
+                    {
+                        base = path;
+                        parts.remove(0);
+                    } else {
+                        base = root;
+                    }
+                }
+                None => {}
+            }
+        }
+        let mut bases = vec![base];
+        if name.starts_with("crate::") && !src.split('/').any(|part| part == "src") {
+            let mut ancestor = dir(src);
+            while !ancestor.is_empty() {
+                bases.push(ancestor.to_owned());
+                if self.files.contains(&join(ancestor, "lib.rs"))
+                    || self.files.contains(&join(ancestor, "main.rs"))
+                {
+                    break;
+                }
+                if !self.files.contains(&join(ancestor, "mod.rs"))
+                    && !self.files.contains(&format!("{ancestor}.rs"))
+                {
+                    break;
+                }
+                ancestor = dir(ancestor);
+            }
+        }
+        let last = parts.last().copied().unwrap_or("*");
+        for base in bases {
+            for skip in 0..=usize::from(!parts.is_empty() && !decl) {
+                let fields = &parts[..parts.len() - skip];
+                if fields.is_empty()
+                    && !name.starts_with("crate::")
+                    && !name.starts_with("super::")
+                    && !name.starts_with("self::")
+                    && parts.len() == name.split("::").count()
+                {
+                    continue;
+                }
+                let stem = join(&base, &fields.join("/"));
+                let paths = if fields.is_empty() {
+                    vec![
+                        join(&stem, "lib.rs"),
+                        join(&stem, "mod.rs"),
+                        join(&stem, "main.rs"),
+                    ]
+                } else {
+                    vec![
+                        format!("{stem}.rs"),
+                        format!("{stem}/mod.rs"),
+                        format!("{stem}/lib.rs"),
+                    ]
+                };
+                if let Some(path) = paths.into_iter().find(|p| self.files.contains(p)) {
+                    return (Some(path), if skip == 0 { "*" } else { last }.to_owned());
+                }
+            }
+        }
+        (None, last.to_owned())
+    }
+    fn targets(&self, src: &str, name: &str, scope: &str) -> (Vec<String>, String) {
+        let name = name.strip_prefix("export:").unwrap_or(name);
+        let mut orig = name.to_owned();
+        let path = match lang_family(src) {
+            LangFamily::Rust => {
+                let (path, item) = self.rust_target(src, name, scope == "mod");
+                orig = item;
+                path
+            }
+            LangFamily::JsTs => resolve_relative_import(src, scope, &self.files),
+            LangFamily::Python => {
+                let dots = scope.bytes().take_while(|b| *b == b'.').count();
+                let rel_mod = scope[dots..].replace('.', "/");
+                if name == scope {
+                    orig = "*".to_owned();
+                }
+                let bases: Vec<String> = if dots == 0 {
+                    let mut roots = Vec::new();
+                    if let Some((prefix, _)) = src.rsplit_once("/src/") {
+                        roots.push(format!("{prefix}/src"));
+                    } else if src.starts_with("src/") {
+                        roots.push("src".to_owned());
+                    }
+                    roots.push(String::new());
+                    if !roots.iter().any(|r| r == "src") {
+                        roots.push("src".to_owned());
+                    }
+                    roots
+                } else {
+                    let mut base = dir(src);
+                    for _ in 1..dots {
+                        base = dir(base);
+                    }
+                    vec![base.to_owned()]
+                };
+                let mut resolved = None;
+                for base in &bases {
+                    let stem = join(base, &rel_mod);
+                    let module = join(&stem, name);
+                    let mut options = vec![format!("{stem}.py"), join(&stem, "__init__.py")];
+                    if name != scope && name != "*" {
+                        options.insert(0, format!("{module}.py"));
+                        options.insert(1, join(&module, "__init__.py"));
+                    }
+                    if let Some(file) = options.into_iter().find(|p| self.files.contains(p)) {
+                        if file == format!("{module}.py") || file == join(&module, "__init__.py") {
+                            orig = "*".to_owned();
+                        }
+                        resolved = Some(file);
+                        break;
+                    }
+                }
+                resolved
+            }
+            LangFamily::Go => {
+                let mut suffix = scope;
+                loop {
+                    let paths: Vec<_> = self
+                        .files
+                        .iter()
+                        .filter(|p| {
+                            p.ends_with(".go")
+                                && (dir(p) == suffix
+                                    || dir(p)
+                                        .strip_suffix(suffix)
+                                        .is_some_and(|prefix| prefix.ends_with('/')))
+                        })
+                        .cloned()
+                        .collect();
+                    if !paths.is_empty() {
+                        return (paths, "*".to_owned());
+                    }
+                    let Some((_, next)) = suffix.split_once('/') else {
+                        break;
+                    };
+                    suffix = next;
+                }
+                None
+            }
+            family @ (LangFamily::Shell
+            | LangFamily::PowerShell
+            | LangFamily::Zig
+            | LangFamily::CCpp
+            | LangFamily::Swift) => {
+                orig = "*".to_owned();
+                let leaf = import_leaf(family, scope);
+                if family == LangFamily::Swift {
+                    let module: Vec<_> = self
+                        .files
+                        .iter()
+                        .filter(|f| f.ends_with(".swift") && suffix(dir(f), scope))
+                        .cloned()
+                        .collect();
+                    if !module.is_empty() {
+                        return (module, orig);
+                    }
+                }
+                let exact = relative(src, &leaf).filter(|p| self.files.contains(p));
+                exact.or_else(|| match family {
+                    LangFamily::CCpp | LangFamily::Swift | LangFamily::PowerShell => unique(
+                        self.files
+                            .iter()
+                            .filter(|f| lang_family(f) == family && suffix(f, &leaf)),
+                    )
+                    .cloned(),
+                    _ => None,
+                })
+            }
+            LangFamily::Jvm => {
+                let path = import_leaf(LangFamily::Jvm, scope);
+                let production = name == "*" && !is_test_rel_path(src);
+                let visible = |file: &str| !production || !is_test_rel_path(file);
+                let mut classes = self
+                    .files
+                    .iter()
+                    .filter(|f| jvm_class(f, &path) && visible(f))
+                    .peekable();
+                if name == "*" {
+                    // A static wildcard names a class. A package wildcard covers
+                    // its direct members across source roots, never subpackages.
+                    if classes.peek().is_some() {
+                        return (unique(classes).cloned().into_iter().collect(), orig);
+                    }
+                    let mut files: Vec<_> = self
+                        .files
+                        .iter()
+                        .filter(|f| {
+                            suffix(dir(f), &path) && lang_family(f) == LangFamily::Jvm && visible(f)
+                        })
+                        .cloned()
+                        .collect();
+                    files.sort_unstable();
+                    return (files, orig);
+                }
+                let (package, item) = path.rsplit_once('/').unwrap_or(("", &path));
+                unique(classes).cloned().or_else(|| {
+                    unique(self.named(item).filter(|s| {
+                        lang_family(&s.file) == LangFamily::Jvm && suffix(dir(&s.file), package)
+                    }))
+                    .map(|s| s.file.clone())
+                })
+            }
+            _ => None,
+        };
+        (
+            path.filter(|p| lang_family(p) == lang_family(src))
+                .into_iter()
+                .collect(),
+            orig,
+        )
+    }
+    fn named(&self, name: &str) -> impl Iterator<Item = &Symbol> {
+        self.symbols.get(name).into_iter().flatten()
+    }
+    // The source symbol already records both namespace and class scopes.
+    // Try the innermost scope first, without rewriting explicit qualification.
+    fn cpp_scoped(&self, src_id: &str, kind: &str, name: &str) -> Option<&str> {
+        if name.is_empty() || name.contains("::") {
+            return None;
+        }
+        let mut scope = self.cpp_scopes.get(src_id)?.as_str();
+        loop {
+            let qualified = format!("{scope}::{name}");
+            if let Some(s) = self.named(name).find(|s| {
+                s.qualified == qualified
+                    && accepts(kind, &s.kind)
+                    && lang_family(&s.file) == LangFamily::CCpp
+            }) {
+                return Some(&s.qualified);
+            }
+            scope = scope.rsplit_once("::")?.0;
+        }
+    }
+    fn cpp_type(&self, src_id: &str, name: &str) -> Option<&str> {
+        self.cpp_scoped(src_id, "type_ref", name)
+    }
+    // Follow named and wildcard exports with a visited (file, binding) set.
+    fn exported<'a>(&'a self, file: &str, name: &str, edge: &str) -> Vec<&'a Symbol> {
+        let mut queue = vec![(file.to_owned(), name.to_owned())];
+        let mut seen = HashSet::new();
+        let mut out = Vec::new();
+        while let Some((path, item)) = queue.pop() {
+            if !seen.insert((path.clone(), item.clone())) {
+                continue;
+            }
+            let tail = member_name(&item);
+            out.extend(self.named(tail).filter(|s| {
+                s.file == path
+                    && accepts(edge, &s.kind)
+                    && (s.qualified == item || (item == "default" && s.default))
+            }));
+            for b in self
+                .imports
+                .get(&path)
+                .into_iter()
+                .flatten()
+                .filter(|b| b.reexport)
+            {
+                let next = if b.local == item {
+                    &b.original
+                } else if b.original == "*" && b.local.is_empty() && item != "default" {
+                    &item
+                } else {
+                    continue;
+                };
+                for target in &b.files {
+                    queue.push((target.clone(), next.clone()));
+                }
+            }
+        }
+        out
+    }
+    fn factory_owner(&self, src: &str, name: &str) -> Option<&Symbol> {
+        let mut current = self.pick(src, "calls", name, "")?;
+        let mut seen = HashSet::new();
+        for _ in 0..4 {
+            if !seen.insert(&current.id) {
+                return None;
+            }
+            let (target, factory) = current.result.as_ref()?;
+            if !factory {
+                return self.pick(&current.file, "type_ref", target, "");
+            }
+            current = self.pick(&current.file, "calls", target, "")?;
+        }
+        None
+    }
+    fn method<'a>(
+        &'a self,
+        owner: &'a Symbol,
+        tail: &str,
+        evidence: ResolutionEvidence,
+    ) -> Option<&'a Symbol> {
+        let family = lang_family(&owner.file);
+        let sep = if matches!(family, LangFamily::Rust | LangFamily::Go) {
+            "::"
+        } else {
+            "."
+        };
+        let q = format!("{}{sep}{tail}", owner.qualified);
+        let mut candidates = self
+            .named(tail)
+            .filter(|m| {
+                m.qualified == q && lang_family(&m.file) == family && accepts("calls", &m.kind)
+            })
+            .collect::<Vec<_>>();
+        if candidates.len() > 1
+            || evidence == ResolutionEvidence::TypeFactChain
+                && family != LangFamily::Rust
+                && family != LangFamily::Go
+        {
+            candidates.retain(|m| m.file == owner.file);
+        }
+        unique(candidates.into_iter())
+    }
+    fn resolve(
+        &self,
+        src: &str,
+        src_id: &str,
+        kind: &str,
+        name: &str,
+        qual: &str,
+        scope: &str,
+    ) -> Option<&Symbol> {
+        let tail = member_name(name);
+        if kind == "calls"
+            && let Some(factory) = scope.strip_prefix("@factory:")
+        {
+            let Some(owner) = self.factory_owner(src, factory) else {
+                return self.pick(src, kind, tail, "");
+            };
+            return self.method(owner, tail, ResolutionEvidence::TypeFactChain);
+        }
+        if kind == "sql_table" || (kind == "extends" && src.ends_with(".sql")) {
+            return unique(
+                self.named(name)
+                    .filter(|s| s.exported && matches!(s.kind.as_str(), "table" | "view")),
+            );
+        }
+        if kind == "references" && name.contains('.') {
+            return self.pick(src, kind, name, name.rsplit_once('.')?.0);
+        }
+        let lang = lang_family(src);
+        if kind == "calls"
+            && scope == "@method"
+            && matches!(
+                lang,
+                LangFamily::Rust
+                    | LangFamily::Go
+                    | LangFamily::Jvm
+                    | LangFamily::Swift
+                    | LangFamily::CCpp
+            )
+        {
+            // Without a receiver type, a unique global spelling is not evidence of ownership.
+            return unique(
+                self.named(tail)
+                    .filter(|s| s.file == src && s.kind == "method"),
+            );
+        }
+        if lang == LangFamily::Go
+            && let Some((pkg, ty)) = scope.split_once('.')
+        {
+            let item = if kind == "calls" {
+                format!("{ty}::{tail}")
+            } else {
+                ty.to_owned()
+            };
+            return unique(
+                self.imports
+                    .get(src)?
+                    .iter()
+                    .filter(|b| b.local == pkg)
+                    .flat_map(|b| &b.files)
+                    .flat_map(|f| self.exported(f, &item, kind)),
+            );
+        }
+        if lang == LangFamily::Rust && !scope.is_empty() && matches!(kind, "calls" | "type_ref") {
+            let full = if kind == "calls" {
+                format!("{scope}::{tail}")
+            } else {
+                scope.to_owned()
+            };
+            if let (Some(file), item) = self.rust_target(src, &full, false)
+                && item != "*"
+            {
+                return unique(self.exported(&file, &item, kind).into_iter());
+            }
+            if kind == "calls"
+                && scope.contains("::")
+                && let (Some(file), ty) = self.rust_target(src, scope, false)
+                && ty != "*"
+            {
+                return unique(
+                    self.exported(&file, &format!("{ty}::{tail}"), kind)
+                        .into_iter(),
+                );
+            }
+        }
+        if kind == "calls"
+            && lang == LangFamily::JsTs
+            && let Some((root, steps)) = scope.split_once('.')
+        {
+            for member in steps.split('.') {
+                let method =
+                    self.resolve(src, src_id, kind, &format!("{root}.{member}"), root, "")?;
+                if !method.returns_self {
+                    return None;
+                }
+            }
+            return self.resolve(src, src_id, kind, &format!("{root}.{tail}"), root, "");
+        }
+        if matches!(kind, "type_ref" | "extends" | "implements")
+            && let Some(ty) = self.cpp_type(src_id, name)
+        {
+            return self.pick(src, kind, ty, qual);
+        }
+        if kind == "calls"
+            && lang == LangFamily::CCpp
+            && qual.is_empty()
+            && !name.contains("::")
+            && let Some(scoped) = self.cpp_scoped(src_id, kind, name)
+        {
+            return self.pick(src, kind, scoped, "");
+        }
+        let owner_name = if kind == "calls"
+            && let Some(owner) = qual.strip_prefix("super::")
+            && lang == LangFamily::CCpp
+        {
+            owner
+        } else if kind == "calls"
+            && let Some(owner) = self.cpp_type(src_id, qual)
+        {
+            owner
+        } else {
+            let direct = self.pick(src, kind, name, qual).filter(|s| {
+                !matches!(scope, "@method" | "@method:generic") || s.file == src || s.exported
+            });
+            if direct.is_some() || kind != "calls" || qual.is_empty() {
+                return direct;
+            }
+            qual
+        };
+        let owner = self.pick(src, "type_ref", owner_name, "")?;
+        let mut seen = HashSet::from([&owner.id]);
+        let mut level = vec![owner];
+        let sep = if name.contains("::") { "::" } else { "." };
+        let super_call = qual.starts_with("super::");
+        // Direct lookup already honored explicit imports. Only a newly qualified
+        // C++ receiver needs a second pass over the owner's own methods.
+        let retry_owner = !super_call && owner.qualified != qual && lang == LangFamily::CCpp;
+        let exclude_tests = lang == LangFamily::Jvm && !is_test_rel_path(src);
+        for depth in 0..=8 {
+            let mut next = Vec::new();
+            for ty in level {
+                if depth > 0
+                    && matches!(
+                        lang,
+                        LangFamily::Python | LangFamily::JsTs | LangFamily::Rust | LangFamily::Go
+                    )
+                {
+                    if let Some(m) = self.method(ty, tail, ResolutionEvidence::HeritageWalk) {
+                        return Some(m);
+                    }
+                } else if depth > 0 || retry_owner {
+                    let q = format!("{}{sep}{tail}", ty.qualified);
+                    let family = lang_family(&ty.file);
+                    let mut methods: Vec<_> = self
+                        .named(tail)
+                        .filter(|m| {
+                            m.qualified == q
+                                && lang_family(&m.file) == family
+                                && accepts(kind, &m.kind)
+                                && (!exclude_tests || !is_test_rel_path(&m.file))
+                        })
+                        .collect();
+                    if !methods.is_empty() {
+                        prefer_definitions(&mut methods);
+                        if methods.len() > 1 {
+                            methods.retain(|m| m.file == ty.file);
+                        }
+                        return unique(methods.into_iter());
+                    }
+                }
+                for parent in self.parents.get(&ty.id).into_iter().flatten() {
+                    if !(super_call && parent.kind == "interface") && seen.insert(&parent.id) {
+                        next.push(parent);
+                    }
+                }
+            }
+            if next.is_empty() {
+                break;
+            }
+            level = next;
+        }
+        None
+    }
+    fn pick(&self, src: &str, kind: &str, name: &str, qual: &str) -> Option<&Symbol> {
+        if matches!(kind, "route_handler" | "rpc_dispatch") {
+            return None;
+        }
+        let tail = member_name(name);
+        let bindings = self.imports.get(src).map_or(&[][..], Vec::as_slice);
+        let key = if qual.is_empty() { tail } else { qual };
+        let mut evidence = ResolutionEvidence::None;
+        let mut found = HashMap::new();
+        for b in bindings.iter().filter(|b| {
+            b.local == key
+                && !b.local.is_empty()
+                && (!b.reexport || lang_family(src) != LangFamily::JsTs)
+        }) {
+            evidence = ResolutionEvidence::ExplicitImport;
+            let item = if qual.is_empty() {
+                b.original.clone()
+            } else if b.original == "*" {
+                tail.to_owned()
+            } else {
+                let sep = if name.contains("::") { "::" } else { "." };
+                format!("{}{sep}{tail}", b.original)
+            };
+            for file in &b.files {
+                for s in self.exported(file, &item, kind) {
+                    found.insert(&s.id, s);
+                }
+            }
+        }
+        if !found.is_empty() {
+            return unique(found.into_values());
+        }
+        if evidence == ResolutionEvidence::ExplicitImport {
+            return None;
+        }
+        let lang = if kind == "sql_table" {
+            LangFamily::Sql
+        } else {
+            lang_family(src)
+        };
+        let mut jvm_wildcard = false;
+        if lang == LangFamily::Jvm || (qual.is_empty() && lang != LangFamily::CCpp) {
+            for b in bindings.iter().filter(|b| {
+                b.local.is_empty() && b.original == "*" && (!b.reexport || lang != LangFamily::JsTs)
+            }) {
+                if lang == LangFamily::Jvm {
+                    jvm_wildcard = true;
+                    let static_item;
+                    let item = if qual.is_empty()
+                        && let [file] = b.files.as_slice()
+                        && jvm_class(file, &import_leaf(lang, &b.scope))
+                    {
+                        static_item = format!("{}::{tail}", member_name(&b.scope));
+                        &static_item
+                    } else {
+                        name
+                    };
+                    // Probe the name index, not every file in a large package.
+                    for s in self.named(tail).filter(|s| {
+                        s.qualified == item
+                            && accepts(kind, &s.kind)
+                            && b.files.binary_search(&s.file).is_ok()
+                    }) {
+                        found.insert(&s.id, s);
+                    }
+                    continue;
+                }
+                for file in &b.files {
+                    for s in self.exported(file, tail, kind) {
+                        // A Swift module may contain only an extension of a
+                        // type declared elsewhere. Let the main lookup decide.
+                        if s.declaration && lang == LangFamily::Swift {
+                            continue;
+                        }
+                        found.insert(&s.id, s);
+                    }
+                }
+            }
+            if !found.is_empty() {
+                return unique(found.into_values());
+            }
+        }
+        let qualified = !qual.is_empty() || (lang == LangFamily::CCpp && name.contains("::"));
+        let name = if lang == LangFamily::CCpp {
+            name.trim_start_matches("::")
+        } else {
+            name
+        };
+        // Unqualified production references and missing JVM wildcards exclude test-only symbols.
+        let exclude_tests = (jvm_wildcard || !qualified) && !is_test_rel_path(src);
+        let mut candidates: Vec<_> = self
+            .named(tail)
+            .filter(|s| {
+                (!qualified || s.qualified == name)
+                    && accepts(kind, &s.kind)
+                    && lang_family(&s.file) == lang
+                    && (!exclude_tests || !is_test_rel_path(&s.file))
+            })
+            .collect();
+        if matches!(lang, LangFamily::CCpp | LangFamily::Swift) {
+            // After lexical lookup, a global symbol outranks unrelated namespaces.
+            if lang == LangFamily::CCpp
+                && !qualified
+                && matches!(kind, "type_ref" | "extends" | "calls")
+                && candidates.iter().any(|s| s.qualified == name)
+            {
+                candidates.retain(|s| s.qualified == name);
+            }
+            // C's tag and typedef namespaces often share a spelling
+            // (typedef struct Point {...} Point). Prefer the ordinary name.
+            if lang == LangFamily::CCpp && kind == "type_ref" {
+                let aliases: HashSet<_> = candidates
+                    .iter()
+                    .filter(|s| s.kind == "type_alias")
+                    .map(|s| s.file.as_str())
+                    .collect();
+                candidates.retain(|s| s.kind == "type_alias" || !aliases.contains(s.file.as_str()));
+            }
+            // Prototypes and extensions remain searchable. Prefer a definition
+            // matching the imported header, even across include/ and src/.
+            prefer_definitions(&mut candidates);
+            if lang == LangFamily::CCpp
+                && candidates.len() > 1
+                && !candidates.iter().any(|s| s.file == src)
+                && let Some(def) = unique(candidates.iter().copied().filter(|s| {
+                    bindings.iter().flat_map(|b| &b.files).any(|file| {
+                        Path::new(file).file_stem() == Path::new(&s.file).file_stem()
+                            || self.imports.get(&s.file).is_some_and(|imports| {
+                                imports.iter().any(|b| b.files.contains(file))
+                            })
+                    })
+                }))
+            {
+                return Some(def);
+            }
+        }
+        if candidates.len() <= 1 {
+            return candidates.first().copied();
+        }
+        let bucket = module_bucket_for_path(src);
+        for stage in [
+            ResolutionEvidence::LocalFile,
+            ResolutionEvidence::WildcardImport,
+            ResolutionEvidence::SameModule,
+            ResolutionEvidence::GlobalUnique,
+        ] {
+            let mut eligible = candidates.iter().copied().filter(|s| match stage {
+                ResolutionEvidence::LocalFile => s.file == src,
+                ResolutionEvidence::WildcardImport => {
+                    bindings.iter().any(|b| b.files.contains(&s.file))
+                }
+                ResolutionEvidence::SameModule => {
+                    qual.is_empty() && s.exported && module_bucket_for_path(&s.file) == bucket
+                }
+                _ => true,
+            });
+            if let Some(first) = eligible.next() {
+                return eligible.next().is_none().then_some(first);
+            }
+        }
+        None
+    }
+    fn changed_owners<'a>(
+        &'a self,
+        dirty: &HashSet<String>,
+        removed: &'a HashSet<String>,
+    ) -> HashSet<(LangFamily, &'a str)> {
+        let mut owners = HashSet::new();
+        let mut record = |family, name: &'a str, is_type| {
+            if is_type {
+                owners.extend([(family, name), (family, member_name(name))]);
+            }
+            if let Some((owner, _)) = name.rsplit_once("::").or_else(|| name.rsplit_once('.')) {
+                owners.extend([(family, owner), (family, member_name(owner))]);
+            }
+        };
+        for s in self
+            .symbols
+            .values()
+            .flatten()
+            .filter(|s| dirty.contains(&s.file))
+        {
+            record(
+                lang_family(&s.file),
+                &s.qualified,
+                accepts("type_ref", &s.kind),
+            );
+        }
+        // Deleted rows retain their names but no longer carry a file or kind.
+        if !removed.is_empty() {
+            for family in dirty.iter().map(|p| lang_family(p)).collect::<HashSet<_>>() {
+                for name in removed {
+                    record(family, name, true);
+                }
+            }
+        }
+        owners
+    }
+    fn affected(
+        &self,
+        dirty: &HashSet<String>,
+        removed: &HashSet<String>,
+    ) -> (HashSet<String>, HashSet<String>) {
+        // Ordinary imports invalidate only the importer. Re-exports also
+        // invalidate its consumers, including when the old target disappeared.
+        let mut reverse: HashMap<&str, Vec<(&str, bool)>> = HashMap::new();
+        let dirty_go_dirs: HashSet<&str> = dirty
+            .iter()
+            .filter(|p| p.ends_with(".go"))
+            .map(|p| dir(p))
+            .filter(|d| !d.is_empty())
+            .collect();
+        // A newly introduced or removed suffix collision can be absent
+        // from both old_file and files. Group dirty paths once per sync.
+        let mut changed: HashMap<LangFamily, Vec<&str>> = HashMap::new();
+        for path in dirty {
+            let family = lang_family(path);
+            if matches!(
+                family,
+                LangFamily::CCpp | LangFamily::Jvm | LangFamily::Swift | LangFamily::PowerShell
+            ) {
+                changed.entry(family).or_default().push(path);
+            }
+        }
+        let mut affected = dirty.clone();
+        for (src, bindings) in &self.imports {
+            let is_go_src = src.ends_with(".go");
+            let family = lang_family(src);
+            if let Some(paths) = changed.get(&family)
+                && bindings.iter().any(|b| {
+                    let leaf = import_leaf(family, &b.scope);
+                    paths.iter().any(|p| match family {
+                        LangFamily::Jvm => {
+                            jvm_class(p, &leaf)
+                                || if b.original == "*" {
+                                    suffix(dir(p), &leaf)
+                                } else {
+                                    leaf.rsplit_once('/')
+                                        .is_some_and(|(pkg, _)| suffix(dir(p), pkg))
+                                }
+                        }
+                        LangFamily::Swift => suffix(p, &leaf) || suffix(dir(p), &b.scope),
+                        _ => suffix(p, &leaf),
+                    })
+                })
+            {
+                affected.insert(src.clone());
+            }
+            for b in bindings {
+                for path in b.files.iter().chain(&b.old_file) {
+                    reverse.entry(path).or_default().push((src, b.reexport));
+                }
+                if is_go_src && !dirty_go_dirs.is_empty() && !b.scope.is_empty() {
+                    let matches_dirty_pkg = dirty_go_dirs.iter().any(|d| {
+                        b.scope == *d
+                            || (b.scope.len() > d.len()
+                                && b.scope.ends_with(d)
+                                && b.scope.as_bytes()[b.scope.len() - d.len() - 1] == b'/')
+                    });
+                    if matches_dirty_pkg {
+                        affected.insert(src.clone());
+                    }
+                }
+            }
+        }
+        let mut pending: Vec<_> = dirty.iter().map(String::as_str).collect();
+        let owners = self.changed_owners(dirty, removed);
+        let changed_owner = |s: &Symbol| {
+            let family = lang_family(&s.file);
+            owners.contains(&(family, s.qualified.as_str()))
+                || owners.contains(&(family, s.name.as_str()))
+        };
+        // A Swift extension or C++ implementation can live outside the
+        // parent file. Build both reverse graphs in the same pass.
+        let mut children_of: HashMap<&str, Vec<&Symbol>> = HashMap::new();
+        let mut queue = Vec::new();
+        if !self.parents.is_empty() || !owners.is_empty() {
+            for sym in self.symbols.values().flatten() {
+                if accepts("type_ref", &sym.kind) && changed_owner(sym) {
+                    queue.push(sym);
+                }
+                for parent in self.parents.get(&sym.id).into_iter().flatten() {
+                    reverse
+                        .entry(&parent.file)
+                        .or_default()
+                        .push((&sym.file, true));
+                    children_of.entry(&parent.id).or_default().push(sym);
+                    if changed_owner(parent) {
+                        affected.insert(sym.file.clone());
+                        pending.push(&sym.file);
+                        queue.push(sym);
+                    }
+                }
+            }
+        }
+        walk(
+            pending,
+            |p| p,
+            |path, pending| {
+                for &(src, reexport) in reverse.get(path).into_iter().flatten() {
+                    affected.insert(src.to_owned());
+                    if reexport {
+                        pending.push(src);
+                    }
+                }
+            },
+        );
+        // Callers in unrelated files may refer to inherited methods.
+        let mut quals = HashSet::new();
+        let mut push_qual = |name: &str, qualified: &str| {
+            quals.insert(name.to_owned());
+            quals.insert(qualified.to_owned());
+            quals.insert(format!("super::{name}"));
+            quals.insert(format!("super::{qualified}"));
+        };
+        walk(
+            queue,
+            |s| &s.id,
+            |sym, pending| {
+                let children = children_of.get(sym.id.as_str());
+                if children.is_some()
+                    || self.parents.contains_key(&sym.id)
+                    || dirty.contains(&sym.file)
+                {
+                    push_qual(&sym.name, &sym.qualified);
+                }
+                if let Some(children) = children {
+                    pending.extend_from_slice(children);
+                }
+            },
+        );
+        for name in removed.iter().filter(|n| !n.is_empty()) {
+            push_qual(name, member_name(name));
+        }
+        (affected, quals)
+    }
+}
+// Prove unchanged lookup semantics before discarding the old file rows. A new
+// free function is local only if no stored reference can name it, even via a
+// qualified path. Anything ambiguous takes the complete invalidation path.
+pub(super) enum Edit {
+    Global,
+    Local,
+    ReuseEdges { added_symbols: bool },
+}
+
+pub(super) fn classify_edit(
+    tx: &Connection,
+    path: &str,
+    output: &crate::extract::FileExtraction,
+    facts: &[TypeFact],
+) -> T3Result<Edit> {
+    let mut old=tx.prepare_cached("SELECT symbol_id,target,factory FROM cg_type_facts WHERE worktree_id='' AND rel_path=?1 AND target IS NOT NULL").map_err(sqlite_err)?;
+    let mut rows = old.query([path]).map_err(sqlite_err)?;
+    let mut remaining: HashMap<_, _> = facts.iter().map(|f| (f.symbol_id.as_str(), f)).collect();
+    while let Some(row) = rows.next().map_err(sqlite_err)? {
+        let id: String = row.get(0).map_err(sqlite_err)?;
+        let Some(f) = remaining.remove(id.as_str()) else {
+            return Ok(Edit::Global);
+        };
+        if f.target != row.get::<_, String>(1).map_err(sqlite_err)?
+            || f.factory != row.get::<_, bool>(2).map_err(sqlite_err)?
+        {
+            return Ok(Edit::Global);
+        }
+    }
+    let mut symbols: HashMap<_, _> = output.symbols.iter().map(|s| (s.id.as_str(), s)).collect();
+    if symbols.len() != output.symbols.len() {
+        return Ok(Edit::Global);
+    }
+    let mut stmt = tx
+        .prepare_cached(
+            "SELECT id,signature,is_exported,visibility FROM cg_symbols WHERE worktree_id='' AND rel_path=?1",
+        )
+        .map_err(sqlite_err)?;
+    let mut rows = stmt.query([path]).map_err(sqlite_err)?;
+    while let Some(row) = rows.next().map_err(sqlite_err)? {
+        let id: String = row.get(0).map_err(sqlite_err)?;
+        let Some(sym) = symbols.remove(id.as_str()) else {
+            return Ok(Edit::Global);
+        };
+        if sym.signature != row.get::<_, String>(1).map_err(sqlite_err)?
+            || sym.is_exported != row.get::<_, bool>(2).map_err(sqlite_err)?
+            || sym.visibility != row.get::<_, String>(3).map_err(sqlite_err)?
+        {
+            return Ok(Edit::Global);
+        }
+    }
+    // Return facts on newly declared functions are local only when the
+    // function itself is unreferenced. A new fact on an old ID can retarget
+    // an arbitrary factory chain, even with unchanged call edges.
+    if remaining.keys().any(|id| !symbols.contains_key(id)) {
+        return Ok(Edit::Global);
+    }
+    if !symbols.is_empty() {
+        if symbols.len() > 16
+            || symbols.values().any(|s| {
+                s.kind != crate::types::SymbolKind::Function
+                    || s.name != s.qualified_name
+                    || s.signature.starts_with("export default ")
+            })
+        {
+            return Ok(Edit::Global);
+        }
+        let names: Vec<_> = symbols.values().map(|s| s.name.as_str()).collect();
+        let probes = names
+            .iter()
+            .zip(1..)
+            .map(|(name, i)| {
+                if name.contains(['*', '?', '[']) {
+                    format!("substr(dst_name,-length(?{i}))=?{i}")
+                } else {
+                    format!("dst_name GLOB '*'||?{i}")
+                }
+            })
+            .collect::<Vec<_>>()
+            .join(" OR ");
+        // Factory references can also be stored as receiver metadata.
+        // Unary + lets SQLite scan the sparse has_receiver index.
+        let slots = (1..=names.len())
+            .map(|i| format!("?{i}"))
+            .collect::<Vec<_>>()
+            .join(",");
+        let referenced: bool = tx
+            .query_row(
+                &format!(
+                    "SELECT EXISTS(SELECT 1 FROM cg_edges WHERE {probes})
+             OR EXISTS(SELECT 1 FROM cg_type_facts WHERE factory=1 AND target IN ({slots}))
+             OR EXISTS(SELECT 1 FROM cg_edges WHERE worktree_id='' AND src_symbol_id IN
+                 (SELECT symbol_id FROM cg_type_facts WHERE has_receiver=1 AND +worktree_id='')
+                 AND dst_scope_rel GLOB '@factory:*' AND substr(dst_scope_rel,10) IN ({slots}))"
+                ),
+                rusqlite::params_from_iter(names),
+                |r| r.get(0),
+            )
+            .map_err(sqlite_err)?;
+        if referenced {
+            return Ok(Edit::Global);
+        }
+    }
+    // IDs include line_start, so exact identity also preserves hub locations.
+    if same_edges(tx, path, output, false)? {
+        Ok(Edit::ReuseEdges {
+            added_symbols: !symbols.is_empty(),
+        })
+    } else if same_edges(tx, path, output, true)? {
+        Ok(Edit::Local)
+    } else {
+        Ok(Edit::Global)
+    }
+}
+
+fn same_edges(
+    tx: &Connection,
+    path: &str,
+    output: &crate::extract::FileExtraction,
+    bindings_only: bool,
+) -> T3Result<bool> {
+    let mut stmt=tx.prepare_cached("SELECT edge_kind,dst_name,dst_qualifier,dst_scope_rel,src_symbol_id,line,confidence
+        FROM cg_edges WHERE worktree_id='' AND src_rel_path=?1 AND (?2=0 OR edge_kind IN ('imports','extends','implements')) ORDER BY id").map_err(sqlite_err)?;
+    let mut rows = stmt
+        .query(params![path, bindings_only])
+        .map_err(sqlite_err)?;
+    for e in output.edges.iter().filter(|e| {
+        !bindings_only || matches!(e.edge_kind.as_str(), "imports" | "extends" | "implements")
+    }) {
+        let Some(row) = rows.next().map_err(sqlite_err)? else {
+            return Ok(false);
+        };
+        for (i, value) in [
+            e.edge_kind.as_str(),
+            &e.dst_name,
+            &e.dst_qualifier,
+            &e.dst_scope_rel,
+            &e.src_symbol_id,
+        ]
+        .iter()
+        .enumerate()
+        {
+            if row.get_ref(i).map_err(sqlite_err)?.as_str() != Ok(*value) {
+                return Ok(false);
+            }
+        }
+        if !bindings_only
+            && (row.get::<_, u32>(5).map_err(sqlite_err)? != e.line
+                || row.get::<_, f64>(6).map_err(sqlite_err)? != e.confidence)
+        {
+            return Ok(false);
+        }
+    }
+    Ok(rows.next().map_err(sqlite_err)?.is_none())
+}
+
+// An inherited source retains its base symbols. Only sources whose bindings
+// differ need a private edge set. Rebuild those sets when the overlay changes,
+// so reverting a deletion also restores ambiguous base calls.
+fn inherited_overrides(tx: &Connection, wt: &str, index: &Index) -> T3Result<HashSet<String>> {
+    let mut sources = HashSet::new();
+    let mut stmt = tx
+        .prepare(&format!(
+            "SELECT src_rel_path,src_symbol_id,edge_kind,dst_name,dst_qualifier,
+                dst_scope_rel,dst_symbol_id,dst_rel_path,id
+         FROM cg_edges WHERE worktree_id='' AND {}",
+            VisibleScope::new(wt).edge_visible("cg_edges", 1)
+        ))
+        .map_err(sqlite_err)?;
+    let mut rows = stmt.query([wt]).map_err(sqlite_err)?;
+    while let Some(r) = rows.next().map_err(sqlite_err)? {
+        let text = |i| text_field(r, i);
+        let src = text(0)?;
+        if sources.contains(src) {
+            continue;
+        }
+        let kind = text(2)?;
+        let (sym, path) = if kind == "imports" {
+            let id: i64 = r.get(8).map_err(sqlite_err)?;
+            let Some(b) = index
+                .imports
+                .get(src)
+                .and_then(|bs| bs.iter().find(|b| b.id == id))
+            else {
+                continue;
+            };
+            index.import_target(src, b)
+        } else {
+            let sym = index.resolve(
+                src,
+                text(1)?,
+                if is_swift_base(src, kind) {
+                    "extends"
+                } else {
+                    kind
+                },
+                text(3)?,
+                text(4)?,
+                text(5)?,
+            );
+            (sym, sym.map(|s| s.file.as_str()))
+        };
+        if r.get_ref(6).map_err(sqlite_err)?.as_str().ok() != sym.map(|s| s.id.as_str())
+            || r.get_ref(7).map_err(sqlite_err)?.as_str().ok() != path
+        {
+            sources.insert(src.to_owned());
+        }
+    }
+    Ok(sources)
+}
+
+impl Index {
+    fn import_target<'a>(
+        &'a self,
+        src: &str,
+        b: &'a Binding,
+    ) -> (Option<&'a Symbol>, Option<&'a str>) {
+        if b.original == "*" && lang_family(src) == LangFamily::Jvm {
+            return (None, b.files.first().map(String::as_str));
+        }
+        let sym = unique(
+            b.files
+                .iter()
+                .flat_map(|f| self.exported(f, &b.original, "imports")),
+        );
+        let path = unique(b.files.iter())
+            .map(String::as_str)
+            .or_else(|| sym.map(|s| s.file.as_str()))
+            .or_else(|| b.files.iter().min().map(String::as_str));
+        (sym, path)
+    }
+}
+
+pub(super) fn resolve_edges(
+    tx: &Connection,
+    manifest: &ManifestIndex,
+    wt: &str,
+    dirty: &HashSet<String>,
+    removed_names: &HashSet<String>,
+    full: bool,
+    local: bool,
+) -> T3Result<()> {
+    let full = full || !wt.is_empty();
+    if !wt.is_empty() {
+        tx.execute("DELETE FROM cg_edges WHERE worktree_id=?1 AND src_rel_path NOT IN (SELECT rel_path FROM cg_files WHERE worktree_id=?1)",[wt]).map_err(sqlite_err)?;
+    }
+    let mut index = Index::load(tx, wt, manifest, local.then_some(dirty))?;
+    if !wt.is_empty() {
+        let sources = inherited_overrides(tx, wt, &index)?;
+        if !sources.is_empty() {
+            tx.execute(
+                "INSERT INTO cg_edges(worktree_id,src_symbol_id,src_rel_path,dst_name,
+                    dst_qualifier,dst_scope_rel,edge_kind,line,confidence)
+                 SELECT ?1,src_symbol_id,src_rel_path,dst_name,dst_qualifier,dst_scope_rel,
+                    edge_kind,line,confidence FROM cg_edges
+                 WHERE worktree_id='' AND src_rel_path IN (SELECT value FROM json_each(?2)) ORDER BY id",
+                params![wt,json!(sources).to_string()]
+            ).map_err(sqlite_err)?;
+            index = Index::load(tx, wt, manifest, None)?;
+        }
+    }
+    let mut write_edge = tx
+        .prepare(
+            "UPDATE cg_edges SET dst_symbol_id=?1,dst_rel_path=?2
+         WHERE id=?3 AND (dst_symbol_id IS NOT ?1 OR dst_rel_path IS NOT ?2)",
+        )
+        .map_err(sqlite_err)?;
+    let mut update = |id: i64, symbol: Option<&Symbol>, file: Option<&str>| {
+        write_edge
+            .execute(params![symbol.map(|s| &s.id), file, id])
+            .map_err(sqlite_err)
+    };
+    let (affected, descendant_quals) = if local {
+        (dirty.clone(), HashSet::new())
+    } else if full {
+        Default::default()
+    } else {
+        index.affected(dirty, removed_names)
+    };
+    for (src, bindings) in &index.imports {
+        if !full && !affected.contains(src) {
+            continue;
+        }
+        for b in bindings.iter().filter(|b| b.owned) {
+            let (sym, path) = index.import_target(src, b);
+            update(b.id, sym, path)?;
+        }
+    }
+    // The incremental branch probes indexed source, previous destination and exact
+    // name keys. Materialize IDs before updating the destination index.
+
+    let select =
+        "SELECT id,src_rel_path,edge_kind,dst_name,dst_qualifier,dst_scope_rel,dst_symbol_id IS NULL AND dst_rel_path IS NULL,src_symbol_id FROM cg_edges
+                WHERE worktree_id=?1 AND edge_kind<>'imports'";
+    let receivers = if descendant_quals.is_empty() {
+        ""
+    } else {
+        " UNION SELECT id FROM cg_edges WHERE worktree_id=?1 AND edge_kind='calls' AND dst_qualifier IN (SELECT value FROM json_each(?5))"
+    };
+    let incremental=format!(
+            "{select} AND id IN (
+        SELECT id FROM cg_edges WHERE worktree_id=?1 AND src_rel_path IN (SELECT value FROM json_each(?2))
+        UNION SELECT id FROM cg_edges WHERE worktree_id=?1 AND src_symbol_id IN (SELECT symbol_id FROM cg_type_facts WHERE has_receiver=1 AND +worktree_id=?1) AND dst_scope_rel GLOB '@factory:*'
+        UNION SELECT id FROM cg_edges WHERE worktree_id=?1 AND dst_rel_path IN (SELECT value FROM json_each(?3))
+        UNION SELECT id FROM cg_edges WHERE worktree_id=?1 AND dst_name IN (SELECT value FROM json_each(?4)){receivers})");
+    let local_sql = format!("{select} AND src_rel_path IN (SELECT value FROM json_each(?2))");
+    let mut stmt = tx
+        .prepare(if full {
+            select
+        } else if local {
+            &local_sql
+        } else {
+            &incremental
+        })
+        .map_err(sqlite_err)?;
+    let mut rows = if full {
+        stmt.query([wt])
+    } else if local {
+        stmt.query(params![wt, json!(dirty).to_string()])
+    } else {
+        let mut changed_names = removed_names.clone();
+        if !removed_names.is_empty() && dirty.iter().any(|p| lang_family(p) == LangFamily::CCpp) {
+            for name in removed_names {
+                add_cpp_variants(&mut changed_names, name);
+            }
+        }
+        for sym in index
+            .symbols
+            .values()
+            .flatten()
+            .filter(|s| dirty.contains(&s.file))
+        {
+            changed_names.extend([sym.name.clone(), sym.qualified.clone()]);
+            if lang_family(&sym.file) == LangFamily::CCpp {
+                add_cpp_variants(&mut changed_names, &sym.qualified);
+            }
+            // Direct Rust paths need not have an import edge, including when a
+            // previously absent module appears. Probe the indexed name variants.
+            if let Some(stem) = sym.file.strip_suffix(".rs") {
+                let module = stem
+                    .strip_suffix("/mod")
+                    .or_else(|| stem.strip_suffix("/lib"))
+                    .unwrap_or(stem);
+                let module = module.rsplit_once("/src/").map_or_else(
+                    || module.strip_prefix("src/").unwrap_or(module),
+                    |(_, suffix)| suffix,
+                );
+                let mut suffix = module;
+                loop {
+                    let qualified = format!("{}::{}", suffix.replace('/', "::"), sym.qualified);
+                    changed_names.extend([
+                        format!("crate::{qualified}"),
+                        format!("self::{qualified}"),
+                        format!("super::{qualified}"),
+                        qualified,
+                    ]);
+                    let Some((_, rest)) = suffix.split_once('/') else {
+                        break;
+                    };
+                    suffix = rest;
+                }
+            }
+        }
+        let args = params![
+            wt,
+            json!(affected).to_string(),
+            json!(dirty).to_string(),
+            json!(changed_names).to_string(),
+            json!(descendant_quals).to_string()
+        ];
+        let n = stmt.parameter_count();
+        stmt.query(&args[..n])
+    }
+    .map_err(sqlite_err)?;
+    while let Some(r) = rows.next().map_err(sqlite_err)? {
+        let text = |i| text_field(r, i);
+        // Swift lists a possible superclass and protocol conformances in
+        // the same syntactic position. A peer file can disambiguate them.
+        let src = text(1)?;
+        let kind = text(2)?;
+        let swift_base = is_swift_base(src, kind);
+        let sym = index.resolve(
+            src,
+            text(7)?,
+            if swift_base { "extends" } else { kind },
+            text(3)?,
+            text(4)?,
+            text(5)?,
+        );
+        if swift_base && let Some(base) = sym {
+            let actual = if base.kind == "interface" {
+                "implements"
+            } else {
+                "extends"
+            };
+            if actual != kind {
+                tx.execute("UPDATE cg_edges SET edge_kind=?1 WHERE id=?2 AND src_symbol_id IN (SELECT id FROM cg_symbols WHERE id=cg_edges.src_symbol_id AND kind<>'interface')",params![actual,r.get::<_,i64>(0).map_err(sqlite_err)?]).map_err(sqlite_err)?;
+            }
+        }
+        if sym.is_none() && r.get::<_, bool>(6).map_err(sqlite_err)? {
+            continue;
+        }
+        update(
+            r.get(0).map_err(sqlite_err)?,
+            sym,
+            sym.map(|s| s.file.as_str()),
+        )?;
+    }
+    if local {
+        return Ok(());
+    }
+    rebuild_module_deps(tx, wt, &index, dirty, &affected, full)
+}
+fn rebuild_module_deps(
+    tx: &Connection,
+    wt: &str,
+    index: &Index,
+    dirty: &HashSet<String>,
+    affected: &HashSet<String>,
+    full: bool,
+) -> T3Result<()> {
+    if !full && index.imports.is_empty() {
+        // Last import may have disappeared. Avoid a module-by-module rebuild.
+        tx.execute("DELETE FROM cg_module_deps WHERE worktree_id=?1", [wt])
+            .map_err(sqlite_err)?;
+        return Ok(());
+    }
+    let mut modules: HashSet<_> = affected.iter().map(|p| module_bucket_for_path(p)).collect();
+    if !full && !dirty.is_empty() {
+        let dirty_modules: HashSet<_> = dirty.iter().map(|p| module_bucket_for_path(p)).collect();
+        let mut rev = tx
+            .prepare_cached(
+                "SELECT DISTINCT src_module FROM cg_module_deps \
+                 WHERE worktree_id=?1 AND dst_module IN (SELECT value FROM json_each(?2))",
+            )
+            .map_err(sqlite_err)?;
+        for row in rev
+            .query_map(params![wt, json!(dirty_modules).to_string()], |r| {
+                r.get::<_, String>(0)
+            })
+            .map_err(sqlite_err)?
+        {
+            modules.insert(row.map_err(sqlite_err)?);
+        }
+    }
+    if full {
+        tx.execute("DELETE FROM cg_module_deps WHERE worktree_id=?1", [wt])
+            .map_err(sqlite_err)?;
+    } else {
+        let mut del = tx
+            .prepare_cached("DELETE FROM cg_module_deps WHERE worktree_id=?1 AND src_module=?2")
+            .map_err(sqlite_err)?;
+        for m in &modules {
+            del.execute(params![wt, m]).map_err(sqlite_err)?;
+        }
+    }
+    let mut counts = HashMap::new();
+    for (src, bindings) in &index.imports {
+        let from = module_bucket_for_path(src);
+        if (!full && !modules.contains(&from)) || is_test_rel_path(src) {
+            continue;
+        }
+        for b in bindings {
+            let targets: HashSet<_> = b
+                .files
+                .iter()
+                .filter(|p| !is_test_rel_path(p))
+                .map(|p| module_bucket_for_path(p))
+                .collect();
+            for to in targets {
+                if from != to {
+                    *counts.entry((from.clone(), to)).or_insert(0i64) += 1;
+                }
+            }
+        }
+    }
+    let mut ins = tx
+        .prepare_cached(
+            "INSERT INTO cg_module_deps(worktree_id,src_module,dst_module,edge_count)
+         VALUES (?1,?2,?3,?4)",
+        )
+        .map_err(sqlite_err)?;
+    for ((from, to), count) in counts {
+        ins.execute(params![wt, from, to, count])
+            .map_err(sqlite_err)?;
+    }
+    Ok(())
+}

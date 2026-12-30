@@ -1,0 +1,35 @@
+[workspace]
+resolver = "3"
+members = ["crates/t3-rustgraph", "crates/t3-core", "crates/rustgraph-mcp"]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+license = "MIT"
+publish = false
+repository = "https://github.com/kingmaozi/rustgraph"
+
+[workspace.dependencies]
+rusqlite = { version = "0.43", features = ["bundled", "modern_sqlite"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+t3-core = { version = "0.1.0", path = "crates/t3-core" }
+t3-rustgraph = { version = "0.1.0", path = "crates/t3-rustgraph" }
+
+# Zero-trust gate: weakening any lint here must be reviewed in PR.
+# Identical to t3-hub/rust/Cargo.toml (zero drift, locked by scripts/wire-t3-hub.sh --check).
+[workspace.lints.rust]
+unsafe_op_in_unsafe_fn = "deny"
+unused_must_use = "deny"
+
+[workspace.lints.clippy]
+unwrap_used = "forbid"
+expect_used = "forbid"
+panic = "deny"
+todo = "deny"
+dbg_macro = "deny"
+await_holding_lock = "deny"
+undocumented_unsafe_blocks = "deny"
+allow_attributes_without_reason = "deny"
+redundant_clone = "deny"
+clone_on_copy = "deny"

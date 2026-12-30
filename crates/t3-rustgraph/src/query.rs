@@ -1,0 +1,2227 @@
+//! Fast overlay-aware RustGraph queries, BFS impact analysis, Tarjan SCC cycles,
+//! and deterministic anti-bloat reports.
+
+use crate::census::module_bucket_for_path;
+use crate::schema::sqlite_err;
+use crate::store::RustGraph;
+use crate::store::scope::{InheritedRebindings, SnapshotStamp, VisibleScope};
+use crate::types::{
+    BloatReport, DuplicateWheelGroup, EdgeHit, ImpactReport, ModuleCycle, ModuleSummary,
+    OversizedFileSignal, OversizedSymbolSignal, ProjectSkeleton, RustGraphStatus, SymbolHit,
+};
+use rusqlite::OptionalExtension;
+use rusqlite::{Connection, params};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
+use t3_core::T3Result;
+
+pub(crate) use crate::types::LangFamily;
+pub use crate::types::extract_prompt_code_tokens;
+
+fn family_names(lang: &str) -> String {
+    let family = LangFamily::from_storage(lang);
+    let group: &[&str] = match family {
+        LangFamily::Other => &[lang],
+        _ => family.storage_names(),
+    };
+    serde_json::json!(group).to_string()
+}
+
+/// Oversized file line threshold for deterministic bloat signals.
+pub const BLOAT_FILE_LINES: u32 = 600;
+/// Oversized function/method line span threshold.
+pub const BLOAT_FUNC_LINES: u32 = 120;
+/// High parameter count threshold.
+pub const BLOAT_PARAM_COUNT: u32 = 7;
+
+fn build_fts_query(raw: &str) -> String {
+    let mut terms = Vec::new();
+    for token in raw.split(|c: char| !(c.is_alphanumeric() || c == '_' || c == '-')) {
+        let trimmed = token.trim();
+        if trimmed.len() >= 2 {
+            let escaped = trimmed.replace('"', "\"\"");
+            terms.push(format!("\"{escaped}\"*"));
+        }
+    }
+    if terms.is_empty() {
+        String::new()
+    } else {
+        terms.join(if raw.contains('.') { " AND " } else { " OR " })
+    }
+}
+
+struct SeedStub {
+    id: String,
+    name: String,
+    kind: String,
+    rel_path: String,
+    qualified_name: String,
+}
+
+pub(crate) fn normalize_language(raw: Option<&str>) -> Option<String> {
+    raw.map(str::trim).filter(|s| !s.is_empty()).map(|s| {
+        crate::Language::parse(s)
+            .map_or_else(|| s.to_ascii_lowercase(), |lang| lang.as_str().to_owned())
+    })
+}
+
+impl RustGraph {
+    /// Searches indexed symbols using FTS5 BM25 + exact/prefix name boost.
+    pub fn search(
+        &self,
+        query: &str,
+        lang: Option<&str>,
+        kind: Option<&str>,
+        limit: usize,
+    ) -> T3Result<Vec<SymbolHit>> {
+        let _snapshot = self.read_snapshot()?;
+        let rebindings = InheritedRebindings::load(&self.conn, &self.storage_wt())?;
+        self.search_with_rebindings(query, lang, kind, limit, &rebindings)
+    }
+
+    pub(crate) fn search_with_rebindings(
+        &self,
+        query: &str,
+        lang: Option<&str>,
+        kind: Option<&str>,
+        limit: usize,
+        rebindings: &InheritedRebindings,
+    ) -> T3Result<Vec<SymbolHit>> {
+        let trimmed = query.trim();
+        if trimmed.is_empty() {
+            return Ok(Vec::new());
+        }
+        let clamped_limit = limit.clamp(1, 50);
+        let scope_id = self.storage_wt();
+        let wt = scope_id.as_str();
+        let (has_fts_tokens, _, _) = crate::store::side_table_capabilities(&self.conn, wt)?;
+        let lang_norm = normalize_language(lang);
+        let kind_norm = kind
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_ascii_lowercase);
+
+        let mut scored: HashMap<String, f64> = HashMap::new();
+
+        // 1. Exact and prefix symbol name hits receive highest priority.
+        {
+            let escaped = trimmed
+                .replace('\\', "\\\\")
+                .replace('%', "\\%")
+                .replace('_', "\\_");
+            let prefix_pat = format!("{escaped}%");
+            let mut stmt = self
+                .conn
+                .prepare(&format!(
+                    "SELECT s.id, s.name, s.qualified_name FROM cg_symbols s \
+                     LEFT JOIN cg_files cf ON cf.worktree_id=s.worktree_id AND cf.rel_path=s.rel_path \
+                     WHERE (s.name = ?1 OR s.qualified_name = ?1 OR s.name LIKE ?2 ESCAPE '\\') AND (?4 IS NULL OR cf.lang=?4) AND (?5 IS NULL OR s.kind=?5) \
+                     AND {}
+                     ORDER BY (s.name=?1 OR s.qualified_name=?1) DESC LIMIT 60",VisibleScope::new(wt).symbol_visible("+s",3)),
+                )
+                .map_err(sqlite_err)?;
+            let rows = stmt
+                .query_map(
+                    params![trimmed, prefix_pat, wt, lang_norm, kind_norm],
+                    |r| {
+                        Ok((
+                            r.get::<_, String>(0)?,
+                            r.get::<_, String>(1)?,
+                            r.get::<_, String>(2)?,
+                        ))
+                    },
+                )
+                .map_err(sqlite_err)?;
+            for row in rows {
+                let (id, name, qname) = row.map_err(sqlite_err)?;
+                let boost = if name == trimmed || qname == trimmed {
+                    100.0
+                } else {
+                    50.0
+                };
+                let entry = scored.entry(id).or_insert(0.0);
+                if boost > *entry {
+                    *entry = boost;
+                }
+            }
+        }
+
+        let scope = VisibleScope::new(wt);
+        let mut routes = self
+            .conn
+            .prepare_cached(&format!(
+                "SELECT s.id,e.edge_kind,e.worktree_id,e.src_rel_path
+             FROM cg_edges e CROSS JOIN cg_symbols s ON s.id=e.src_symbol_id
+             JOIN cg_files f ON f.worktree_id=s.worktree_id AND f.rel_path=s.rel_path
+             WHERE +e.edge_kind IN ('route_handler','sql_table') AND e.dst_name=?1
+               AND {} AND {} AND (?3 IS NULL OR f.lang=?3) AND (?4 IS NULL OR s.kind=?4) {}",
+                edge_scopes(wt, 2),
+                scope.symbol_visible("+s", 2),
+                probe_limit(wt, 50)
+            ))
+            .map_err(sqlite_err)?;
+        let mut rows = routes
+            .query(params![trimmed, wt, lang_norm, kind_norm])
+            .map_err(sqlite_err)?;
+        let mut remaining = 50;
+        while remaining > 0
+            && let Some(row) = rows.next().map_err(sqlite_err)?
+        {
+            if !visible_row(row, 2, 3, wt, rebindings)? {
+                continue;
+            }
+            remaining -= 1;
+            let id = row.get(0).map_err(sqlite_err)?;
+            let kind: String = row.get(1).map_err(sqlite_err)?;
+            scored
+                .entry(id)
+                .or_insert(if kind == "route_handler" { 100.0 } else { 35.0 });
+        }
+        let exact_identifier =
+            !trimmed.contains(char::is_whitespace) && scored.values().any(|v| *v == 100.0);
+        if exact_identifier {
+            let mut roots: Vec<_> = scored
+                .iter()
+                .filter_map(|(id, score)| (*score == 100.0).then_some(id))
+                .collect();
+            roots.extend(
+                rebindings
+                    .base_to_overlay
+                    .iter()
+                    .filter_map(|(base, id)| (scored.get(id) == Some(&100.0)).then_some(base)),
+            );
+            // A recursive UNION visits each ID once in breadth-first order.
+            let mut family = Vec::new();
+            let mut seen = HashSet::new();
+            for root in roots {
+                if seen.insert(root.clone()) {
+                    family.push(root.clone());
+                }
+                if family.len() == 512 {
+                    break;
+                }
+            }
+            let mut children = self
+                .conn
+                .prepare_cached(
+                    "SELECT e.src_symbol_id,e.worktree_id,e.src_rel_path FROM cg_edges e
+                 WHERE e.dst_symbol_id=?1 AND +e.edge_kind IN ('extends','implements')
+                   AND (+e.worktree_id=?2 OR +e.worktree_id='')",
+                )
+                .map_err(sqlite_err)?;
+            let mut cursor = 0;
+            while cursor < family.len() && family.len() < 512 {
+                let mut rows = children
+                    .query(params![family[cursor], wt])
+                    .map_err(sqlite_err)?;
+                cursor += 1;
+                while family.len() < 512
+                    && let Some(row) = rows.next().map_err(sqlite_err)?
+                {
+                    if !visible_row(row, 1, 2, wt, rebindings)? {
+                        continue;
+                    }
+                    let id: String = row.get(0).map_err(sqlite_err)?;
+                    if seen.insert(id.clone()) {
+                        family.push(id);
+                    }
+                }
+            }
+            let mut stmt = self
+                .conn
+                .prepare_cached(&format!(
+                    "WITH fam(id) AS (SELECT value FROM json_each(?1))
+                 SELECT s.id FROM fam CROSS JOIN cg_symbols s ON s.id=fam.id
+                 JOIN cg_files f ON f.worktree_id=s.worktree_id AND f.rel_path=s.rel_path
+                 WHERE {} AND s.kind IN ('interface','class','struct','trait','enum')
+                   AND (?3 IS NULL OR f.lang=?3) AND (?4 IS NULL OR s.kind=?4)
+                 ORDER BY s.id LIMIT 100",
+                    scope.symbol_visible("+s", 2)
+                ))
+                .map_err(sqlite_err)?;
+            for row in stmt
+                .query_map(
+                    params![
+                        serde_json::json!(family).to_string(),
+                        wt,
+                        lang_norm,
+                        kind_norm
+                    ],
+                    |r| r.get(0),
+                )
+                .map_err(sqlite_err)?
+            {
+                scored.entry(row.map_err(sqlite_err)?).or_insert(65.0);
+            }
+        }
+        let exact_page = exact_identifier && scored.len() >= clamped_limit;
+        // A file named after a symbol does not make every declaration in that
+        // file a match. Exact identifiers have structural matches above.
+        let symbol_query =
+            exact_identifier || (trimmed.contains('.') && !trimmed.contains(char::is_whitespace));
+        // 2. FTS5 search over name, qualified_name, rel_path, and signature.
+        let mut fts_q = build_fts_query(trimmed);
+        if symbol_query && !fts_q.is_empty() {
+            let fields = if exact_identifier {
+                "name qualified_name"
+            } else {
+                "name qualified_name signature"
+            };
+            fts_q = format!("{{{fields}}} : ({fts_q})");
+        }
+        if !fts_q.is_empty() {
+            let (id, join) = if self.fts_external() {
+                ("s.id", "s.rowid=f.rowid")
+            } else {
+                ("f.symbol_id", "s.id=f.symbol_id")
+            };
+            let mut stmt = self
+                .conn
+                .prepare(&format!(
+                    "SELECT {id}, bm25(cg_symbols_fts, 8.0, 6.0, 2.0, 1.5) AS rank \
+                     FROM cg_symbols_fts f \
+                     CROSS JOIN cg_symbols s ON {join} \
+                     LEFT JOIN cg_files cf ON cf.worktree_id=s.worktree_id AND cf.rel_path=s.rel_path \
+                     WHERE cg_symbols_fts MATCH ?1 AND (?4 IS NULL OR cf.lang=?4) AND (?5 IS NULL OR s.kind=?5) \
+                     AND {}
+                     ORDER BY rank ASC \
+                     LIMIT ?3",VisibleScope::new(wt).symbol_visible("s",2)),
+                )
+                .map_err(sqlite_err)?;
+            let fetch = i64::try_from(clamped_limit.saturating_mul(4).max(30)).unwrap_or(60);
+            let rows = stmt
+                .query_map(params![fts_q, wt, fetch, lang_norm, kind_norm], |r| {
+                    Ok((r.get::<_, String>(0)?, r.get::<_, f64>(1)?))
+                })
+                .map_err(sqlite_err)?;
+            for (idx, row) in rows.enumerate() {
+                let (id, bm25_rank) = row.map_err(sqlite_err)?;
+                let fts_score = (30.0 / (1.0 + idx as f64)) + (-bm25_rank).clamp(0.0, 20.0);
+                let score = scored.entry(id).or_insert(0.0);
+                // Reserve disjoint score bands without changing legacy BM25 ordering.
+                *score += if !has_fts_tokens {
+                    fts_score
+                } else if *score >= 50.0 {
+                    fts_score.min(49.0)
+                } else {
+                    fts_score * 0.75
+                };
+            }
+        }
+
+        if has_fts_tokens && !exact_page {
+            let tokens = crate::store::split_identifier_tokens(trimmed);
+            let terms: Vec<_> = tokens
+                .split_whitespace()
+                .map(|t| format!(r#""{t}""#))
+                .collect();
+            // Keep single-token expansion off legacy searches. An exact miss
+            // may still be a component of a new grammar's compound identifier.
+            let component =
+                scored.is_empty() && terms.len() == 1 && tokens == trimmed && trimmed.len() > 1;
+            if component
+                || terms.len() > 1
+                || (terms.len() == 1 && tokens != trimmed && trimmed.chars().count() > 1
+                    // A discarded version suffix must not conflate sym_v1 with sym_v2.
+                    && trimmed.chars().filter(|c|c.is_alphanumeric()).count()==tokens.chars().count())
+            {
+                let (id, join, weights) = if self.fts_tokens_contentless() {
+                    ("s.id", "s.rowid=f.rowid", "8.0,1.5")
+                } else {
+                    ("f.symbol_id", "s.id=f.symbol_id", "0,0,8.0,1.5")
+                };
+                let sql = if !component
+                    && wt.is_empty()
+                    && lang_norm.is_none()
+                    && kind_norm.is_none()
+                {
+                    if self.fts_tokens_contentless() {
+                        "SELECT s.id FROM cg_symbols_fts_tokens f CROSS JOIN cg_symbols s ON s.rowid=f.rowid
+                     WHERE cg_symbols_fts_tokens MATCH ?1 AND s.worktree_id=?2 AND ?4 IS NULL AND ?5 IS NULL AND ?6=0
+                     AND rank MATCH 'bm25(8.0,1.5)' ORDER BY rank LIMIT ?3"
+                    } else {
+                        "SELECT symbol_id FROM cg_symbols_fts_tokens
+                     WHERE cg_symbols_fts_tokens MATCH ?1 AND worktree_id=?2 AND ?4 IS NULL AND ?5 IS NULL AND ?6=0
+                     AND rank MATCH 'bm25(0,0,8.0,1.5)' ORDER BY rank LIMIT ?3"
+                    }
+                } else {
+                    &format!("SELECT {id},bm25(cg_symbols_fts_tokens,{weights}) AS distance
+                     FROM cg_symbols_fts_tokens f CROSS JOIN cg_symbols s ON {join}
+                     JOIN cg_files cf ON cf.worktree_id=s.worktree_id AND cf.rel_path=s.rel_path
+                     WHERE cg_symbols_fts_tokens MATCH ?1 AND (?4 IS NULL OR cf.lang=?4) AND (?5 IS NULL OR s.kind=?5)
+                     AND (?6=0 OR cf.lang IN ('shell','swift','c','cpp','powershell','java','kotlin','objc','zig'))
+                     AND {}
+                     ORDER BY distance,{id} LIMIT ?3",VisibleScope::new(wt).symbol_visible("s",2))
+                };
+                let mut stmt = self.conn.prepare_cached(sql).map_err(sqlite_err)?;
+                for op in [" AND ", " OR "] {
+                    // Partial expansion only for multi-word input, never a code identifier.
+                    if op == " OR "
+                        && (terms.len() < 2
+                            || !trimmed.contains(char::is_whitespace)
+                            || scored.len() >= clamped_limit)
+                    {
+                        break;
+                    }
+                    let rows = stmt
+                        .query_map(
+                            params![
+                                if symbol_query {
+                                    format!("name_tokens : ({})", terms.join(op))
+                                } else {
+                                    terms.join(op)
+                                },
+                                wt,
+                                i64::try_from(clamped_limit).unwrap_or(50),
+                                lang_norm,
+                                kind_norm,
+                                component
+                            ],
+                            |r| r.get::<_, String>(0),
+                        )
+                        .map_err(sqlite_err)?;
+                    for (pos, row) in rows.enumerate() {
+                        let score = scored.entry(row.map_err(sqlite_err)?).or_insert(0.0);
+                        let tier = if op == " AND " { 40.0 } else { 10.0 };
+                        *score = score.max(tier + 9.0 / (1 + pos) as f64);
+                    }
+                }
+            }
+        }
+
+        let mut ranked: Vec<(String, f64)> = scored.into_iter().collect();
+        ranked.sort_by(|a, b| {
+            b.1.partial_cmp(&a.1)
+                .unwrap_or(std::cmp::Ordering::Equal)
+                .then_with(|| a.0.cmp(&b.0))
+        });
+
+        ranked.truncate(clamped_limit);
+        let ids = ranked.iter().map(|(id, _)| id.clone()).collect::<Vec<_>>();
+        let mut symbols =
+            hydrate_with_columns(&self.conn, &ids, wt, self.edge_features(), rebindings)?;
+        let mut hits = Vec::with_capacity(clamped_limit);
+        for (sym_id, score) in ranked {
+            let Some(mut hit) = symbols.remove(&sym_id) else {
+                continue;
+            };
+            hit.score = Some((score * 100.0).round() / 100.0);
+            hits.push(hit);
+        }
+        Ok(hits)
+    }
+
+    /// Finds incoming callers / dependants of `target` (symbol ID, qualified name, or short name).
+    pub fn callers(&self, target: &str, max_depth: u32, limit: usize) -> T3Result<Vec<EdgeHit>> {
+        let _snapshot = self.read_snapshot()?;
+        let rebindings = InheritedRebindings::load(&self.conn, &self.storage_wt())?;
+        self.callers_with_rebindings(target, max_depth, limit, &rebindings)
+    }
+
+    pub(crate) fn callers_with_rebindings(
+        &self,
+        target: &str,
+        max_depth: u32,
+        limit: usize,
+        rebindings: &InheritedRebindings,
+    ) -> T3Result<Vec<EdgeHit>> {
+        self.traverse_edges(target, true, max_depth, limit, None, rebindings)
+    }
+
+    /// Finds outgoing callees / dependencies of `target`.
+    pub fn callees(&self, target: &str, max_depth: u32, limit: usize) -> T3Result<Vec<EdgeHit>> {
+        let _snapshot = self.read_snapshot()?;
+        let rebindings = InheritedRebindings::load(&self.conn, &self.storage_wt())?;
+        self.callees_with_rebindings(target, max_depth, limit, &rebindings)
+    }
+
+    pub(crate) fn callees_with_rebindings(
+        &self,
+        target: &str,
+        max_depth: u32,
+        limit: usize,
+        rebindings: &InheritedRebindings,
+    ) -> T3Result<Vec<EdgeHit>> {
+        self.traverse_edges(target, false, max_depth, limit, None, rebindings)
+    }
+
+    fn traverse_edges(
+        &self,
+        target: &str,
+        incoming: bool,
+        max_depth: u32,
+        limit: usize,
+        impact: Option<&[SymbolHit]>,
+        rebindings: &InheritedRebindings,
+    ) -> T3Result<Vec<EdgeHit>> {
+        self.traverse_edges_with_limit(
+            target,
+            incoming,
+            max_depth,
+            (limit.clamp(1, 100), 100),
+            impact,
+            rebindings,
+        )
+        .map(|(edges, _)| edges)
+    }
+
+    fn traverse_edges_with_limit(
+        &self,
+        target: &str,
+        incoming: bool,
+        max_depth: u32,
+        (limit, step_limit): (usize, usize),
+        impact: Option<&[SymbolHit]>,
+        rebindings: &InheritedRebindings,
+    ) -> T3Result<(Vec<EdgeHit>, bool)> {
+        let trimmed = target.trim();
+        if trimmed.is_empty() {
+            return Ok((Vec::new(), false));
+        }
+        let max_depth = max_depth.clamp(1, 4);
+        let limit = limit.max(1);
+        let scope_id = self.storage_wt();
+        let wt = scope_id.as_str();
+
+        let mut queue = VecDeque::new();
+        let mut visited_nodes = HashSet::new();
+        let mut covered_types = HashSet::new();
+        let mut enqueue = |id: String, name: String, kind: &str, path: &str, qname: &str| {
+            if matches!(kind, "class" | "struct" | "interface" | "trait" | "enum") {
+                covered_types.insert((path.to_owned(), qname.to_owned()));
+            }
+            visited_nodes.insert(id.clone());
+            queue.push_back((id, name, 0));
+        };
+        if let Some(seeds) = impact {
+            for s in seeds {
+                enqueue(
+                    s.id.clone(),
+                    s.name.clone(),
+                    &s.kind,
+                    &s.rel_path,
+                    &s.qualified_name,
+                );
+            }
+        } else {
+            for s in self.resolve_seed_stubs(trimmed, 24)? {
+                enqueue(s.id, s.name, &s.kind, &s.rel_path, &s.qualified_name);
+            }
+        }
+        if queue.is_empty() {
+            queue.push_back((String::new(), trimmed.to_owned(), 0));
+            visited_nodes.insert(format!("name:{trimmed}"));
+        }
+        let mut results = Vec::new();
+        let mut truncated = false;
+        let mut seen_edges = HashSet::new();
+
+        while let Some((sym_id, sym_name, depth)) = queue.pop_front() {
+            if results.len() >= limit {
+                truncated = true;
+                break;
+            }
+            if depth >= max_depth {
+                break;
+            }
+            if impact.is_some() && depth == 0 && !sym_id.is_empty() && visited_nodes.len() < 200 {
+                // Members share the owner's depth. Derived types enter via ordinary reverse edges.
+                let mut stmt=self.conn.prepare_cached(
+                    "SELECT m.id,m.name FROM cg_symbols t JOIN cg_symbols m
+                    ON m.worktree_id=t.worktree_id AND m.rel_path=t.rel_path
+                    WHERE t.id=?1 AND t.kind IN ('struct','class','enum','trait','interface')
+                    AND m.kind IN ('method','function')
+                    AND (m.qualified_name=t.qualified_name||'::'||m.name OR m.qualified_name=t.qualified_name||'.'||m.name)
+                    ORDER BY m.line_start LIMIT 80"
+                ).map_err(sqlite_err)?;
+                let mut rows = stmt.query([&sym_id]).map_err(sqlite_err)?;
+                while let Some(r) = rows.next().map_err(sqlite_err)? {
+                    let id: String = r.get(0).map_err(sqlite_err)?;
+                    if visited_nodes.insert(id.clone()) {
+                        queue.push_front((id, r.get(1).map_err(sqlite_err)?, depth));
+                    }
+                }
+            }
+            let next_depth = depth + 1;
+            let step_edges = if incoming {
+                if step_limit == 100 && impact.is_none() {
+                    query_incoming_edges(
+                        &self.conn,
+                        rebindings,
+                        wt,
+                        &sym_id,
+                        &sym_name,
+                        self.edge_features(),
+                    )?
+                } else {
+                    let (edges, step_truncated) = query_incoming_edges_with_limit(
+                        &self.conn,
+                        rebindings,
+                        wt,
+                        &sym_id,
+                        &sym_name,
+                        self.edge_features(),
+                        step_limit,
+                    )?;
+                    truncated |= step_truncated;
+                    edges
+                }
+            } else {
+                query_outgoing_edges(&self.conn, rebindings, wt, &sym_id, self.has_qualifier())?
+            };
+
+            for mut edge in step_edges {
+                if impact.is_some()
+                    && (edge.src_name == edge.src_rel_path
+                        || (depth > 0
+                            && !matches!(
+                                edge.edge_kind.as_str(),
+                                "calls"
+                                    | "extends"
+                                    | "implements"
+                                    | "rpc_dispatch"
+                                    | "route_handler"
+                            )))
+                {
+                    continue;
+                }
+                if impact.is_some() {
+                    // A class already represented by an inheritance edge need not
+                    // appear again for every internal call between its members.
+                    if matches!(edge.edge_kind.as_str(), "extends" | "implements") {
+                        covered_types.insert((edge.src_rel_path.clone(), edge.src_name.clone()));
+                    } else if edge.edge_kind == "calls"
+                        && let Some((owner, _)) = edge
+                            .src_name
+                            .rsplit_once("::")
+                            .or_else(|| edge.src_name.rsplit_once('.'))
+                        && covered_types.contains(&(edge.src_rel_path.clone(), owner.to_owned()))
+                    {
+                        continue;
+                    }
+                }
+                edge.depth = next_depth;
+                let dedup = (
+                    edge.src_symbol_id.clone(),
+                    edge.dst_symbol_id.clone(),
+                    edge.dst_name.clone(),
+                    edge.edge_kind.clone(),
+                    edge.line,
+                );
+                if !seen_edges.insert(dedup) {
+                    continue;
+                }
+                if incoming {
+                    if !edge.src_symbol_id.is_empty()
+                        && visited_nodes.insert(edge.src_symbol_id.clone())
+                    {
+                        queue.push_back((
+                            edge.src_symbol_id.clone(),
+                            edge.src_name.clone(),
+                            next_depth,
+                        ));
+                    }
+                } else if let Some(ref next_id) = edge.dst_symbol_id
+                    && visited_nodes.insert(next_id.clone())
+                {
+                    queue.push_back((next_id.clone(), edge.dst_name.clone(), next_depth));
+                }
+                results.push(edge);
+                if results.len() >= limit {
+                    truncated = true;
+                    break;
+                }
+            }
+        }
+
+        Ok((results, truncated))
+    }
+
+    fn resolve_seed_stubs(&self, target: &str, limit: usize) -> T3Result<Vec<SeedStub>> {
+        let scope_id = self.storage_wt();
+        let wt = scope_id.as_str();
+        // Drive visibility checks from indexed candidates. rel_path uses the composite
+        // (worktree_id, rel_path) index, so restrict it to the two possible scopes.
+        let mut stmt = self
+            .conn
+            .prepare_cached(&format!(
+                "WITH cands(id) AS (
+                SELECT id FROM cg_symbols WHERE id = ?1
+                UNION SELECT id FROM cg_symbols WHERE qualified_name = ?1
+                UNION SELECT id FROM cg_symbols WHERE name = ?1
+                UNION SELECT id FROM cg_symbols WHERE worktree_id IN ('', ?2) AND rel_path = ?1
+             )
+             SELECT s.id,s.name,s.kind,s.rel_path,s.qualified_name FROM cands CROSS JOIN cg_symbols s ON s.id = cands.id
+             WHERE {}
+             ORDER BY (s.id=?1) DESC,
+                      s.kind IN ('struct','class','enum','trait','interface','table','view') DESC,
+                      s.id ASC LIMIT {limit}",
+                VisibleScope::new(wt).symbol_visible("+s", 2)
+            ))
+            .map_err(sqlite_err)?;
+        stmt.query_map(params![target, wt], |r| {
+            Ok(SeedStub {
+                id: r.get(0)?,
+                name: r.get(1)?,
+                kind: r.get(2)?,
+                rel_path: r.get(3)?,
+                qualified_name: r.get(4)?,
+            })
+        })
+        .map_err(sqlite_err)?
+        .collect::<rusqlite::Result<_>>()
+        .map_err(sqlite_err)
+    }
+
+    pub(crate) fn resolve_seed_symbols_with_rebindings(
+        &self,
+        limit: usize,
+        target: &str,
+        rebindings: &InheritedRebindings,
+    ) -> T3Result<Vec<SymbolHit>> {
+        let scope_id = self.storage_wt();
+        let wt = scope_id.as_str();
+        let ids: Vec<_> = self
+            .resolve_seed_stubs(target, limit)?
+            .into_iter()
+            .map(|s| s.id)
+            .collect();
+        let mut symbols =
+            hydrate_with_columns(&self.conn, &ids, wt, self.edge_features(), rebindings)?;
+        Ok(ids.iter().filter_map(|id| symbols.remove(id)).collect())
+    }
+
+    /// Computes multi-hop reverse blast radius for a symbol or relative file path.
+    pub fn impact(&self, target: &str, max_depth: u32) -> T3Result<ImpactReport> {
+        let _snapshot = self.read_snapshot()?;
+        let rebindings = InheritedRebindings::load(&self.conn, &self.storage_wt())?;
+        self.impact_with_rebindings(target, max_depth, &rebindings)
+    }
+
+    pub(crate) fn impact_with_rebindings(
+        &self,
+        target: &str,
+        max_depth: u32,
+        rebindings: &InheritedRebindings,
+    ) -> T3Result<ImpactReport> {
+        let depth = max_depth.clamp(1, 4);
+        let matched_symbols =
+            self.resolve_seed_symbols_with_rebindings(24, target.trim(), rebindings)?;
+        let affected_symbols =
+            self.traverse_edges(target, true, depth, 80, Some(&matched_symbols), rebindings)?;
+
+        let mut files: BTreeSet<String> = BTreeSet::new();
+        let mut modules: BTreeSet<String> = BTreeSet::new();
+        for sym in &matched_symbols {
+            files.insert(sym.rel_path.clone());
+            modules.insert(module_bucket_for_path(&sym.rel_path));
+        }
+        for edge in &affected_symbols {
+            if !edge.src_rel_path.is_empty() {
+                files.insert(edge.src_rel_path.clone());
+                modules.insert(module_bucket_for_path(&edge.src_rel_path));
+            }
+        }
+
+        let risk_level = if files.len() >= 8 || modules.len() >= 4 || affected_symbols.len() >= 20 {
+            "high"
+        } else if files.len() >= 3 || modules.len() >= 2 || affected_symbols.len() >= 6 {
+            "medium"
+        } else {
+            "low"
+        };
+
+        Ok(ImpactReport {
+            target: target.trim().to_owned(),
+            max_depth: depth,
+            risk_level: risk_level.to_owned(),
+            matched_symbols,
+            affected_symbols,
+            affected_files: files.into_iter().collect(),
+            affected_modules: modules.into_iter().collect(),
+        })
+    }
+
+    #[allow(dead_code, reason = "standalone snapshot entry point")]
+    pub(crate) fn impact_bounded(
+        &self,
+        target: &str,
+        max_depth: u32,
+        max_edges: usize,
+    ) -> T3Result<(ImpactReport, bool)> {
+        let _snapshot = self.read_snapshot()?;
+        let rebindings = InheritedRebindings::load(&self.conn, &self.storage_wt())?;
+        self.impact_bounded_with_rebindings(target, max_depth, max_edges, &rebindings)
+    }
+
+    pub(crate) fn impact_bounded_with_rebindings(
+        &self,
+        target: &str,
+        max_depth: u32,
+        max_edges: usize,
+        rebindings: &InheritedRebindings,
+    ) -> T3Result<(ImpactReport, bool)> {
+        let depth = max_depth.clamp(1, 4);
+        let matched_symbols =
+            self.resolve_seed_symbols_with_rebindings(24, target.trim(), rebindings)?;
+        let probe_limit = max_edges.saturating_add(1);
+        let (mut affected_symbols, mut traversal_capped) = self.traverse_edges_with_limit(
+            target,
+            true,
+            depth,
+            (probe_limit, probe_limit),
+            Some(&matched_symbols),
+            rebindings,
+        )?;
+        if affected_symbols.len() > max_edges {
+            traversal_capped = true;
+            affected_symbols.truncate(max_edges);
+        }
+
+        let mut files: BTreeSet<String> = BTreeSet::new();
+        let mut modules: BTreeSet<String> = BTreeSet::new();
+        for sym in &matched_symbols {
+            files.insert(sym.rel_path.clone());
+            modules.insert(module_bucket_for_path(&sym.rel_path));
+        }
+        for edge in &affected_symbols {
+            if !edge.src_rel_path.is_empty() {
+                files.insert(edge.src_rel_path.clone());
+                modules.insert(module_bucket_for_path(&edge.src_rel_path));
+            }
+        }
+
+        let risk_level = if files.len() >= 8 || modules.len() >= 4 || affected_symbols.len() >= 20 {
+            "high"
+        } else if files.len() >= 3 || modules.len() >= 2 || affected_symbols.len() >= 6 {
+            "medium"
+        } else {
+            "low"
+        };
+
+        Ok((
+            ImpactReport {
+                target: target.trim().to_owned(),
+                max_depth: depth,
+                risk_level: risk_level.to_owned(),
+                matched_symbols,
+                affected_symbols,
+                affected_files: files.into_iter().collect(),
+                affected_modules: modules.into_iter().collect(),
+            },
+            traversal_capped,
+        ))
+    }
+
+    /// Detects circular module dependencies via Tarjan's strongly connected components.
+    pub fn detect_cycles(&self) -> T3Result<Vec<ModuleCycle>> {
+        let _snapshot = self.read_snapshot()?;
+        cycles(&self.conn, &self.storage_wt())
+    }
+
+    /// Produces deterministic anti-bloat and anti-blowup structural signals.
+    pub fn bloat_signals(&self) -> T3Result<BloatReport> {
+        let _snapshot = self.read_snapshot()?;
+        let scope_id = self.storage_wt();
+        let wt = scope_id.as_str();
+
+        let oversized_files = {
+            let mut stmt = self
+                .conn
+                .prepare(&format!(
+                    "SELECT rel_path, line_count, size_bytes FROM cg_files \
+                     WHERE line_count >= ?1 \
+                     AND {}
+                     ORDER BY line_count DESC LIMIT 25",
+                    VisibleScope::new(wt).file_visible("cg_files", 2, true)
+                ))
+                .map_err(sqlite_err)?;
+            let rows = stmt
+                .query_map(params![i64::from(BLOAT_FILE_LINES), wt], |r| {
+                    Ok(OversizedFileSignal {
+                        rel_path: r.get(0)?,
+                        line_count: u32::try_from(r.get::<_, i64>(1)?).unwrap_or(0),
+                        size_bytes: u64::try_from(r.get::<_, i64>(2)?).unwrap_or(0),
+                    })
+                })
+                .map_err(sqlite_err)?;
+            rows.collect::<rusqlite::Result<Vec<_>>>()
+                .map_err(sqlite_err)?
+        };
+
+        let oversized = |metric: &str, threshold: u32| -> T3Result<Vec<OversizedSymbolSignal>> {
+            let visible = VisibleScope::new(wt).symbol_visible("cg_symbols", 2);
+            let mut stmt = self
+                .conn
+                .prepare_cached(&format!(
+                "SELECT qualified_name,rel_path,line_start,line_span,param_count FROM cg_symbols
+                 WHERE kind IN ('function','method') AND {metric}>=?1 AND {visible}
+                 ORDER BY {metric} DESC LIMIT 25"))
+                .map_err(sqlite_err)?;
+            stmt.query_map(params![threshold, wt], |r| {
+                Ok(OversizedSymbolSignal {
+                    qualified_name: r.get(0)?,
+                    rel_path: r.get(1)?,
+                    line_start: u32::try_from(r.get::<_, i64>(2)?).unwrap_or(0),
+                    line_span: u32::try_from(r.get::<_, i64>(3)?).unwrap_or(0),
+                    param_count: u32::try_from(r.get::<_, i64>(4)?).unwrap_or(0),
+                })
+            })
+            .and_then(Iterator::collect)
+            .map_err(sqlite_err)
+        };
+        let oversized_functions = oversized("line_span", BLOAT_FUNC_LINES)?;
+        let high_param_functions = oversized("param_count", BLOAT_PARAM_COUNT)?;
+
+        let duplicate_wheels = {
+            let mut groups: BTreeMap<String, (u32, Vec<String>)> = BTreeMap::new();
+            let mut stmt = self
+                .conn
+                .prepare(&format!(
+                    "SELECT body_hash, line_span, rel_path, qualified_name, line_start \
+                     FROM cg_symbols \
+                     WHERE body_hash <> '' \
+                     AND {}",
+                    VisibleScope::new(wt).symbol_visible("cg_symbols", 1)
+                ))
+                .map_err(sqlite_err)?;
+            let rows = stmt
+                .query_map([wt], |r| {
+                    Ok((
+                        r.get::<_, String>(0)?,
+                        u32::try_from(r.get::<_, i64>(1)?).unwrap_or(0),
+                        r.get::<_, String>(2)?,
+                        r.get::<_, String>(3)?,
+                        u32::try_from(r.get::<_, i64>(4)?).unwrap_or(0),
+                    ))
+                })
+                .map_err(sqlite_err)?;
+            for row in rows {
+                let (hash, span, path, qname, line) = row.map_err(sqlite_err)?;
+                let entry = groups.entry(hash).or_insert_with(|| (span, Vec::new()));
+                entry.0 = entry.0.max(span);
+                entry.1.push(format!("{path}:{line} ({qname})"));
+            }
+            let mut dupes: Vec<DuplicateWheelGroup> = groups
+                .into_iter()
+                .filter(|(_, (_, locs))| locs.len() >= 2)
+                .map(|(body_hash, (line_span, mut locations))| {
+                    locations.sort();
+                    DuplicateWheelGroup {
+                        body_hash,
+                        line_span,
+                        locations,
+                    }
+                })
+                .collect();
+            dupes.sort_by_key(|a| std::cmp::Reverse(a.line_span));
+            dupes.truncate(20);
+            dupes
+        };
+
+        let module_cycles = cycles(&self.conn, wt)?;
+
+        Ok(BloatReport {
+            oversized_files,
+            oversized_functions,
+            high_param_functions,
+            duplicate_wheels,
+            module_cycles,
+        })
+    }
+
+    /// Builds a compact architectural skeleton for hooks, MCP `initialize`, and `context-pack`.
+    pub fn project_skeleton(
+        &self,
+        max_modules: usize,
+        max_hubs: usize,
+    ) -> T3Result<ProjectSkeleton> {
+        let _snapshot = self.read_snapshot()?;
+        let scope_id = self.storage_wt();
+        let wt = scope_id.as_str();
+        // Same-connection edits after sync (e.g. an in-place rank repair)
+        // are not covered by the published summary.
+        if max_modules <= 24
+            && max_hubs <= 24
+            && self.has_hook_summary()
+            && self.conn.total_changes() == self.synced_changes
+            && let Some(mut result) = cached_skeleton(&self.conn, wt)?
+        {
+            result.top_modules.truncate(max_modules);
+            result.hub_symbols.truncate(max_hubs);
+            return Ok(result);
+        }
+        // Recheck legacy capabilities in this snapshot, including for a reader
+        // opened before a downgrade or a table replacement.
+        let (_, rank, fan_in) = crate::store::side_table_capabilities(&self.conn, wt)?;
+        live_skeleton(&self.conn, wt, rank, fan_in, max_modules, max_hubs)
+    }
+
+    /// Returns diagnostic statistics for this RustGraph database.
+    pub fn status(&self) -> T3Result<RustGraphStatus> {
+        let _snapshot = self.read_snapshot()?;
+        let scope_id = self.storage_wt();
+        let wt = scope_id.as_str();
+        let mut languages: BTreeMap<String, u32> = BTreeMap::new();
+        let mut modules: BTreeSet<String> = BTreeSet::new();
+        let mut file_count = 0u32;
+
+        {
+            let mut stmt = self
+                .conn
+                .prepare(&format!(
+                    "SELECT rel_path, lang FROM cg_files \
+                 WHERE {}",
+                    VisibleScope::new(wt).file_visible("cg_files", 1, true)
+                ))
+                .map_err(sqlite_err)?;
+            let rows = stmt
+                .query_map([wt], |r| {
+                    Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))
+                })
+                .map_err(sqlite_err)?;
+            for row in rows {
+                let (rel, lang) = row.map_err(sqlite_err)?;
+                file_count = file_count.saturating_add(1);
+                modules.insert(module_bucket_for_path(&rel));
+                if !lang.is_empty() {
+                    let entry = languages.entry(lang).or_insert(0);
+                    *entry = entry.saturating_add(1);
+                }
+            }
+        }
+
+        let symbol_count = self
+            .conn
+            .query_row(
+                &format!(
+                    "SELECT COUNT(*) FROM cg_symbols WHERE {}",
+                    VisibleScope::new(wt).symbol_visible("cg_symbols", 1)
+                ),
+                [wt],
+                |r| r.get(0),
+            )
+            .map_err(sqlite_err)?;
+        let (_, _, fan_in) = crate::store::side_table_capabilities(&self.conn, wt)?;
+        let edge_count = visible_edge_count(&self.conn, wt, fan_in)?;
+        let stamp = SnapshotStamp::load(&self.conn, wt)?;
+        let cycle_count = cycles(&self.conn, wt)?.len();
+
+        Ok(RustGraphStatus {
+            ok: true,
+            available: true,
+            stale: self.lock_busy || stamp.stale(wt),
+            schema_version: stamp.schema_version,
+            db_path: self.db_path.to_string_lossy().into_owned(),
+            canonical_slug: self.canonical_slug.clone(),
+            is_linked_worktree: self.is_linked_worktree,
+            worktree_id: self.public_worktree_id.clone(),
+            indexed_head: stamp.indexed_head,
+            file_count,
+            symbol_count,
+            edge_count,
+            module_count: u32::try_from(modules.len()).unwrap_or(u32::MAX),
+            cycle_count,
+            languages,
+        })
+    }
+}
+
+fn cycles(conn: &Connection, wt: &str) -> T3Result<Vec<ModuleCycle>> {
+    let mut adj: BTreeMap<String, Vec<String>> = BTreeMap::new();
+    let mut stmt = conn
+        .prepare("SELECT src_module, dst_module FROM cg_module_deps WHERE worktree_id = ?1")
+        .map_err(sqlite_err)?;
+    let rows = stmt
+        .query_map([wt], |r| {
+            Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))
+        })
+        .map_err(sqlite_err)?;
+    for row in rows {
+        let (src, dst) = row.map_err(sqlite_err)?;
+        adj.entry(src).or_default().push(dst.clone());
+        adj.entry(dst).or_default();
+    }
+    for neighbors in adj.values_mut() {
+        neighbors.sort();
+        neighbors.dedup();
+    }
+    Ok(tarjan_scc(&adj))
+}
+
+fn cached_skeleton(conn: &Connection, wt: &str) -> T3Result<Option<ProjectSkeleton>> {
+    let row = conn.query_row(
+        "SELECT total_files,total_symbols,total_edges,cycle_count,top_modules_json,hub_symbols_json
+         FROM cg_hook_summary WHERE worktree_id=?1
+         AND (SELECT value FROM cg_meta WHERE key='schema_version')=?2
+         AND EXISTS(SELECT 1 FROM cg_meta WHERE key=?3 AND value<>'')
+         AND (?1='' OR (SELECT value FROM cg_meta WHERE key=?4)=
+                        (SELECT value FROM cg_meta WHERE key='base_sync_gen'))",
+        params![wt,crate::schema::SCHEMA_VERSION.to_string(),crate::store::scope_key("pagerank_version",wt),format!("wt_base_sync_gen:{wt}")],
+        |r| {
+            let modules:String=r.get(4)?;
+            let hubs:String=r.get(5)?;
+            let result=ProjectSkeleton{
+                total_files:r.get(0)?,
+                total_symbols:r.get(1)?,
+                total_edges:r.get(2)?,
+                cycle_count:usize::try_from(r.get::<_,u32>(3)?).unwrap_or(usize::MAX),
+                ..ProjectSkeleton::default()
+            };
+            Ok((result,modules,hubs))
+        }
+    ).optional();
+    // A long-lived reader may see a table dropped by a legacy writer.
+    let (mut result, modules, hubs) = match row {
+        Ok(Some(row)) => row,
+        Ok(None) => return Ok(None),
+        Err(_)
+            if !crate::schema::has_table(conn, "cg_hook_summary")?
+                || !crate::schema::has_table(conn, "cg_meta")? =>
+        {
+            return Ok(None);
+        }
+        Err(e) => return Err(sqlite_err(e)),
+    };
+    let (Ok(m), Ok(h)) = (serde_json::from_str(&modules), serde_json::from_str(&hubs)) else {
+        return Ok(None);
+    };
+    result.top_modules = m;
+    result.hub_symbols = h;
+    Ok(Some(result))
+}
+
+fn live_skeleton(
+    conn: &Connection,
+    wt: &str,
+    has_pagerank: bool,
+    has_pagerank_fan_in: bool,
+    max_modules: usize,
+    max_hubs: usize,
+) -> T3Result<ProjectSkeleton> {
+    let mut modules: HashMap<String, ModuleSummary> = HashMap::new();
+    let mut test_paths = Vec::new();
+    let mut total_files = 0u32;
+
+    let mut total_symbols = 0u32;
+    // Older databases and overlay scopes have no materialized base summary.
+    let cached = if wt.is_empty() && has_pagerank_fan_in {
+        conn.query_row(
+            "SELECT (SELECT value FROM cg_meta WHERE key='base_file_counts')",
+            [],
+            |r| r.get::<_, Option<String>>(0),
+        )
+        .map_err(sqlite_err)?
+    } else {
+        None
+    };
+    let sql = if cached.is_some() {
+        "SELECT key,value FROM json_each(?1)"
+    } else {
+        &format!(
+            "WITH visible AS (
+             SELECT worktree_id,rel_path FROM cg_files WHERE {})
+             SELECT f.rel_path,COUNT(s.rel_path) FROM visible f LEFT JOIN cg_symbols s
+             ON s.worktree_id=f.worktree_id AND s.rel_path=f.rel_path GROUP BY f.rel_path",
+            VisibleScope::new(wt).file_visible("cg_files", 1, true)
+        )
+    };
+    {
+        let mut stmt = conn.prepare_cached(sql).map_err(sqlite_err)?;
+        let mut rows = stmt
+            .query([cached.as_deref().unwrap_or(wt)])
+            .map_err(sqlite_err)?;
+        while let Some(row) = rows.next().map_err(sqlite_err)? {
+            let rel: String = row.get(0).map_err(sqlite_err)?;
+            let count: u32 = row.get(1).map_err(sqlite_err)?;
+            let bucket = module_bucket_for_path(&rel);
+            if crate::store::is_test_rel_path(&rel) {
+                test_paths.push(rel);
+            }
+            total_files = total_files.saturating_add(1);
+            total_symbols = total_symbols.saturating_add(count);
+            let module = modules.entry(bucket.clone()).or_insert(ModuleSummary {
+                module: bucket,
+                file_count: 0,
+                symbol_count: 0,
+                incoming_deps: 0,
+                outgoing_deps: 0,
+            });
+            module.file_count += 1;
+            module.symbol_count += count;
+        }
+    }
+    let total_edges = visible_edge_count(conn, wt, has_pagerank_fan_in)?;
+    let mut stmt = conn
+        .prepare("SELECT src_module,dst_module,edge_count FROM cg_module_deps WHERE worktree_id=?1")
+        .map_err(sqlite_err)?;
+    let mut rows = stmt.query([wt]).map_err(sqlite_err)?;
+    while let Some(row) = rows.next().map_err(sqlite_err)? {
+        let count = u32::try_from(row.get::<_, i64>(2).map_err(sqlite_err)?).unwrap_or(0);
+        if let Some(src) = modules.get_mut(&row.get::<_, String>(0).map_err(sqlite_err)?) {
+            src.outgoing_deps += count;
+        }
+        if let Some(dst) = modules.get_mut(&row.get::<_, String>(1).map_err(sqlite_err)?) {
+            dst.incoming_deps += count;
+        }
+    }
+    let mut top_modules: Vec<_> = modules.into_values().collect();
+    top_modules.sort_by(|a, b| {
+        b.symbol_count
+            .cmp(&a.symbol_count)
+            .then_with(|| b.incoming_deps.cmp(&a.incoming_deps))
+            .then_with(|| a.module.cmp(&b.module))
+    });
+    top_modules.truncate(max_modules);
+
+    let hub_symbols = {
+        let hubs = if wt.is_empty() {
+            "SELECT s.qualified_name AS qname, s.rel_path AS rpath, s.line_start, COUNT(e.id) AS fan_in,s.id AS sid \
+                 FROM cg_edges e \
+                 JOIN cg_symbols s ON s.id = e.dst_symbol_id \
+                 WHERE e.worktree_id = ?1 \
+                 GROUP BY s.id"
+        } else {
+            &format!("SELECT COALESCE(live_s.qualified_name, raw_s.qualified_name) AS qname, \
+                        COALESCE(live_s.rel_path, raw_s.rel_path) AS rpath, \
+                        COALESCE(live_s.line_start, raw_s.line_start) AS lstart, \
+                        COUNT(e.id) AS fan_in,COALESCE(live_s.id,raw_s.id) AS sid \
+                 FROM cg_edges e \
+                 JOIN cg_symbols raw_s ON raw_s.id = e.dst_symbol_id \
+                 LEFT JOIN cg_files ov ON raw_s.worktree_id = '' AND ov.worktree_id = ?1 AND ov.rel_path = raw_s.rel_path \
+                 LEFT JOIN cg_symbols live_s ON live_s.id = ( \
+                      SELECT s2.id FROM cg_symbols s2 \
+                      WHERE ov.rel_path IS NOT NULL AND ov.deleted = 0 \
+                        AND s2.worktree_id = ?1 AND s2.rel_path = raw_s.rel_path \
+                        AND s2.qualified_name = raw_s.qualified_name AND s2.kind = raw_s.kind \
+                      ORDER BY s2.line_start ASC, s2.id ASC LIMIT 1 \
+                 ) \
+                 WHERE {}
+                   AND (ov.rel_path IS NULL OR live_s.id IS NOT NULL) \
+                 GROUP BY COALESCE(live_s.id, raw_s.id)",VisibleScope::new(wt).edge_visible("e",1))
+        };
+        // Use the dependency resolver's path rules on the already visible
+        // files, so cached and legacy rankings cannot disagree about tests.
+        let weight = "CASE WHEN rpath IN (SELECT value FROM json_each(?3)) THEN 0.25 ELSE 1 END";
+        // Small requests must see the same candidate set as the cached top 24.
+        let sql = if has_pagerank && has_pagerank_fan_in {
+            format!(
+                "WITH top AS MATERIALIZED (
+                  SELECT symbol_id,rank,fan_in FROM cg_pagerank
+                  WHERE worktree_id=?1 ORDER BY rank DESC LIMIT max(384,?2*16))
+                 SELECT s.qualified_name,s.rel_path AS rpath,s.line_start,t.fan_in
+                 FROM top t JOIN cg_symbols s ON s.id=t.symbol_id WHERE t.fan_in>0
+                 ORDER BY t.rank * {weight} DESC,t.fan_in DESC,s.qualified_name,s.id LIMIT ?2"
+            )
+        } else if has_pagerank {
+            format!(
+                    "WITH hubs AS ({hubs}) SELECT hubs.* FROM hubs
+                    LEFT JOIN cg_pagerank pr ON pr.worktree_id=?1 AND pr.symbol_id=hubs.sid
+                    ORDER BY COALESCE(pr.rank,0) * {weight} DESC,fan_in DESC,qname ASC,sid LIMIT ?2"
+                )
+        } else {
+            format!("{hubs} ORDER BY fan_in * {weight} DESC,fan_in DESC,qname ASC LIMIT ?2")
+        };
+        let mut stmt = conn.prepare(&sql).map_err(sqlite_err)?;
+        let rows = stmt
+            .query_map(
+                params![
+                    wt,
+                    i64::try_from(max_hubs).unwrap_or(6),
+                    serde_json::json!(test_paths).to_string()
+                ],
+                |r| {
+                    let qname: String = r.get(0)?;
+                    let path: String = r.get(1)?;
+                    let line: i64 = r.get(2)?;
+                    let fan_in: i64 = r.get(3)?;
+                    Ok(format!("{qname} ({path}:{line}, {fan_in} refs)"))
+                },
+            )
+            .map_err(sqlite_err)?;
+        rows.collect::<rusqlite::Result<Vec<_>>>()
+            .map_err(sqlite_err)?
+    };
+
+    let cycle_count = cycles(conn, wt)?.len();
+
+    Ok(ProjectSkeleton {
+        total_files,
+        total_symbols,
+        total_edges,
+        cycle_count,
+        top_modules,
+        hub_symbols,
+    })
+}
+
+fn visible_edge_count(conn: &Connection, wt: &str, has_pagerank_fan_in: bool) -> T3Result<u32> {
+    let sql = if wt.is_empty() && has_pagerank_fan_in {
+        "SELECT COALESCE((SELECT CAST(value AS INTEGER) FROM cg_meta WHERE key='base_edge_count'),
+            (SELECT COUNT(*) FROM cg_edges WHERE worktree_id=?1))"
+    } else if wt.is_empty() {
+        "SELECT COUNT(*) FROM cg_edges WHERE worktree_id=?1"
+    } else {
+        &format!(
+            "SELECT COUNT(*) FROM cg_edges WHERE {}",
+            VisibleScope::new(wt).edge_visible("cg_edges", 1)
+        )
+    };
+    conn.query_row(sql, [wt], |r| r.get(0)).map_err(sqlite_err)
+}
+
+pub(crate) fn materialize_summary(conn: &Connection, wt: &str, now: i64) -> T3Result<()> {
+    let mut result = live_skeleton(conn, wt, true, true, usize::MAX, 24)?;
+    conn.execute("DELETE FROM cg_arch_slice WHERE worktree_id=?1", [wt])
+        .map_err(sqlite_err)?;
+    let mut insert=conn.prepare("INSERT INTO cg_arch_slice(worktree_id,module,file_count,symbol_count,incoming_deps,outgoing_deps) VALUES (?1,?2,?3,?4,?5,?6)").map_err(sqlite_err)?;
+    for m in &result.top_modules {
+        insert
+            .execute(params![
+                wt,
+                m.module,
+                m.file_count,
+                m.symbol_count,
+                m.incoming_deps,
+                m.outgoing_deps
+            ])
+            .map_err(sqlite_err)?;
+    }
+    result.top_modules.truncate(24);
+    conn.execute(
+        "INSERT OR REPLACE INTO cg_hook_summary
+         (worktree_id,total_files,total_symbols,total_edges,cycle_count,top_modules_json,hub_symbols_json,computed_at_ms)
+         VALUES (?1,?2,?3,?4,?5,?6,?7,?8)",
+        params![
+          wt,result.total_files,result.total_symbols,result.total_edges,
+          i64::try_from(result.cycle_count).unwrap_or(i64::MAX),
+          serde_json::json!(result.top_modules).to_string(),
+          serde_json::json!(result.hub_symbols).to_string(),now
+        ]
+    ).map_err(sqlite_err)?;
+    Ok(())
+}
+
+#[derive(Clone, Copy)]
+pub(crate) struct EdgeFeatures {
+    qualifier: bool,
+    scope: bool,
+}
+impl RustGraph {
+    pub(crate) fn edge_features(&self) -> EdgeFeatures {
+        EdgeFeatures {
+            qualifier: self.has_qualifier(),
+            scope: self.has_scope_rel(),
+        }
+    }
+}
+impl EdgeFeatures {
+    fn lexical_columns(self) -> String {
+        let scope = if self.scope {
+            "CASE WHEN e.edge_kind='calls' THEN e.dst_scope_rel ELSE '' END"
+        } else {
+            "''"
+        };
+        let bare = if self.qualifier {
+            "e.dst_qualifier=''"
+        } else {
+            "1"
+        };
+        format!("{scope},{bare}")
+    }
+}
+
+pub(crate) fn method_compatible(
+    family: LangFamily,
+    method: bool,
+    generic: bool,
+    same_file: bool,
+    target_method: bool,
+    exported: bool,
+) -> bool {
+    match family {
+        LangFamily::Rust
+        | LangFamily::Go
+        | LangFamily::Jvm
+        | LangFamily::Swift
+        | LangFamily::CCpp
+            if method =>
+        {
+            same_file && target_method
+        }
+        LangFamily::JsTs | LangFamily::Python if method || generic => same_file || exported,
+        _ => true,
+    }
+}
+
+// calls already passed compatible_family, so the target and source families agree.
+fn lexical_match(
+    row: &rusqlite::Row<'_>,
+    index: usize,
+    source: &str,
+    path: &str,
+    lang: &str,
+    kind: &str,
+    exported: bool,
+) -> rusqlite::Result<bool> {
+    let scope = row.get_ref(index)?.as_str().unwrap_or_default();
+    Ok(method_compatible(
+        LangFamily::from_storage(lang),
+        scope == "@method",
+        scope == "@method:generic",
+        source == path,
+        kind == "method",
+        exported,
+    ) && !(row.get::<_, bool>(index + 1)?
+        && crate::store::is_test_rel_path(path)
+        && !crate::store::is_test_rel_path(source)))
+}
+
+struct TargetSymbolMeta {
+    kind: String,
+    exported: bool,
+    rel_path: String,
+    lang: String,
+    name: String,
+    qualified_name: String,
+}
+
+fn load_target_symbol_meta(
+    conn: &Connection,
+    symbol_id: &str,
+) -> T3Result<Option<TargetSymbolMeta>> {
+    conn.query_row(
+        "SELECT s.name,s.qualified_name,f.lang,s.rel_path,s.kind,s.is_exported FROM cg_symbols s
+        JOIN cg_files f ON f.worktree_id=s.worktree_id AND f.rel_path=s.rel_path WHERE s.id=?1",
+        [symbol_id],
+        |r| {
+            Ok(TargetSymbolMeta {
+                kind: r.get(4)?,
+                exported: r.get(5)?,
+                name: r.get(0)?,
+                qualified_name: r.get(1)?,
+                lang: r.get(2)?,
+                rel_path: r.get(3)?,
+            })
+        },
+    )
+    .optional()
+    .map_err(sqlite_err)
+}
+
+const SOURCE_FILE_JOIN: &str = "JOIN cg_files f ON f.rel_path=e.src_rel_path AND f.worktree_id=COALESCE(
+    (SELECT worktree_id FROM cg_files WHERE worktree_id=e.worktree_id AND rel_path=e.src_rel_path),'')";
+const COUNT_INCOMING: &str = "(e.edge_kind<>'imports' OR EXISTS(SELECT 1 FROM cg_symbols s WHERE s.id=e.src_symbol_id AND s.kind<>'constant'))";
+
+fn compatible_family(family: &str) -> String {
+    format!("((e.edge_kind='sql_table' AND json_extract({family},'$[0]')='sql')
+        OR e.edge_kind IN ('rpc_dispatch','route_handler') OR f.lang IN (SELECT value FROM json_each({family})))")
+}
+
+#[cfg(test)]
+fn incoming_sql(wt: &str, filter: &str, unresolved: Option<EdgeFeatures>) -> String {
+    incoming_sql_with_limit(wt, filter, unresolved, 100)
+}
+
+// Keep SQLite on the selective destination index. In an overlay, only
+// visible rows consume the limit, so stop stepping the cursor in Rust.
+fn edge_scopes(wt: &str, param: usize) -> String {
+    if wt.is_empty() {
+        format!("+e.worktree_id=?{param}")
+    } else {
+        format!("(+e.worktree_id=?{param} OR +e.worktree_id='')")
+    }
+}
+
+fn probe_limit(wt: &str, limit: usize) -> String {
+    if wt.is_empty() {
+        format!("LIMIT {limit}")
+    } else {
+        String::new()
+    }
+}
+
+fn visible_row(
+    row: &rusqlite::Row<'_>,
+    scope: usize,
+    path: usize,
+    wt: &str,
+    rebindings: &InheritedRebindings,
+) -> T3Result<bool> {
+    if wt.is_empty() {
+        return Ok(true);
+    }
+    let edge_wt: String = row.get(scope).map_err(sqlite_err)?;
+    let src: String = row.get(path).map_err(sqlite_err)?;
+    Ok(rebindings.is_edge_visible(wt, &edge_wt, &src))
+}
+
+fn incoming_sql_with_limit(
+    wt: &str,
+    filter: &str,
+    unresolved: Option<EdgeFeatures>,
+    step_limit: usize,
+) -> String {
+    let (dst, join, param, extra) = if let Some(has_q) = unresolved {
+        let qualifier = unresolved_qualifier(has_q.qualifier, "?2", "?5");
+        let family = compatible_family("?4");
+        (
+            "e.dst_name",
+            SOURCE_FILE_JOIN,
+            3,
+            format!("{qualifier} AND {family}"),
+        )
+    } else {
+        (
+            "CASE WHEN e.edge_kind='calls' THEN COALESCE(ds.qualified_name,e.dst_name) ELSE e.dst_name END",
+            "LEFT JOIN cg_symbols ds ON ds.id=e.dst_symbol_id",
+            2,
+            String::new(),
+        )
+    };
+    let visible = edge_scopes(wt, param);
+    // A rejected lexical candidate must not consume the traversal limit.
+    let (limit, columns) = unresolved.map_or_else(
+        || (probe_limit(wt, step_limit), String::new()),
+        |features| (String::new(), format!(",{}", features.lexical_columns())),
+    );
+    format!(
+        "SELECT e.id,e.edge_kind,e.src_symbol_id,COALESCE(s.qualified_name,e.src_rel_path),
+        e.src_rel_path,{dst},e.dst_symbol_id,e.dst_rel_path,e.line,e.confidence,e.worktree_id{columns}
+        FROM cg_edges e LEFT JOIN cg_symbols s ON s.id=e.src_symbol_id {join}
+        WHERE (e.edge_kind<>'imports' OR (s.id IS NOT NULL AND s.kind<>'constant'))
+          AND {filter} {extra} AND {visible} {limit}"
+    )
+}
+
+// Unary `+` on `e.dst_symbol_id` prevents SQLite from choosing the low-selectivity NULL bucket
+// of `idx_cg_edges_dst_id` and guarantees an O(log E) probe on `idx_cg_edges_dst_name`.
+fn unresolved_qualifier(has_qualifier: bool, qualified_name: &str, target_path: &str) -> String {
+    if !has_qualifier {
+        return String::new();
+    }
+    format!("AND (e.dst_qualifier='' OR e.dst_name={qualified_name})
+        AND NOT (e.edge_kind='calls' AND EXISTS(
+            SELECT 1 FROM cg_edges imp WHERE imp.worktree_id=e.worktree_id AND imp.src_rel_path=e.src_rel_path
+            AND imp.edge_kind='imports' AND imp.dst_symbol_id IS NULL
+            AND (imp.dst_rel_path IS NULL OR imp.dst_rel_path<>{target_path})
+            AND imp.dst_qualifier=COALESCE(NULLIF(e.dst_qualifier,''),e.dst_name)))")
+}
+
+#[cfg(test)]
+fn incoming_unresolved_sql(wt: &str, has_qualifier: bool) -> String {
+    incoming_unresolved_sql_with_limit(
+        wt,
+        EdgeFeatures {
+            qualifier: has_qualifier,
+            scope: has_qualifier,
+        },
+        100,
+    )
+}
+
+fn incoming_unresolved_sql_with_limit(
+    wt: &str,
+    has_qualifier: EdgeFeatures,
+    step_limit: usize,
+) -> String {
+    incoming_sql_with_limit(
+        wt,
+        "+e.dst_symbol_id IS NULL AND e.dst_name IN (?1,?2)",
+        Some(has_qualifier),
+        step_limit,
+    )
+}
+
+/// SQL used by search, exposed for SQLite plan diagnostics.
+#[doc(hidden)]
+#[must_use]
+pub fn unresolved_counts_sql(wt: &str, has_q: bool) -> String {
+    unresolved_probe_sql(
+        &VisibleScope::new(wt).edge_visible("+e", 2),
+        EdgeFeatures {
+            qualifier: has_q,
+            scope: has_q,
+        },
+    )
+}
+
+fn unresolved_probe_sql(probe_visible: &str, features: EdgeFeatures) -> String {
+    let columns = features.lexical_columns();
+    let qualified = unresolved_qualifier(features.qualifier, "t.q", "t.path");
+    let family = compatible_family("t.family");
+    format!("WITH input AS (
+         SELECT value->>0 id,value->>1 name,value->>2 q,value->>3 family,value->>4 path FROM json_each(?1)),
+         targets(id,lookup_name,q,family,path) AS (
+           SELECT id,name,q,family,path FROM input
+           UNION ALL SELECT id,q,q,family,path FROM input WHERE q<>name)
+         SELECT t.id,e.worktree_id,e.src_rel_path,{columns} FROM targets t CROSS JOIN cg_edges e
+         {SOURCE_FILE_JOIN}
+         WHERE e.dst_name=t.lookup_name AND +e.dst_symbol_id IS NULL {qualified}
+           AND {COUNT_INCOMING} AND {probe_visible} AND {family}")
+}
+
+fn count_probes(wt: &str, has_q: EdgeFeatures) -> [String; 3] {
+    let ids = "WITH ids(id) AS (SELECT value FROM json_each(?1))";
+    let scopes = edge_scopes(wt, 2);
+    if wt.is_empty() {
+        return [
+            format!("{ids} SELECT e.src_symbol_id,count(*) FROM ids CROSS JOIN cg_edges e
+                WHERE e.worktree_id=?2 AND e.src_symbol_id=ids.id GROUP BY e.src_symbol_id"),
+            format!("{ids} SELECT e.dst_symbol_id,count(*) FROM ids CROSS JOIN cg_edges e
+                WHERE e.dst_symbol_id=ids.id AND {scopes} AND {COUNT_INCOMING} GROUP BY e.dst_symbol_id"),
+            unresolved_probe_sql(&scopes,has_q),
+        ];
+    }
+    [
+        format!("{ids}, wts(wt) AS (VALUES (?2), (''))
+            SELECT e.src_symbol_id,e.worktree_id,e.src_rel_path FROM wts CROSS JOIN ids CROSS JOIN cg_edges e
+            WHERE e.worktree_id=wts.wt AND e.src_symbol_id=ids.id"),
+        format!("{ids} SELECT e.dst_symbol_id,e.worktree_id,e.src_rel_path FROM ids CROSS JOIN cg_edges e
+            WHERE e.dst_symbol_id=ids.id AND {scopes} AND {COUNT_INCOMING}"),
+        unresolved_probe_sql(&scopes, has_q),
+    ]
+}
+
+pub(crate) fn hydrate_symbols(
+    conn: &Connection,
+    ids: &[String],
+    wt: &str,
+    has_q: bool,
+    rebindings: &InheritedRebindings,
+) -> T3Result<HashMap<String, SymbolHit>> {
+    let scope = crate::schema::edge_columns(conn)?
+        .iter()
+        .any(|col| col == "dst_scope_rel");
+    hydrate_with_columns(
+        conn,
+        ids,
+        wt,
+        EdgeFeatures {
+            qualifier: has_q,
+            scope,
+        },
+        rebindings,
+    )
+}
+pub(crate) fn hydrate_with_columns(
+    conn: &Connection,
+    ids: &[String],
+    wt: &str,
+    has_q: EdgeFeatures,
+    rebindings: &InheritedRebindings,
+) -> T3Result<HashMap<String, SymbolHit>> {
+    let mut hits = HashMap::with_capacity(ids.len());
+    if ids.is_empty() {
+        return Ok(hits);
+    }
+    let requested = serde_json::json!(ids).to_string();
+    let mut stmt = conn
+        .prepare_cached(
+            "SELECT s.id, s.worktree_id, s.rel_path, COALESCE(f.lang, ''), s.name, \
+                    s.qualified_name, s.kind, s.signature, s.line_start, s.line_end, \
+                    s.line_span, s.param_count, s.visibility, s.is_exported \
+             FROM cg_symbols s \
+             LEFT JOIN cg_files f ON f.worktree_id = s.worktree_id AND f.rel_path = s.rel_path \
+             WHERE s.id IN (SELECT value FROM json_each(?1))",
+        )
+        .map_err(sqlite_err)?;
+    let rows = stmt
+        .query_map([&requested], |r| {
+            let number = |i: usize| r.get::<_, i64>(i).map(|n| u32::try_from(n).unwrap_or(0));
+            Ok(SymbolHit {
+                id: r.get(0)?,
+                rel_path: r.get(2)?,
+                lang: r.get(3)?,
+                name: r.get(4)?,
+                qualified_name: r.get(5)?,
+                kind: r.get(6)?,
+                signature: r.get(7)?,
+                line_start: number(8)?,
+                line_end: number(9)?,
+                line_span: number(10)?,
+                param_count: number(11)?,
+                visibility: r.get(12)?,
+                is_exported: r.get::<_, i64>(13)? != 0,
+                caller_count: 0,
+                callee_count: 0,
+                score: None,
+            })
+        })
+        .map_err(sqlite_err)?;
+    let mut unresolved = Vec::with_capacity(ids.len());
+    for row in rows {
+        let hit = row.map_err(sqlite_err)?;
+        unresolved.push(serde_json::json!([
+            hit.id,
+            hit.name,
+            hit.qualified_name,
+            family_names(&hit.lang),
+            hit.rel_path
+        ]));
+        hits.insert(hit.id.clone(), hit);
+    }
+    // The old IN probes counted each key once, even for repeated input IDs.
+    let sources: Vec<_> = hits.keys().collect();
+    let mut destinations = sources.clone();
+    destinations.extend(
+        rebindings
+            .base_to_overlay
+            .iter()
+            .filter(|(base, target)| hits.contains_key(*target) && !hits.contains_key(*base))
+            .map(|(base, _)| base),
+    );
+    let [sources, destinations, unresolved] = [
+        serde_json::json!(sources).to_string(),
+        serde_json::json!(destinations).to_string(),
+        serde_json::json!(unresolved).to_string(),
+    ];
+    let [outgoing, resolved, lexical] = count_probes(wt, has_q);
+    let mut stmt = conn.prepare_cached(&lexical).map_err(sqlite_err)?;
+    let mut rows = stmt.query(params![unresolved, wt]).map_err(sqlite_err)?;
+    while let Some(row) = rows.next().map_err(sqlite_err)? {
+        if !visible_row(row, 1, 2, wt, rebindings)? {
+            continue;
+        }
+        let id: String = row.get(0).map_err(sqlite_err)?;
+        let Some(hit) = hits.get_mut(&id) else {
+            continue;
+        };
+        let source: String = row.get(2).map_err(sqlite_err)?;
+        if lexical_match(
+            row,
+            3,
+            &source,
+            &hit.rel_path,
+            &hit.lang,
+            &hit.kind,
+            hit.is_exported,
+        )
+        .map_err(sqlite_err)?
+        {
+            hit.caller_count = hit.caller_count.saturating_add(1);
+        }
+    }
+    for (sql, input, is_outgoing) in [
+        (&outgoing, &sources, true),
+        (&resolved, &destinations, false),
+    ] {
+        let mut stmt = conn.prepare_cached(sql).map_err(sqlite_err)?;
+        let mut rows = stmt.query(params![input, wt]).map_err(sqlite_err)?;
+        while let Some(row) = rows.next().map_err(sqlite_err)? {
+            let id: String = row.get(0).map_err(sqlite_err)?;
+            let count = if wt.is_empty() {
+                row.get(1).map_err(sqlite_err)?
+            } else {
+                let edge_wt: String = row.get(1).map_err(sqlite_err)?;
+                let path: String = row.get(2).map_err(sqlite_err)?;
+                // Only inherited base edges may reference a shadowed original ID.
+                if !rebindings.is_edge_visible(wt, &edge_wt, &path)
+                    || (!edge_wt.is_empty() && !hits.contains_key(&id))
+                {
+                    continue;
+                }
+                1
+            };
+            let target = rebindings.base_to_overlay.get(&id).unwrap_or(&id);
+            if let Some(hit) = hits.get_mut(target) {
+                let total = if is_outgoing {
+                    &mut hit.callee_count
+                } else {
+                    &mut hit.caller_count
+                };
+                *total = total.saturating_add(count);
+            }
+        }
+    }
+    Ok(hits)
+}
+
+fn edge_hit(r: &rusqlite::Row<'_>) -> rusqlite::Result<EdgeHit> {
+    Ok(EdgeHit {
+        depth: 1,
+        edge_kind: r.get(1)?,
+        src_symbol_id: r.get(2)?,
+        src_name: r.get(3)?,
+        src_rel_path: r.get(4)?,
+        dst_name: r.get(5)?,
+        dst_symbol_id: r.get(6)?,
+        dst_rel_path: r.get(7)?,
+        line: u32::try_from(r.get::<_, i64>(8)?).unwrap_or(0),
+        confidence: r.get(9)?,
+    })
+}
+
+fn query_incoming_edges(
+    conn: &Connection,
+    rebindings: &InheritedRebindings,
+    wt: &str,
+    dst_symbol_id: &str,
+    dst_name: &str,
+    has_qualifier: EdgeFeatures,
+) -> T3Result<Vec<EdgeHit>> {
+    query_incoming_edges_with_limit(
+        conn,
+        rebindings,
+        wt,
+        dst_symbol_id,
+        dst_name,
+        has_qualifier,
+        100,
+    )
+    .map(|(edges, _)| edges)
+}
+
+fn query_incoming_edges_with_limit(
+    conn: &Connection,
+    rebindings: &InheritedRebindings,
+    wt: &str,
+    dst_symbol_id: &str,
+    dst_name: &str,
+    has_qualifier: EdgeFeatures,
+    step_limit: usize,
+) -> T3Result<(Vec<EdgeHit>, bool)> {
+    let mut out = Vec::new();
+    let mut seen_ids = HashSet::new();
+    let mut probe = |sql: &str,
+                     args: &[&dyn rusqlite::ToSql],
+                     remap: bool,
+                     target: Option<&TargetSymbolMeta>|
+     -> T3Result<bool> {
+        let mut stmt = conn.prepare_cached(sql).map_err(sqlite_err)?;
+        let n = stmt.parameter_count();
+        let mut rows = stmt.query(&args[..n]).map_err(sqlite_err)?;
+        // Count visible rows per statement, before ID deduplication and impact filtering.
+        let mut stmt_rows = 0;
+        while let Some(r) = rows.next().map_err(sqlite_err)? {
+            if !visible_row(r, 10, 4, wt, rebindings)? {
+                continue;
+            }
+            if let Some(t) = target {
+                let source: String = r.get(4).map_err(sqlite_err)?;
+                if !lexical_match(r, 11, &source, &t.rel_path, &t.lang, &t.kind, t.exported)
+                    .map_err(sqlite_err)?
+                {
+                    continue;
+                }
+            }
+            stmt_rows += 1;
+            if seen_ids.insert(r.get::<_, i64>(0).map_err(sqlite_err)?) {
+                let mut hit = edge_hit(r).map_err(sqlite_err)?;
+                if remap {
+                    hit.dst_symbol_id = Some(dst_symbol_id.to_owned());
+                }
+                out.push(hit);
+            }
+            if stmt_rows >= step_limit || out.len() >= step_limit {
+                return Ok(true);
+            }
+        }
+        Ok(false)
+    };
+
+    if dst_symbol_id.is_empty() {
+        // Preserve lookup of external names, but do not expose lexical
+        // references to a definition explicitly hidden by this overlay.
+        if !wt.is_empty()
+            && conn
+                .query_row(
+                    "SELECT EXISTS(SELECT 1 FROM cg_symbols b JOIN cg_files f
+             ON f.worktree_id=?1 AND f.rel_path=b.rel_path
+             WHERE b.worktree_id='' AND (b.name=?2 OR b.qualified_name=?2 OR b.id=?2))",
+                    params![wt, dst_name],
+                    |r| r.get::<_, bool>(0),
+                )
+                .map_err(sqlite_err)?
+        {
+            return Ok((out, false));
+        }
+        let step_truncated = probe(
+            &incoming_sql_with_limit(wt, "e.dst_name=?1", None, step_limit),
+            params![dst_name, wt],
+            false,
+            None,
+        )?;
+        return Ok((out, step_truncated));
+    }
+    if probe(
+        &incoming_sql_with_limit(wt, "e.dst_symbol_id=?1", None, step_limit),
+        params![dst_symbol_id, wt],
+        false,
+        None,
+    )? {
+        return Ok((out, true));
+    }
+    if let Some(meta) = load_target_symbol_meta(conn, dst_symbol_id)? {
+        for base_id in rebindings.originals(dst_symbol_id) {
+            if base_id != dst_symbol_id
+                && probe(
+                    &incoming_sql_with_limit(
+                        wt,
+                        "e.dst_symbol_id=?1 AND +e.worktree_id=''",
+                        None,
+                        step_limit,
+                    ),
+                    params![base_id, wt],
+                    true,
+                    None,
+                )?
+            {
+                return Ok((out, true));
+            }
+        }
+        let step_truncated = probe(
+            &incoming_unresolved_sql_with_limit(wt, has_qualifier, step_limit),
+            params![
+                meta.name,
+                meta.qualified_name,
+                wt,
+                family_names(&meta.lang),
+                meta.rel_path
+            ],
+            false,
+            Some(&meta),
+        )?;
+        return Ok((out, step_truncated));
+    }
+    Ok((out, false))
+}
+
+#[cfg(test)]
+pub(crate) fn explain_incoming_edge_plans(
+    conn: &Connection,
+    wt: &str,
+    dst_symbol_id: &str,
+    dst_name: &str,
+    has_qualifier: bool,
+) -> T3Result<(Vec<String>, Vec<String>)> {
+    let mut resolved_stmt = conn
+        .prepare(&format!(
+            "EXPLAIN QUERY PLAN {}",
+            incoming_sql(wt, "e.dst_symbol_id=?1", None)
+        ))
+        .map_err(sqlite_err)?;
+    let resolved = resolved_stmt
+        .query_map(params![dst_symbol_id, wt], |r| r.get::<_, String>(3))
+        .map_err(sqlite_err)?
+        .collect::<rusqlite::Result<Vec<_>>>()
+        .map_err(sqlite_err)?;
+
+    let qname = load_target_symbol_meta(conn, dst_symbol_id)?
+        .map_or_else(|| dst_name.to_owned(), |m| m.qualified_name);
+    let mut unresolved_stmt = conn
+        .prepare(&format!(
+            "EXPLAIN QUERY PLAN {}",
+            incoming_unresolved_sql(wt, has_qualifier)
+        ))
+        .map_err(sqlite_err)?;
+    let args = params![dst_name, qname, wt, family_names("rust"), ""];
+    let unresolved = unresolved_stmt
+        .query_map(&args[..unresolved_stmt.parameter_count()], |r| {
+            r.get::<_, String>(3)
+        })
+        .map_err(sqlite_err)?
+        .collect::<rusqlite::Result<Vec<_>>>()
+        .map_err(sqlite_err)?;
+    Ok((resolved, unresolved))
+}
+
+fn outgoing_sql(wt: &str, has_q: bool) -> String {
+    let external = if has_q {
+        "AND NOT (e.edge_kind='calls' AND e.dst_symbol_id IS NULL AND e.dst_qualifier<>'' AND EXISTS(
+            SELECT 1 FROM cg_edges imp WHERE imp.worktree_id=e.worktree_id AND imp.src_rel_path=e.src_rel_path
+            AND imp.edge_kind='imports' AND imp.dst_symbol_id IS NULL AND imp.dst_rel_path IS NULL
+            AND imp.dst_qualifier=e.dst_qualifier AND imp.dst_name NOT LIKE '.%'
+            AND EXISTS(SELECT 1 FROM cg_files source WHERE source.worktree_id=s.worktree_id
+                AND source.rel_path=e.src_rel_path AND source.lang IN ('go','python','typescript','tsx','javascript'))
+            AND imp.dst_scope_rel NOT LIKE '.%'))"
+    } else {
+        ""
+    };
+    let (cte, driver, scope) = if wt.is_empty() {
+        ("", "", "?2")
+    } else {
+        (
+            "WITH wts(wt) AS (VALUES (?2),(''))",
+            "wts CROSS JOIN",
+            "wts.wt",
+        )
+    };
+    let limit = probe_limit(wt, 100);
+    format!("{cte} SELECT e.id,e.edge_kind,e.src_symbol_id,COALESCE(s.qualified_name,e.src_rel_path),
+            e.src_rel_path,e.dst_name,e.dst_symbol_id,e.dst_rel_path,e.line,e.confidence,ds.qualified_name,e.worktree_id
+            FROM {driver} cg_edges e
+            LEFT JOIN cg_symbols s ON s.id=e.src_symbol_id LEFT JOIN cg_symbols ds ON ds.id=e.dst_symbol_id
+            WHERE e.worktree_id={scope} AND e.src_symbol_id=?1 AND e.edge_kind NOT IN ('imports','type_ref') {external} {limit}")
+}
+
+/// Production SQL for read-only query plan diagnostics.
+#[doc(hidden)]
+#[must_use]
+pub fn edge_probe_sql(wt: &str, has_q: bool) -> [String; 6] {
+    let [outgoing, resolved, lexical] = count_probes(
+        wt,
+        EdgeFeatures {
+            qualifier: has_q,
+            scope: has_q,
+        },
+    );
+    [
+        outgoing,
+        resolved,
+        lexical,
+        outgoing_sql(wt, has_q),
+        incoming_sql_with_limit(wt, "e.dst_symbol_id=?1", None, 100),
+        incoming_unresolved_sql_with_limit(
+            wt,
+            EdgeFeatures {
+                qualifier: has_q,
+                scope: has_q,
+            },
+            100,
+        ),
+    ]
+}
+
+fn query_outgoing_edges(
+    conn: &Connection,
+    rebindings: &InheritedRebindings,
+    wt: &str,
+    src_symbol_id: &str,
+    has_q: bool,
+) -> T3Result<Vec<EdgeHit>> {
+    if src_symbol_id.is_empty() {
+        return Ok(Vec::new());
+    }
+    let mut stmt = conn
+        .prepare_cached(&outgoing_sql(wt, has_q))
+        .map_err(sqlite_err)?;
+    let mut rows = stmt.query(params![src_symbol_id, wt]).map_err(sqlite_err)?;
+    let mut raw_edges = Vec::new();
+    while raw_edges.len() < 100
+        && let Some(row) = rows.next().map_err(sqlite_err)?
+    {
+        if visible_row(row, 11, 4, wt, rebindings)? {
+            raw_edges.push((
+                edge_hit(row).map_err(sqlite_err)?,
+                row.get::<_, Option<String>>(10).map_err(sqlite_err)?,
+            ));
+        }
+    }
+    let mut out = Vec::with_capacity(raw_edges.len());
+    // Retain lexical references when several spellings in one body collapse to one call target.
+    let mut spellings = HashMap::<&str, HashSet<&str>>::new();
+    for (edge, _) in &raw_edges {
+        if edge.edge_kind == "calls"
+            && let Some(id) = edge.dst_symbol_id.as_deref()
+        {
+            spellings.entry(id).or_default().insert(&edge.dst_name);
+        }
+    }
+    let multiple: HashSet<String> = spellings
+        .into_iter()
+        .filter(|(_, v)| v.len() > 1)
+        .map(|(k, _)| k.to_owned())
+        .collect();
+    let mut references = Vec::new();
+    for (mut edge, canonical) in raw_edges {
+        if let Some(id) = edge.dst_symbol_id.as_ref() {
+            if let Some(mapped) = rebindings.base_to_overlay.get(id) {
+                edge.dst_symbol_id = Some(mapped.clone());
+            } else if rebindings.hidden.contains(id) || canonical.is_none() {
+                edge.dst_symbol_id = None;
+                edge.dst_rel_path = None;
+            }
+        }
+        if edge.edge_kind == "calls"
+            && let (Some(id), Some(name)) = (&edge.dst_symbol_id, canonical)
+        {
+            if multiple.contains(id) && edge.dst_name != name {
+                references.push(EdgeHit {
+                    edge_kind: "references".to_owned(),
+                    ..edge.clone()
+                });
+            }
+            edge.dst_name = name;
+        }
+        out.push(edge);
+    }
+    out.extend(references);
+    Ok(out)
+}
+
+/// Iterative-safe Tarjan SCC over a directed module dependency graph.
+fn tarjan_scc(adj: &BTreeMap<String, Vec<String>>) -> Vec<ModuleCycle> {
+    struct State<'a> {
+        adj: &'a BTreeMap<String, Vec<String>>,
+        index: usize,
+        indices: HashMap<String, usize>,
+        lowlink: HashMap<String, usize>,
+        stack: Vec<String>,
+        on_stack: HashSet<String>,
+        cycles: Vec<ModuleCycle>,
+    }
+
+    fn strongconnect(v: &str, st: &mut State<'_>) {
+        let idx = st.index;
+        st.index += 1;
+        st.indices.insert(v.to_owned(), idx);
+        st.lowlink.insert(v.to_owned(), idx);
+        st.stack.push(v.to_owned());
+        st.on_stack.insert(v.to_owned());
+
+        if let Some(neighbors) = st.adj.get(v) {
+            for w in neighbors {
+                if !st.indices.contains_key(w) {
+                    strongconnect(w, st);
+                    let low_w = st.lowlink.get(w).copied().unwrap_or(usize::MAX);
+                    let low_v = st.lowlink.get(v).copied().unwrap_or(usize::MAX);
+                    if low_w < low_v {
+                        st.lowlink.insert(v.to_owned(), low_w);
+                    }
+                } else if st.on_stack.contains(w) {
+                    let idx_w = st.indices.get(w).copied().unwrap_or(usize::MAX);
+                    let low_v = st.lowlink.get(v).copied().unwrap_or(usize::MAX);
+                    if idx_w < low_v {
+                        st.lowlink.insert(v.to_owned(), idx_w);
+                    }
+                }
+            }
+        }
+
+        if st.lowlink.get(v) == st.indices.get(v) {
+            let mut scc = Vec::new();
+            while let Some(w) = st.stack.pop() {
+                st.on_stack.remove(&w);
+                let done = w == v;
+                scc.push(w);
+                if done {
+                    break;
+                }
+            }
+            if scc.len() >= 2 {
+                scc.sort();
+                let size = scc.len();
+                st.cycles.push(ModuleCycle { modules: scc, size });
+            }
+        }
+    }
+
+    let mut state = State {
+        adj,
+        index: 0,
+        indices: HashMap::new(),
+        lowlink: HashMap::new(),
+        stack: Vec::new(),
+        on_stack: HashSet::new(),
+        cycles: Vec::new(),
+    };
+
+    for node in adj.keys() {
+        if !state.indices.contains_key(node) {
+            strongconnect(node, &mut state);
+        }
+    }
+    state
+        .cycles
+        .sort_by(|a, b| b.size.cmp(&a.size).then_with(|| a.modules.cmp(&b.modules)));
+    state.cycles
+}
+
+impl RustGraph {
+    /// Resolve all edges in a frontier chunk in one statement. Include original
+    /// destination IDs for inherited edges rebound to an overlay declaration.
+    pub(crate) fn neighbors(
+        &self,
+        ids: &[String],
+        incoming: bool,
+        limit: usize,
+        rebindings: &InheritedRebindings,
+    ) -> T3Result<HashMap<String, Vec<EdgeHit>>> {
+        let scope_id = self.storage_wt();
+        let wt = scope_id.as_str();
+        let mut pairs = Vec::new();
+        for id in ids {
+            pairs.push((id, id));
+            if incoming {
+                pairs.extend(rebindings.originals(id).iter().map(|base| (id, base)));
+            }
+        }
+        let visible = edge_scopes(wt, 2);
+        let driver = if incoming {
+            "e.dst_symbol_id=p.probe"
+        } else {
+            "e.src_symbol_id=p.probe AND e.dst_symbol_id IS NOT NULL AND e.edge_kind NOT IN ('imports','type_ref')"
+        };
+        let incoming_filter = if incoming { COUNT_INCOMING } else { "1" };
+        let unresolved = if incoming {
+            let qualifier =
+                unresolved_qualifier(self.has_qualifier(), "t.qualified_name", "t.rel_path");
+            let lexical = self.edge_features().lexical_columns();
+            format!("UNION ALL SELECT e.id,e.edge_kind,e.src_symbol_id,s.qualified_name,e.src_rel_path,e.dst_name,NULL,NULL,e.line,e.confidence,e.worktree_id,p.target,
+ {lexical},t.rel_path,tf.lang,t.kind,t.is_exported,f.lang
+ FROM p CROSS JOIN cg_symbols t ON t.id=p.target
+ JOIN cg_files tf ON tf.worktree_id=t.worktree_id AND tf.rel_path=t.rel_path
+ CROSS JOIN cg_edges e ON e.dst_name IN (t.name,t.qualified_name)
+ JOIN cg_symbols s ON s.id=e.src_symbol_id {SOURCE_FILE_JOIN}
+ WHERE p.probe=p.target AND +e.dst_symbol_id IS NULL AND {COUNT_INCOMING} AND {visible} {qualifier}")
+        } else {
+            String::new()
+        };
+        let sql=format!("WITH p(target,probe) AS (SELECT value->>0,value->>1 FROM json_each(?1))
+ SELECT e.id,e.edge_kind,e.src_symbol_id,s.qualified_name,e.src_rel_path,
+ CASE WHEN e.edge_kind='calls' THEN ds.qualified_name ELSE e.dst_name END,
+ ds.id,ds.rel_path,e.line,e.confidence,e.worktree_id,p.target,NULL,NULL,NULL,NULL,NULL,NULL,NULL
+ FROM p CROSS JOIN cg_edges e ON {driver} JOIN cg_symbols s ON s.id=e.src_symbol_id JOIN cg_symbols ds ON ds.id=e.dst_symbol_id
+ WHERE {visible} AND {incoming_filter} AND (p.target=p.probe OR e.worktree_id='') {unresolved}");
+        let mut stmt = self.conn.prepare_cached(&sql).map_err(sqlite_err)?;
+        let mut rows = stmt
+            .query(params![serde_json::json!(pairs).to_string(), wt])
+            .map_err(sqlite_err)?;
+        let mut out = crate::context::bfs::Neighbors::default();
+        while let Some(row) = rows.next().map_err(sqlite_err)? {
+            if !visible_row(row, 10, 4, wt, rebindings)? {
+                continue;
+            }
+            let mut edge = edge_hit(row).map_err(sqlite_err)?;
+            let string = |i: usize| row.get::<_, String>(i).map_err(sqlite_err);
+            let key = string(11)?;
+            if let Some(dst) = edge.dst_symbol_id.as_mut() {
+                if let Some(mapped) = rebindings.base_to_overlay.get(dst) {
+                    dst.clone_from(mapped);
+                } else if rebindings.hidden.contains(dst) {
+                    continue;
+                }
+            } else {
+                let lang = string(15)?;
+                let source = string(18)?;
+                let family = LangFamily::from_storage(&lang);
+                if !(matches!(edge.edge_kind.as_str(), "route_handler" | "rpc_dispatch")
+                    || (edge.edge_kind == "sql_table" && lang == "sql")
+                    || source == lang
+                    || (family != LangFamily::Other && family == LangFamily::from_storage(&source)))
+                    || !lexical_match(
+                        row,
+                        12,
+                        &edge.src_rel_path,
+                        &string(14)?,
+                        &lang,
+                        &string(16)?,
+                        row.get(17).map_err(sqlite_err)?,
+                    )
+                    .map_err(sqlite_err)?
+                {
+                    continue;
+                }
+            }
+            let next = if incoming {
+                edge.src_symbol_id.clone()
+            } else if let Some(dst) = &edge.dst_symbol_id {
+                dst.clone()
+            } else {
+                continue;
+            };
+            out.add(&key, &next, edge, limit);
+        }
+        Ok(out.finish())
+    }
+}

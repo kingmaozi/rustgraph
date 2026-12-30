@@ -1,0 +1,994 @@
+//! Bounded review evidence derived from pinned generations, without a repository-wide audit.
+use super::*;
+use crate::{AnchorProbe, CoChangeHit};
+use rusqlite::OptionalExtension;
+use std::cmp::Reverse;
+use std::fmt::Write;
+
+fn default_review_brief_bytes() -> usize {
+    4096
+}
+fn default_review_depth() -> u32 {
+    2
+}
+fn default_min_cochange_commits() -> u32 {
+    2
+}
+fn default_min_cochange_weight() -> f64 {
+    0.25
+}
+fn default_review_max_tests() -> usize {
+    8
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ReviewBriefRequest {
+    pub changes: Vec<ChangedRange>,
+    #[serde(default)]
+    pub memory_anchors: Vec<AnchorProbe>,
+    #[serde(default)]
+    pub arch_rules: Option<ArchRuleSet>,
+    #[serde(default = "default_review_brief_bytes")]
+    pub budget_bytes: usize,
+    #[serde(default = "default_review_depth")]
+    pub max_depth: u32,
+    #[serde(default = "default_min_cochange_commits")]
+    pub min_cochange_commits: u32,
+    #[serde(default = "default_min_cochange_weight")]
+    pub min_cochange_weight: f64,
+    #[serde(default = "default_review_max_tests")]
+    pub max_tests: usize,
+}
+impl Default for ReviewBriefRequest {
+    fn default() -> Self {
+        Self {
+            changes: vec![],
+            memory_anchors: vec![],
+            arch_rules: None,
+            budget_bytes: default_review_brief_bytes(),
+            max_depth: default_review_depth(),
+            min_cochange_commits: default_min_cochange_commits(),
+            min_cochange_weight: default_min_cochange_weight(),
+            max_tests: default_review_max_tests(),
+        }
+    }
+}
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ReviewChangedSymbol {
+    pub rel_path: String,
+    pub qualified_name: String,
+    pub kind: String,
+    pub change_type: SymbolChangeKind,
+    pub line: u32,
+    pub is_exported: bool,
+}
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ReviewCallerHit {
+    pub rel_path: String,
+    pub symbol: String,
+    pub line: u32,
+    pub target_symbol: String,
+    pub depth: u32,
+    pub edge_kind: String,
+}
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ReviewSiblingHit {
+    pub rel_path: String,
+    pub symbol: String,
+    pub line: u32,
+    pub peer_of: String,
+    pub reason: String,
+}
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ReviewObligationHit {
+    pub priority: String,
+    pub kind: ObligationKind,
+    pub target_path: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub target_symbol: Option<String>,
+    pub line: u32,
+    pub source_symbol: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub contract_key: Option<String>,
+    pub reason: String,
+}
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ReviewBriefOmitted {
+    pub changed_symbols: usize,
+    pub unmodified_callers: usize,
+    pub blast_siblings: usize,
+    pub missed_cochange_peers: usize,
+    pub unresolved_obligations: usize,
+    pub incremental_arch_alerts: usize,
+    pub suggested_tests: usize,
+}
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ReviewBrief {
+    pub risk_level: String,
+    pub baseline_degraded: bool,
+    pub changed_symbols: Vec<ReviewChangedSymbol>,
+    pub unmodified_callers: Vec<ReviewCallerHit>,
+    pub blast_siblings: Vec<ReviewSiblingHit>,
+    pub missed_cochange_peers: Vec<CoChangeHit>,
+    pub unresolved_obligations: Vec<ReviewObligationHit>,
+    pub incremental_arch_alerts: Vec<ArchViolation>,
+    pub suggested_tests: Vec<String>,
+    pub estimated_bytes: usize,
+    pub truncated: bool,
+    pub omitted_counts: ReviewBriefOmitted,
+}
+
+type Files = BTreeMap<String, Vec<SymbolHit>>;
+// Hunk context can include unchanged declarations. Reuse the comparison's
+// live identities for both sibling exclusion and function-level limits.
+fn modified_ids<'a>(files: &'a Files, facts: &[ReviewChangedSymbol]) -> HashSet<&'a str> {
+    let live_fact_keys: HashSet<_> = facts
+        .iter()
+        .filter(|f| f.change_type != SymbolChangeKind::Deleted)
+        .map(|f| {
+            (
+                f.rel_path.as_str(),
+                f.qualified_name.as_str(),
+                f.kind.as_str(),
+                f.line,
+            )
+        })
+        .collect();
+    files
+        .values()
+        .flatten()
+        .filter(|s| {
+            live_fact_keys.contains(&(
+                s.rel_path.as_str(),
+                s.qualified_name.as_str(),
+                s.kind.as_str(),
+                s.line_start,
+            ))
+        })
+        .map(|s| s.id.as_str())
+        .collect()
+}
+fn peer_rank(path: &str) -> u8 {
+    let p = path.to_ascii_lowercase();
+    if [
+        "contract",
+        "schema",
+        "migration",
+        "manifest",
+        "drift",
+        "upgrade",
+        "checklist",
+        "workflow",
+        "gate",
+        "wire",
+        "scripts/",
+    ]
+    .iter()
+    .any(|k| p.contains(k))
+    {
+        0
+    } else if is_test_rel_path(&p)
+        || p.contains("test")
+        || p.ends_with("cargo.toml")
+        || p.ends_with("package.json")
+    {
+        1
+    } else {
+        2
+    }
+}
+fn priority(s: &str) -> u8 {
+    match s {
+        "critical" => 0,
+        "high" => 1,
+        "medium" => 2,
+        _ => 3,
+    }
+}
+fn obligation_key(o: &ReviewObligationHit) -> (u8, u8, bool, &str, u32, &Option<String>, &str) {
+    use ObligationKind::*;
+    (
+        priority(&o.priority),
+        match o.kind {
+            ContractConsumerUpdate => 0,
+            ImplementorUpdate => 1,
+            MemoryAnchorReview => 2,
+            CallerUpdate => 3,
+        },
+        is_test_rel_path(&o.target_path),
+        &o.target_path,
+        o.line,
+        &o.target_symbol,
+        &o.source_symbol,
+    )
+}
+fn caller_key(c: &ReviewCallerHit) -> (bool, u32, u8, &str, u32, &str, &str, &str) {
+    (
+        is_test_rel_path(&c.rel_path),
+        c.depth,
+        match c.edge_kind.as_str() {
+            "calls" | "call" => 0,
+            "implements" | "extends" => 1,
+            _ => 2,
+        },
+        &c.rel_path,
+        c.line,
+        &c.symbol,
+        &c.target_symbol,
+        &c.edge_kind,
+    )
+}
+fn callers(obs: &[ReviewObligationHit]) -> Vec<ReviewCallerHit> {
+    let mut hits = vec![];
+    for o in obs.iter().filter(|o| {
+        matches!(
+            o.kind,
+            ObligationKind::CallerUpdate | ObligationKind::ImplementorUpdate
+        )
+    }) {
+        // impact_between encodes the BFS witness as "<edge_kind> at depth <n>".
+        if let Some((edge, depth)) = o.reason.split_once(" at depth ")
+            && let Ok(depth) = depth.parse()
+        {
+            hits.push(ReviewCallerHit {
+                rel_path: o.target_path.clone(),
+                symbol: o.target_symbol.clone().unwrap_or_default(),
+                line: o.line,
+                target_symbol: o.source_symbol.clone(),
+                depth,
+                edge_kind: edge.into(),
+            });
+        }
+    }
+    hits.sort_by(|a, b| caller_key(a).cmp(&caller_key(b)));
+    hits.dedup();
+    hits
+}
+/// Build a deterministic JSON brief. The byte limit includes counters and framing.
+pub fn review_brief(
+    head: ContextView<'_>,
+    base: Option<ContextView<'_>>,
+    req: &ReviewBriefRequest,
+) -> T3Result<ReviewBrief> {
+    let _head = pin(head)?;
+    let _base = base.map(pin).transpose()?;
+    let mut changes = req.changes.clone();
+    let mut paths = BTreeSet::new();
+    for c in &mut changes {
+        c.rel_path = normalize_rel_path(&c.rel_path);
+        paths.insert(c.rel_path.clone());
+        if let DiffChangeKind::Renamed { from } = &mut c.kind {
+            *from = normalize_rel_path(from);
+            paths.insert(from.clone());
+        }
+    }
+    let paths: Vec<_> = paths.into_iter().collect();
+    let report = impact_between(
+        base,
+        head,
+        &ImpactBetweenRequest {
+            changes: changes.clone(),
+            memory_anchors: req.memory_anchors.clone(),
+            max_depth: req.max_depth.clamp(1, 4),
+            max_obligations: usize::MAX,
+            max_tests: req.max_tests,
+            ..Default::default()
+        },
+    )?;
+    let mut peers = cochange_peers(head, &paths, 64)?;
+    peers.retain(|p| {
+        p.co_commits >= req.min_cochange_commits
+            && p.weight >= req.min_cochange_weight
+            && paths.binary_search(&p.peer_path).is_err()
+    });
+    peers.sort_by(|a, b| {
+        peer_rank(&a.peer_path)
+            .cmp(&peer_rank(&b.peer_path))
+            .then_with(|| b.weight.total_cmp(&a.weight))
+            .then_with(|| {
+                (Reverse(a.co_commits), &a.peer_path).cmp(&(Reverse(b.co_commits), &b.peer_path))
+            })
+    });
+    let mut obs: Vec<_> = report
+        .unresolved_obligations
+        .into_iter()
+        .map(|o| ReviewObligationHit {
+            kind: o.kind,
+            priority: o.priority,
+            target_path: o.target_path,
+            target_symbol: o.target_symbol,
+            line: o.line,
+            source_symbol: o.source_symbol,
+            contract_key: o.contract_key,
+            reason: o.reason,
+        })
+        .collect();
+    obs.sort_by(|a, b| obligation_key(a).cmp(&obligation_key(b)));
+    let changed_symbols: Vec<_> = report
+        .changed_symbols
+        .into_iter()
+        .map(|s| ReviewChangedSymbol {
+            rel_path: s.rel_path,
+            qualified_name: s.qualified_name,
+            kind: s.kind,
+            change_type: s.change_type,
+            line: s.new_line_start.or(s.old_line_start).unwrap_or(1),
+            is_exported: s.is_exported,
+        })
+        .collect();
+    let defaults = ArchRuleSet {
+        max_cycles: base.map(|_| 0),
+        check_new_cycles_only: true,
+        ..Default::default()
+    };
+    let rules = req.arch_rules.as_ref().unwrap_or(&defaults);
+    let (alerts, siblings) = with_adapter(head, |a| {
+        let files = paths
+            .iter()
+            .map(|p| Ok((p.clone(), a.symbols_in_file(p)?)))
+            .collect::<T3Result<Files>>()?;
+        let modified_ids = modified_ids(&files, &changed_symbols);
+        let mut alerts = topology(a, base, &paths, rules)?;
+        file_alerts(head, a, base, &files, &modified_ids, rules, &mut alerts)?;
+        for v in &mut alerts {
+            v.severity = if rules.advisory_mode {
+                "advisory"
+            } else {
+                "error"
+            }
+            .into();
+        }
+        Ok((alerts, siblings(a, &files, &modified_ids)?))
+    })?;
+    let risk_level = if !alerts.is_empty() || report.risk_level == "high" {
+        "high"
+    } else if !siblings.is_empty() || !peers.is_empty() || !obs.is_empty() {
+        "medium"
+    } else if changed_symbols.is_empty() {
+        "unknown"
+    } else {
+        &report.risk_level
+    };
+    let mut tests = vec![];
+    for p in report
+        .test_plan
+        .selected_tests
+        .into_iter()
+        .map(|t| t.rel_path)
+        .chain(
+            peers
+                .iter()
+                .filter(|p| is_test_rel_path(&p.peer_path))
+                .map(|p| p.peer_path.clone()),
+        )
+    {
+        if tests.len() >= req.max_tests {
+            break;
+        }
+        if !tests.contains(&p) {
+            tests.push(p);
+        }
+    }
+    let mut brief = ReviewBrief {
+        risk_level: risk_level.into(),
+        baseline_degraded: report.baseline_degraded,
+        changed_symbols,
+        unmodified_callers: callers(&obs),
+        blast_siblings: siblings,
+        missed_cochange_peers: peers,
+        unresolved_obligations: obs,
+        incremental_arch_alerts: alerts,
+        suggested_tests: tests,
+        estimated_bytes: 0,
+        truncated: false,
+        omitted_counts: ReviewBriefOmitted::default(),
+    };
+    brief.fit(req.budget_bytes.clamp(512, 8192))?;
+    Ok(brief)
+}
+
+fn alert(
+    rule: &str,
+    message: String,
+    module: Option<&str>,
+    path: Option<&str>,
+    symbol: Option<&str>,
+) -> ArchViolation {
+    ArchViolation {
+        rule: rule.into(),
+        severity: String::new(),
+        message,
+        module: module.map(String::from),
+        rel_path: path.map(String::from),
+        symbol: symbol.map(String::from),
+    }
+}
+fn deps(a: &dyn ContextAdapter) -> T3Result<BTreeSet<(String, String)>> {
+    Ok(a.module_dependencies()?
+        .into_iter()
+        .map(|(x, y, _)| (x, y))
+        .collect())
+}
+fn included(r: &ArchRuleSet, p: &str) -> bool {
+    !r.exclude_path_prefixes
+        .iter()
+        .any(|prefix| p.starts_with(prefix))
+}
+fn topology(
+    a: &dyn ContextAdapter,
+    base: Option<ContextView<'_>>,
+    paths: &[String],
+    r: &ArchRuleSet,
+) -> T3Result<Vec<ArchViolation>> {
+    let modules: BTreeSet<_> = paths
+        .iter()
+        .filter(|p| included(r, p))
+        .map(|p| module_bucket_for_path(p))
+        .collect();
+    let mut out = vec![];
+    if modules.is_empty() {
+        return Ok(out);
+    }
+    if !r.forbidden_deps.is_empty() {
+        let old = base
+            .map(|v| with_adapter(v, deps))
+            .transpose()?
+            .unwrap_or_default();
+        for (from, to) in deps(a)?.difference(&old) {
+            if (modules.contains(from) || (base.is_some() && modules.contains(to)))
+                && let Some(rule) = r.forbidden_deps.iter().find(|d| {
+                    arch_rules::prefix(from, &d.from_module) && arch_rules::prefix(to, &d.to_module)
+                })
+            {
+                out.push(alert(
+                    "forbidden_dep",
+                    format!("{from} -> {to}: {}", rule.reason),
+                    Some(from),
+                    None,
+                    None,
+                ));
+            }
+        }
+    }
+    if let Some(max) = r.max_cycles
+        && (base.is_some() || !r.check_new_cycles_only)
+    {
+        let old = base
+            .map(|v| with_adapter(v, |a| a.cycles()))
+            .transpose()?
+            .unwrap_or_default();
+        let components: HashMap<_, _> = old
+            .into_iter()
+            .enumerate()
+            .flat_map(|(i, c)| c.modules.into_iter().map(move |m| (m, i)))
+            .collect();
+        let mut members = BTreeSet::new();
+        let mut count = 0;
+        for c in a.cycles()? {
+            if !c.modules.iter().any(|m| modules.contains(m)) {
+                continue;
+            }
+            // A subset of one previous SCC has no new mutual reachability.
+            if let Some(id) = c.modules.first().and_then(|m| components.get(m))
+                && c.modules.iter().all(|m| components.get(m) == Some(id))
+            {
+                continue;
+            }
+            count += 1;
+            members.extend(c.modules);
+        }
+        if count > max {
+            for m in members {
+                out.push(alert(
+                    "cycles",
+                    format!("{m} participates in a dependency cycle"),
+                    Some(&m),
+                    None,
+                    None,
+                ));
+            }
+        }
+    }
+    Ok(out)
+}
+fn exports(
+    a: &dyn ContextAdapter,
+    path: &str,
+    syms: &[SymbolHit],
+) -> T3Result<Vec<ExportedApiEntry>> {
+    let mut fps = a.file_fingerprints(path, syms)?;
+    Ok(syms
+        .iter()
+        .filter(|s| s.is_exported)
+        .map(|s| ExportedApiEntry {
+            rel_path: path.into(),
+            qualified_name: s.qualified_name.clone(),
+            kind: s.kind.clone(),
+            sig_fp: fps.remove(&s.id).unwrap_or_default().0,
+        })
+        .collect())
+}
+fn file_alerts(
+    head: ContextView<'_>,
+    a: &dyn ContextAdapter,
+    base: Option<ContextView<'_>>,
+    files: &Files,
+    modified_ids: &HashSet<&str>,
+    r: &ArchRuleSet,
+    out: &mut Vec<ArchViolation>,
+) -> T3Result<()> {
+    let old = if let Some(api) = &r.public_api_baseline {
+        api.exported_symbols
+            .iter()
+            .filter(|s| files.contains_key(&s.rel_path) && included(r, &s.rel_path))
+            .cloned()
+            .collect()
+    } else if let Some(v) = base {
+        with_adapter(v, |before| {
+            let mut old = vec![];
+            for path in files.keys().filter(|p| included(r, p)) {
+                old.extend(exports(before, path, &before.symbols_in_file(path)?)?);
+            }
+            Ok(old)
+        })?
+    } else {
+        vec![]
+    };
+    let mut current = BTreeMap::new();
+    let store_has_files = match head {
+        ContextView::Store(g) if r.max_file_lines.is_some() => has_table(&g.conn, "cg_files")?,
+        _ => false,
+    };
+    let resident_lines = match (head, r.max_file_lines) {
+        (ContextView::Resident(s), Some(_)) => s.file_lines(),
+        _ => BTreeMap::new(),
+    };
+    for (p, syms) in files.iter().filter(|(p, _)| included(r, p)) {
+        if !old.is_empty() {
+            for s in exports(a, p, syms)? {
+                current
+                    .entry((s.rel_path, s.qualified_name, s.kind))
+                    .or_insert_with(BTreeSet::new)
+                    .insert(s.sig_fp);
+            }
+        }
+        let mut check = |rule: &str, value: u32, limit: Option<u32>, name: Option<&str>| {
+            if let Some(max) = limit
+                && value > max
+            {
+                out.push(alert(
+                    rule,
+                    format!("{value} exceeds {max}"),
+                    None,
+                    Some(p),
+                    name,
+                ));
+            }
+        };
+        if r.max_file_lines.is_some() {
+            let lines = match head {
+                ContextView::Resident(_) => resident_lines.get(p).copied(),
+                ContextView::Store(_) if !store_has_files => None,
+                ContextView::Store(g) => {
+                    let wt = &g.storage_wt();
+                    let sql = format!(
+                        "SELECT line_count FROM cg_files f WHERE rel_path=?2 AND {}",
+                        VisibleScope::new(wt).file_visible("f", 1, true)
+                    );
+                    g.conn
+                        .prepare_cached(&sql)
+                        .map_err(sqlite_err)?
+                        .query_row(params![wt, p], |row| row.get(0))
+                        .optional()
+                        .map_err(sqlite_err)?
+                }
+            };
+            if let Some(n) = lines {
+                check("max_file_lines", n, r.max_file_lines, None);
+            }
+        }
+        if r.max_fn_lines.is_some() || r.max_params.is_some() {
+            for s in syms.iter().filter(|s| {
+                matches!(s.kind.as_str(), "function" | "method")
+                    && modified_ids.contains(s.id.as_str())
+            }) {
+                check(
+                    "max_fn_lines",
+                    s.line_span,
+                    r.max_fn_lines,
+                    Some(&s.qualified_name),
+                );
+                check(
+                    "max_params",
+                    s.param_count,
+                    r.max_params,
+                    Some(&s.qualified_name),
+                );
+            }
+        }
+    }
+    for s in old {
+        let key = (s.rel_path, s.qualified_name, s.kind);
+        let msg = match current.get(&key) {
+            None => "export deleted",
+            Some(fps) if s.sig_fp.is_some() && !fps.contains(&s.sig_fp) => {
+                "export signature changed"
+            }
+            _ => continue,
+        };
+        out.push(alert(
+            "public_api_guard",
+            msg.into(),
+            None,
+            Some(&key.0),
+            Some(&key.1),
+        ));
+    }
+    Ok(())
+}
+
+fn roots(name: &str) -> Vec<String> {
+    let mut words = vec![];
+    let mut word = String::new();
+    for ch in name.chars() {
+        if (!ch.is_alphanumeric() || ch.is_uppercase()) && !word.is_empty() {
+            words.push(std::mem::take(&mut word));
+        }
+        if ch.is_alphanumeric() {
+            word.push(ch.to_ascii_lowercase());
+        }
+    }
+    if !word.is_empty() {
+        words.push(word);
+    }
+    words
+}
+fn paired(a: &[String], b: &[String]) -> bool {
+    let strong = |x: Option<&String>, y: Option<&String>| {
+        x == y && x.is_some_and(|s| s.chars().count() >= 4)
+    };
+    strong(a.first(), b.first())
+        || strong(a.last(), b.last())
+        || a.iter()
+            .filter(|w| b.contains(w))
+            .collect::<BTreeSet<_>>()
+            .len()
+            >= 2
+}
+fn siblings(
+    a: &dyn ContextAdapter,
+    files: &Files,
+    modified_ids: &HashSet<&str>,
+) -> T3Result<Vec<ReviewSiblingHit>> {
+    let mut parent_cache = HashMap::new();
+    let mut owners = HashMap::new();
+    let mut extra = Files::new();
+    let mut best = BTreeMap::new();
+    let seeds: Vec<_> = files
+        .values()
+        .flatten()
+        .filter(|s| modified_ids.contains(s.id.as_str()))
+        .collect();
+    let ids: Vec<_> = seeds.iter().map(|s| s.id.clone()).collect();
+    let mut edges = HashMap::new();
+    for batch in ids.chunks(64) {
+        edges.extend(a.batch_neighbors(batch, false, 64)?);
+    }
+    for seed in seeds {
+        let words = roots(&seed.name);
+        let module = module_bucket_for_path(&seed.rel_path);
+        let parents = parent_types_for_symbol(a, seed, &mut parent_cache, &mut owners)?;
+        let mut candidates = BTreeMap::new();
+        let mut paths = BTreeSet::from([seed.rel_path.clone()]);
+        let mut shared = HashSet::new();
+        for parent in &parents {
+            for e in a.callers(parent, 1, MAX_SIBLING_CANDIDATES)? {
+                if matches!(e.edge_kind.as_str(), "extends" | "implements") {
+                    paths.insert(e.src_rel_path);
+                }
+            }
+        }
+        let callees: Vec<_> = edges
+            .get(&seed.id)
+            .into_iter()
+            .flatten()
+            .filter(|e| matches!(e.edge_kind.as_str(), "calls" | "call"))
+            .filter_map(|e| e.dst_symbol_id.clone())
+            .collect();
+        if !callees.is_empty() {
+            for e in a
+                .batch_neighbors(&callees, true, MAX_SIBLING_CANDIDATES)?
+                .into_values()
+                .flatten()
+            {
+                if matches!(e.edge_kind.as_str(), "calls" | "call") {
+                    paths.insert(e.src_rel_path);
+                    shared.insert(e.src_symbol_id);
+                }
+            }
+        }
+        for p in paths {
+            let syms = if let Some(s) = files.get(&p) {
+                s
+            } else {
+                if !extra.contains_key(&p) {
+                    extra.insert(p.clone(), a.symbols_in_file(&p)?);
+                }
+                &extra[&p]
+            };
+            for s in syms {
+                candidates.insert(s.id.clone(), s.clone());
+            }
+        }
+        for s in a.resolve(&seed.name)? {
+            if s.name == seed.name {
+                candidates.insert(s.id.clone(), s);
+            }
+        }
+        if words.len() > 1
+            && let Some(prefix) = words.first().filter(|w| w.len() >= 4)
+        {
+            for s in a.search(prefix, None, Some(&seed.kind), 50)? {
+                if module_bucket_for_path(&s.rel_path) == module {
+                    candidates.insert(s.id.clone(), s);
+                }
+            }
+        }
+        for s in candidates.into_values() {
+            if modified_ids.contains(s.id.as_str())
+                || s.kind != seed.kind
+                || !same_lang_family(&s.lang, &seed.lang)
+            {
+                continue;
+            }
+            let local =
+                s.rel_path == seed.rel_path || module_bucket_for_path(&s.rel_path) == module;
+            let is_type = is_type_kind(&seed.kind);
+            let same_owner = owner_prefix(&seed.qualified_name)
+                .is_some_and(|owner| owner_prefix(&s.qualified_name) == Some(owner));
+            let same_name = s.name == seed.name;
+            let paired_name = paired(&words, &roots(&s.name));
+            let heritage = (is_type || (!same_owner && (same_name || paired_name)))
+                && !parents.is_empty()
+                && !parents.is_disjoint(&parent_types_for_symbol(
+                    a,
+                    &s,
+                    &mut parent_cache,
+                    &mut owners,
+                )?);
+            let (anchor, reason) = if heritage {
+                let weight = if is_type {
+                    65
+                } else if same_name {
+                    75
+                } else {
+                    55
+                };
+                (weight, "shared parent")
+            } else if same_name {
+                (50, "same name")
+            } else if local && paired_name {
+                (35, "paired name")
+            } else if shared.contains(&s.id) {
+                (30, "shared callee")
+            } else {
+                continue;
+            };
+            let score =
+                anchor + 10 * u32::from(local) + 5 * u32::from(s.param_count == seed.param_count);
+            if score < 35 {
+                continue;
+            }
+            let hit = ReviewSiblingHit {
+                rel_path: s.rel_path,
+                symbol: s.qualified_name,
+                line: s.line_start,
+                peer_of: seed.qualified_name.clone(),
+                reason: reason.into(),
+            };
+            let rank = (
+                Reverse(score),
+                is_test_rel_path(&hit.rel_path),
+                hit.rel_path.clone(),
+                hit.line,
+                hit.symbol.clone(),
+                hit.peer_of.clone(),
+            );
+            if best.get(&s.id).is_none_or(|(prev, _)| rank < *prev) {
+                best.insert(s.id, (rank, hit));
+            }
+        }
+    }
+    let mut hits: Vec<_> = best.into_values().collect();
+    hits.sort_by(|a, b| a.0.cmp(&b.0));
+    Ok(hits.into_iter().map(|(_, h)| h).collect())
+}
+
+impl ReviewBrief {
+    fn sync_bytes(&mut self) -> T3Result<usize> {
+        loop {
+            let n = serde_json::to_vec(self)
+                .map_err(|e| t3_core::T3Error::Other(e.to_string()))?
+                .len();
+            if self.estimated_bytes == n {
+                return Ok(n);
+            }
+            self.estimated_bytes = n;
+        }
+    }
+    fn fit(&mut self, budget: usize) -> T3Result<()> {
+        if self.sync_bytes()? <= budget {
+            return Ok(());
+        }
+        self.truncated = true;
+        // Probe actual serialized prefixes, including decimal-width changes in both counters.
+        macro_rules! trim {
+            ($field:ident,$floor:expr) => {{
+                let floor = $floor;
+                let len = self.$field.len();
+                if len > floor {
+                    let total = len + self.omitted_counts.$field;
+                    let tail = self.$field.split_off(floor);
+                    self.omitted_counts.$field = total - floor;
+                    if self.sync_bytes()? <= budget {
+                        let mut lo = 0;
+                        let mut hi = tail.len();
+                        while lo + 1 < hi {
+                            let mid = (lo + hi) / 2;
+                            self.$field.truncate(floor);
+                            self.$field.extend_from_slice(&tail[..mid]);
+                            self.omitted_counts.$field = total - floor - mid;
+                            if self.sync_bytes()? <= budget {
+                                lo = mid;
+                            } else {
+                                hi = mid;
+                            }
+                        }
+                        self.$field.truncate(floor + lo);
+                        self.omitted_counts.$field = total - floor - lo;
+                        self.sync_bytes()?;
+                        return Ok(());
+                    }
+                }
+            }};
+        }
+        trim!(suggested_tests, 0);
+        trim!(changed_symbols, 0);
+        trim!(
+            unresolved_obligations,
+            self.unresolved_obligations
+                .partition_point(|o| priority(&o.priority) <= 1)
+        );
+        for cap in [8, 4, 2, 1, 0] {
+            trim!(unmodified_callers, cap);
+            trim!(blast_siblings, cap);
+            trim!(missed_cochange_peers, cap);
+        }
+        trim!(
+            unresolved_obligations,
+            self.unresolved_obligations
+                .partition_point(|o| o.priority == "critical")
+        );
+        trim!(unresolved_obligations, 0);
+        trim!(incremental_arch_alerts, 0);
+        Err(t3_core::T3Error::Other(
+            "review brief framing exceeds budget".into(),
+        ))
+    }
+    pub fn render_markdown(&self, max_bytes: usize) -> String {
+        format_review_brief(self, max_bytes)
+    }
+}
+/// Render evidence in review order and cut only at UTF-8 boundaries.
+pub fn format_review_brief(b: &ReviewBrief, max_bytes: usize) -> String {
+    let mut s = format!(
+        "# Review · {}{}{}\n",
+        b.risk_level,
+        if b.baseline_degraded {
+            " · missing base"
+        } else {
+            ""
+        },
+        if b.truncated { " · truncated" } else { "" }
+    );
+    macro_rules! section {
+        ($title:expr, $rows:expr, $item:ident, $($arg:tt)*) => {
+            if !$rows.is_empty() && s.len() < max_bytes {
+                let _ = writeln!(s, "## {}", $title);
+                for $item in $rows {
+                    if s.len() >= max_bytes { break; }
+                    let _ = writeln!(s, $($arg)*);
+                }
+            }
+        };
+    }
+    section!(
+        "Which boundaries broke?",
+        &b.incremental_arch_alerts,
+        v,
+        "- {} {} {} {}",
+        v.rule,
+        v.rel_path
+            .as_ref()
+            .or(v.module.as_ref())
+            .map_or("", String::as_str),
+        v.symbol.as_deref().unwrap_or(""),
+        v.message
+    );
+    let (urgent, other) = b.unresolved_obligations.split_at(
+        b.unresolved_obligations
+            .partition_point(|o| priority(&o.priority) <= 1),
+    );
+    macro_rules! obligations {
+        ($title:expr,$items:expr) => {
+            section!(
+                $title,
+                $items,
+                o,
+                "- {} {:?} {}:{} {} ← {} {} {}",
+                o.priority,
+                o.kind,
+                o.target_path,
+                o.line,
+                o.target_symbol.as_deref().unwrap_or(""),
+                o.source_symbol,
+                o.contract_key.as_deref().unwrap_or(""),
+                o.reason
+            );
+        };
+    }
+    obligations!("Which obligations remain?", urgent);
+    section!(
+        "Which callers need updates?",
+        &b.unmodified_callers,
+        c,
+        "- {}:{} {} → {} ({}, depth {})",
+        c.rel_path,
+        c.line,
+        c.symbol,
+        c.target_symbol,
+        c.edge_kind,
+        c.depth
+    );
+    section!(
+        "Which siblings diverged?",
+        &b.blast_siblings,
+        h,
+        "- {}:{} {} ↔ {} ({})",
+        h.rel_path,
+        h.line,
+        h.symbol,
+        h.peer_of,
+        h.reason
+    );
+    section!(
+        "What usually changes together?",
+        &b.missed_cochange_peers,
+        p,
+        "- {} ↔ {} ({} commits, {:.2})",
+        p.rel_path,
+        p.peer_path,
+        p.co_commits,
+        p.weight
+    );
+    obligations!("What else needs review?", other);
+    section!(
+        "What changed?",
+        &b.changed_symbols,
+        c,
+        "- {}:{} {} {:?}",
+        c.rel_path,
+        c.line,
+        c.qualified_name,
+        c.change_type
+    );
+    section!("Which tests should run?", &b.suggested_tests, t, "- {t}");
+    truncate_utf8(&s, max_bytes).to_owned()
+}

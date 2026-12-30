@@ -1,0 +1,1180 @@
+use super::{
+    MemoryBudget, MemoryPermit,
+    csr::{self, Csr, EXTERNAL, EdgeRecord, NONE, REBOUND, lexemes},
+};
+use crate::{
+    BloatReport, EdgeHit, ImpactReport, ModuleCycle, ModuleSummary, ProjectSkeleton, RustGraph,
+    RustGraphStatus, SymbolHit,
+    census::module_bucket_for_path,
+    query::LangFamily,
+    schema::{has_table, sqlite_err},
+    store::{scope_key, split_identifier_tokens},
+};
+use std::{
+    collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque},
+    mem::size_of_val,
+    path::PathBuf,
+    sync::Arc,
+};
+use t3_core::T3Result;
+
+#[derive(PartialEq, Eq)]
+pub(super) struct ResidentStamp {
+    active_worktree_id: String,
+    fts_external: bool,
+    db_path: PathBuf,
+    meta: String,
+    base_generation: i64,
+    stale: bool,
+}
+impl ResidentStamp {
+    pub(super) fn precedes(&self, published: &Self) -> bool {
+        self.db_path == published.db_path && self.base_generation < published.base_generation
+    }
+
+    pub fn load(g: &RustGraph) -> T3Result<Self> {
+        let _snap = g.read_snapshot()?;
+        let wt = g.storage_wt();
+        // A single SQLite statement sees one committed generation, even outside a build.
+        let (meta, base_generation) = if has_table(&g.conn, "cg_meta")? {
+            g.conn
+                .prepare_cached(
+                    "SELECT json_group_object(key,value),
+                    coalesce(max(CASE WHEN key='base_sync_gen' THEN CAST(value AS INTEGER) END),0)
+                    FROM cg_meta WHERE key IN
+ ('schema_version','base_sync_gen','last_sync_ms','base_edge_count','base_git_head',?1,?2,?3,?4,?5,
+ 'cochange_version','cochange_input','cochange_complete',?6,?7,?8)",
+                )
+                .map_err(sqlite_err)?
+                .query_row(
+                    [
+                        format!("wt_base_sync_gen:{wt}"),
+                        format!("wt_git_head:{wt}"),
+                        scope_key("pagerank_graph_hash", &wt),
+                        scope_key("extractor_version", &wt),
+                        scope_key("edge_resolver_version", &wt),
+                        scope_key("cochange_version", &wt),
+                        scope_key("cochange_input", &wt),
+                        scope_key("cochange_complete", &wt),
+                    ],
+                    |r| Ok((r.get(0)?, r.get(1)?)),
+                )
+                .map_err(sqlite_err)?
+        } else {
+            (String::new(), 0)
+        };
+        Ok(Self {
+            base_generation,
+            db_path: g.db_path.clone(),
+            active_worktree_id: wt,
+            fts_external: g.fts_external(),
+            meta,
+            stale: g.lock_busy,
+        })
+    }
+}
+
+/// A read handle owns no connection, mutex or mutable generation state.
+pub struct GraphSnapshot {
+    pub(super) csr: Csr,
+    modules: Box<[ModuleSummary]>,
+    hub_symbols: Box<[String]>,
+    hub_positions: Box<[u32]>,
+    module_deps: Box<[(String, String, u32)]>,
+    has_module_deps: bool,
+    pub(crate) has_fts: bool,
+    status: RustGraphStatus,
+    bloat: BloatReport,
+    pub(super) stamp: ResidentStamp,
+    _permit: MemoryPermit,
+}
+
+fn heap<T>(v: &Vec<T>) -> usize {
+    v.capacity() * size_of::<T>()
+}
+fn strings(v: &Vec<String>) -> usize {
+    heap(v) + v.iter().map(String::capacity).sum::<usize>()
+}
+fn bloat_bytes(b: &BloatReport) -> usize {
+    let mut n = heap(&b.oversized_files) + heap(&b.module_cycles) + heap(&b.duplicate_wheels);
+    for f in &b.oversized_files {
+        n += f.rel_path.capacity();
+    }
+    for v in [&b.oversized_functions, &b.high_param_functions] {
+        n += heap(v);
+        for f in v {
+            n += f.qualified_name.capacity() + f.rel_path.capacity();
+        }
+    }
+    for c in &b.module_cycles {
+        n += strings(&c.modules);
+    }
+    for d in &b.duplicate_wheels {
+        n += d.body_hash.capacity() + strings(&d.locations);
+    }
+    n
+}
+// live_skeleton restricts the PageRank candidate window *before* test-file
+// weighting. Keep each candidate's original position so all limits see the
+// same window, including ties that straddle the first 384 rows.
+fn hub_positions(g: &RustGraph) -> T3Result<Box<[u32]>> {
+    let wt = &g.storage_wt();
+    if !crate::store::side_table_capabilities(&g.conn, wt)?.2 {
+        return Ok(Box::default());
+    }
+    let mut stmt = g
+        .conn
+        .prepare(
+            "WITH ranked AS MATERIALIZED (
+           SELECT symbol_id,rank,fan_in,row_number() OVER (ORDER BY rank DESC) AS pos
+           FROM cg_pagerank WHERE worktree_id=?1)
+         SELECT pos,rank,fan_in,s.qualified_name,s.rel_path,s.id
+         FROM ranked JOIN cg_symbols s ON s.id=symbol_id WHERE fan_in>0",
+        )
+        .map_err(sqlite_err)?;
+    let mut rows = stmt.query([wt]).map_err(sqlite_err)?;
+    let mut order = Vec::new();
+    while let Some(r) = rows.next().map_err(sqlite_err)? {
+        let path: String = r.get(4).map_err(sqlite_err)?;
+        let rank: f64 = r.get(1).map_err(sqlite_err)?;
+        let weight = if crate::store::is_test_rel_path(&path) {
+            0.25
+        } else {
+            1.0
+        };
+        order.push((
+            rank * weight,
+            r.get::<_, u32>(2).map_err(sqlite_err)?,
+            r.get::<_, String>(3).map_err(sqlite_err)?,
+            r.get::<_, String>(5).map_err(sqlite_err)?,
+            r.get::<_, u32>(0).map_err(sqlite_err)?,
+        ));
+    }
+    order.sort_unstable_by(|a, b| {
+        b.0.total_cmp(&a.0)
+            .then(b.1.cmp(&a.1))
+            .then(a.2.cmp(&b.2))
+            .then(a.3.cmp(&b.3))
+    });
+    Ok(order.into_iter().map(|v| v.4).collect())
+}
+pub(crate) fn build(
+    g: &RustGraph,
+    budget: &MemoryBudget,
+    reserve: impl Fn(usize) -> Option<MemoryPermit>,
+) -> T3Result<Option<Arc<GraphSnapshot>>> {
+    let _read = g.read_snapshot()?;
+    let max = budget.max_bytes().min(u32::MAX as usize);
+    let base = size_of::<GraphSnapshot>() + 2 * size_of::<usize>();
+    if base > max {
+        return Ok(None);
+    }
+    let stamp = ResidentStamp::load(g)?;
+    let status = g.status()?;
+    let minimum = base
+        + status.file_count as usize * 24
+        + status.symbol_count as usize * 68
+        + status.edge_count as usize * 36;
+    if minimum > max {
+        return Ok(None);
+    }
+    let Some(mut permit) = reserve(minimum) else {
+        return Ok(None);
+    };
+    let mut grow = |n: usize| {
+        n <= max - base && (n + base <= permit.bytes || permit.resize(n + base, &reserve))
+    };
+    let Some(csr) = csr::load(g, &mut grow)? else {
+        return Ok(None);
+    };
+    let mut bytes = base
+        + csr.bytes()
+        + stamp.meta.capacity()
+        + stamp.active_worktree_id.capacity()
+        + stamp.db_path.capacity()
+        + status.db_path.capacity()
+        + status.canonical_slug.capacity()
+        + status.worktree_id.capacity()
+        + status.indexed_head.capacity();
+    // BTreeMap does not expose node capacity. Charge a full node per language.
+    bytes += status
+        .languages
+        .keys()
+        .map(|k| k.capacity() + 512)
+        .sum::<usize>();
+    if bytes > max || !permit.resize(bytes, &reserve) {
+        return Ok(None);
+    }
+    let sk = g.project_skeleton(status.module_count as usize, status.symbol_count as usize)?;
+    let modules = sk.top_modules.into_boxed_slice();
+    let hub_symbols = sk.hub_symbols.into_boxed_slice();
+    let hub_positions = if status.symbol_count > 384 {
+        hub_positions(g)?
+    } else {
+        Box::default()
+    };
+    let bloat = g.bloat_signals()?;
+    let has_fts = has_table(&g.conn, "cg_symbols_fts")?;
+    let has_module_deps = has_table(&g.conn, "cg_module_deps")?;
+    let module_deps: Box<[(String, String, u32)]> = if has_module_deps {
+        let mut stmt = g
+            .conn
+            .prepare(
+                "SELECT src_module, dst_module, edge_count \
+                 FROM cg_module_deps WHERE worktree_id = ?1 \
+                 ORDER BY src_module ASC, dst_module ASC",
+            )
+            .map_err(sqlite_err)?;
+        let rows: Vec<(String, String, u32)> = stmt
+            .query_map([g.storage_wt().as_str()], |r| {
+                let count = u32::try_from(r.get::<_, i64>(2)?).unwrap_or(0);
+                Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?, count))
+            })
+            .map_err(sqlite_err)?
+            .collect::<rusqlite::Result<Vec<_>>>()
+            .map_err(sqlite_err)?;
+        rows.into_boxed_slice()
+    } else {
+        Box::default()
+    };
+    bytes += size_of_val(&*hub_positions);
+    bytes += size_of_val(&*modules)
+        + size_of_val(&*hub_symbols)
+        + size_of_val(&*module_deps)
+        + modules.iter().map(|m| m.module.capacity()).sum::<usize>()
+        + hub_symbols.iter().map(String::capacity).sum::<usize>()
+        + module_deps
+            .iter()
+            .map(|(s, d, _)| s.capacity() + d.capacity())
+            .sum::<usize>()
+        + bloat_bytes(&bloat);
+    if bytes > max || !permit.resize(bytes, &reserve) {
+        return Ok(None);
+    };
+    Ok(Some(Arc::new(GraphSnapshot {
+        csr,
+        modules,
+        hub_symbols,
+        hub_positions,
+        module_deps,
+        has_module_deps,
+        has_fts,
+        status,
+        bloat,
+        stamp,
+        _permit: permit,
+    })))
+}
+
+fn is_type(k: &str) -> bool {
+    matches!(k, "struct" | "class" | "enum" | "trait" | "interface")
+}
+fn owner(s: &str) -> Option<&str> {
+    s.rsplit_once("::")
+        .or_else(|| s.rsplit_once('.'))
+        .map(|p| p.0)
+}
+impl GraphSnapshot {
+    pub fn managed_bytes(&self) -> usize {
+        self._permit.bytes
+    }
+    pub fn status(&self) -> RustGraphStatus {
+        self.status.clone()
+    }
+    pub fn bloat_signals(&self) -> BloatReport {
+        self.bloat.clone()
+    }
+    pub fn detect_cycles(&self) -> Vec<ModuleCycle> {
+        self.bloat.module_cycles.clone()
+    }
+    pub(crate) fn symbols_in_file(&self, rel_path: &str) -> Vec<SymbolHit> {
+        let Some(path_str) = self.csr.find(rel_path) else {
+            return Vec::new();
+        };
+        let Some(nodes) = self.csr.by_file.get(&path_str) else {
+            return Vec::new();
+        };
+        let mut hits: Vec<SymbolHit> = nodes
+            .iter()
+            .filter_map(|&node| self.csr.hit(node))
+            .collect();
+        hits.sort_by(|a, b| {
+            a.line_start
+                .cmp(&b.line_start)
+                .then_with(|| a.qualified_name.cmp(&b.qualified_name))
+                .then_with(|| a.id.cmp(&b.id))
+        });
+        hits
+    }
+    pub(crate) fn file_lines(&self) -> BTreeMap<String, u32> {
+        self.csr
+            .files
+            .iter()
+            .map(|f| (self.csr.text(f.path_str).to_owned(), f.line_count))
+            .collect()
+    }
+    pub(crate) fn file_languages(&self) -> Vec<(String, String)> {
+        let mut files: Vec<(String, String)> = self
+            .csr
+            .files
+            .iter()
+            .map(|f| {
+                (
+                    self.csr.text(f.path_str).to_owned(),
+                    self.csr.text(f.lang_str).to_owned(),
+                )
+            })
+            .collect();
+        files.sort_by(|a, b| a.0.cmp(&b.0));
+        files
+    }
+    pub(crate) fn module_dependencies(&self) -> Vec<(String, String, u32)> {
+        self.module_deps.to_vec()
+    }
+    pub(crate) const fn has_module_deps_table(&self) -> bool {
+        self.has_module_deps
+    }
+    pub(crate) fn exported_symbols_by_module(&self) -> BTreeMap<String, BTreeSet<String>> {
+        let mut by_module: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
+        for idx in 0..self.csr.symbols.len() {
+            let Ok(node) = u32::try_from(idx) else {
+                break;
+            };
+            let Some(hit) = self.csr.hit(node) else {
+                continue;
+            };
+            if hit.is_exported {
+                let bucket = module_bucket_for_path(&hit.rel_path);
+                by_module
+                    .entry(bucket)
+                    .or_default()
+                    .insert(hit.qualified_name);
+            }
+        }
+        by_module
+    }
+    pub fn project_skeleton(&self, max_modules: usize, max_hubs: usize) -> ProjectSkeleton {
+        ProjectSkeleton {
+            total_files: self.status.file_count,
+            total_symbols: self.status.symbol_count,
+            total_edges: self.status.edge_count,
+            cycle_count: self.status.cycle_count,
+            top_modules: self.modules.iter().take(max_modules).cloned().collect(),
+            hub_symbols: self
+                .hub_symbols
+                .iter()
+                .enumerate()
+                .filter(|(i, _)| {
+                    self.hub_positions
+                        .get(*i)
+                        .is_none_or(|&p| p as usize <= max_hubs.saturating_mul(16).max(384))
+                })
+                .take(max_hubs)
+                .map(|(_, s)| s.clone())
+                .collect(),
+        }
+    }
+    pub fn callers(&self, target: &str, depth: usize, limit: usize) -> Vec<EdgeHit> {
+        self.traverse(target.trim(), depth, limit, true, None)
+    }
+    pub fn callees(&self, target: &str, depth: usize, limit: usize) -> Vec<EdgeHit> {
+        self.traverse(target.trim(), depth, limit, false, None)
+    }
+    pub fn impact(&self, target: &str, depth: usize) -> ImpactReport {
+        let target = target.trim();
+        let seeds = self.csr.seeds(target);
+        let matched_symbols: Vec<_> = seeds.iter().filter_map(|&n| self.csr.hit(n)).collect();
+        let affected_symbols = self.traverse(target, depth, 80, true, Some(&seeds));
+        let files: BTreeSet<_> = matched_symbols
+            .iter()
+            .map(|s| s.rel_path.clone())
+            .chain(affected_symbols.iter().map(|e| e.src_rel_path.clone()))
+            .filter(|p| !p.is_empty())
+            .collect();
+        let modules: BTreeSet<_> = files.iter().map(|p| module_bucket_for_path(p)).collect();
+        let risk = if files.len() >= 8 || modules.len() >= 4 || affected_symbols.len() >= 20 {
+            "high"
+        } else if files.len() >= 3 || modules.len() >= 2 || affected_symbols.len() >= 6 {
+            "medium"
+        } else {
+            "low"
+        };
+        ImpactReport {
+            target: target.to_owned(),
+            max_depth: depth.clamp(1, 4) as u32,
+            risk_level: risk.to_owned(),
+            matched_symbols,
+            affected_symbols,
+            affected_files: files.into_iter().collect(),
+            affected_modules: modules.into_iter().collect(),
+        }
+    }
+    pub(crate) fn impact_bounded(
+        &self,
+        target: &str,
+        depth: usize,
+        max_edges: usize,
+    ) -> (ImpactReport, bool) {
+        let target = target.trim();
+        let seeds = self.csr.seeds(target);
+        let matched_symbols: Vec<_> = seeds.iter().filter_map(|&n| self.csr.hit(n)).collect();
+        let probe_limit = max_edges.saturating_add(1);
+        let (mut affected_symbols, mut traversal_capped) =
+            self.traverse_with_limit(target, depth, probe_limit, probe_limit, true, Some(&seeds));
+        if affected_symbols.len() > max_edges {
+            traversal_capped = true;
+            affected_symbols.truncate(max_edges);
+        }
+        let files: BTreeSet<_> = matched_symbols
+            .iter()
+            .map(|s| s.rel_path.clone())
+            .chain(affected_symbols.iter().map(|e| e.src_rel_path.clone()))
+            .filter(|p| !p.is_empty())
+            .collect();
+        let modules: BTreeSet<_> = files.iter().map(|p| module_bucket_for_path(p)).collect();
+        let risk = if files.len() >= 8 || modules.len() >= 4 || affected_symbols.len() >= 20 {
+            "high"
+        } else if files.len() >= 3 || modules.len() >= 2 || affected_symbols.len() >= 6 {
+            "medium"
+        } else {
+            "low"
+        };
+        (
+            ImpactReport {
+                target: target.to_owned(),
+                max_depth: depth.clamp(1, 4) as u32,
+                risk_level: risk.to_owned(),
+                matched_symbols,
+                affected_symbols,
+                affected_files: files.into_iter().collect(),
+                affected_modules: modules.into_iter().collect(),
+            },
+            traversal_capped,
+        )
+    }
+    fn traverse(
+        &self,
+        target: &str,
+        depth: usize,
+        limit: usize,
+        incoming: bool,
+        impact: Option<&[u32]>,
+    ) -> Vec<EdgeHit> {
+        self.traverse_with_limit(target, depth, limit.clamp(1, 100), 100, incoming, impact)
+            .0
+    }
+    fn traverse_with_limit(
+        &self,
+        target: &str,
+        depth: usize,
+        limit: usize,
+        step_limit: usize,
+        incoming: bool,
+        impact: Option<&[u32]>,
+    ) -> (Vec<EdgeHit>, bool) {
+        let mut results = Vec::new();
+        let mut truncated = false;
+        if target.is_empty() {
+            return (results, false);
+        }
+        let c = &self.csr;
+        let limit = limit.max(1);
+        let depth = depth.clamp(1, 4);
+        let resolved;
+        let seeds = if let Some(s) = impact {
+            s
+        } else {
+            resolved = c.seeds(target);
+            &resolved
+        };
+        let mut queue = VecDeque::new();
+        let mut visited = HashSet::new();
+        let mut seen = HashSet::new();
+        let mut covered = HashSet::new();
+        for &n in seeds {
+            queue.push_back((n, 0));
+            visited.insert(n);
+            if let Some(s) = c.symbols.get(n as usize)
+                && is_type(c.text(s.kind_str))
+            {
+                covered.insert((s.file, c.text(s.qname_str)));
+            }
+        }
+        if seeds.is_empty() && incoming {
+            queue.push_back((NONE, 0));
+        }
+        while let Some((n, d)) = queue.pop_front() {
+            if results.len() >= limit {
+                truncated = true;
+                break;
+            }
+            if d >= depth {
+                break;
+            }
+            if impact.is_some()
+                && d == 0
+                && visited.len() < 200
+                && let Some(s) = c.symbols.get(n as usize)
+                && is_type(c.text(s.kind_str))
+                && let Some(f) = c.files.get(s.file as usize)
+                && let Some(list) = c.by_file.get(&f.path_str)
+            {
+                let mut members: Vec<_> = list
+                    .iter()
+                    .filter_map(|&id| {
+                        let m = c.symbols.get(id as usize)?;
+                        (matches!(c.text(m.kind_str), "function" | "method")
+                            && owner(c.text(m.qname_str)) == Some(c.text(s.qname_str)))
+                        .then_some((m.line_start, id))
+                    })
+                    .collect();
+                members.sort_by_key(|m| m.0);
+                for (_, id) in members.into_iter().take(80) {
+                    if visited.insert(id) {
+                        queue.push_front((id, d));
+                    }
+                }
+            }
+            let step_edges = if step_limit == 100 && impact.is_none() {
+                c.step(n, target, incoming)
+            } else {
+                let (edges, step_truncated) = c.step_limited(n, target, incoming, step_limit);
+                truncated |= step_truncated;
+                edges
+            };
+            for (id, reference) in step_edges {
+                let Some(e) = c.edges.get(id as usize) else {
+                    continue;
+                };
+                let src = c.symbols.get(e.src_node as usize);
+                let Some(file) = c.files.get(e.src_file as usize) else {
+                    continue;
+                };
+                let name = c.text(src.map_or(file.path_str, |s| s.qname_str));
+                let kind = if reference { "references" } else { e.kind() };
+                if impact.is_some() {
+                    if name == c.text(file.path_str)
+                        || (d > 0
+                            && !matches!(
+                                kind,
+                                "calls"
+                                    | "extends"
+                                    | "implements"
+                                    | "rpc_dispatch"
+                                    | "route_handler"
+                            ))
+                    {
+                        continue;
+                    }
+                    if matches!(kind, "extends" | "implements") {
+                        covered.insert((e.src_file, name));
+                    } else if kind == "calls"
+                        && owner(name).is_some_and(|o| covered.contains(&(e.src_file, o)))
+                    {
+                        continue;
+                    }
+                }
+                let dst_name = if kind == "calls" {
+                    e.dst_qname_str
+                } else {
+                    e.dst_name_str
+                };
+                let src_id = src
+                    .map(|s| s.id_str)
+                    .or_else(|| c.anchors.get(&e.src_file).copied())
+                    .unwrap_or(NONE);
+                if !seen.insert((src_id, e.dst_node_or_none, dst_name, kind, e.line)) {
+                    continue;
+                }
+                let next = if incoming {
+                    e.src_node
+                } else {
+                    e.dst_node_or_none
+                };
+                if next != NONE && visited.insert(next) {
+                    queue.push_back((next, d + 1));
+                }
+                results.push(EdgeHit {
+                    depth: (d + 1) as u32,
+                    edge_kind: kind.into(),
+                    src_symbol_id: c.text(src_id).into(),
+                    src_name: name.into(),
+                    src_rel_path: c.text(file.path_str).into(),
+                    dst_name: c.text(dst_name).into(),
+                    dst_symbol_id: c
+                        .symbols
+                        .get(e.dst_node_or_none as usize)
+                        .map(|s| c.text(s.id_str).into()),
+                    dst_rel_path: (e.dst_rel_str != NONE).then(|| c.text(e.dst_rel_str).into()),
+                    line: e.line,
+                    confidence: f64::from(e.conf_x1000) / 1000.,
+                });
+                if results.len() >= limit {
+                    truncated = true;
+                    break;
+                }
+            }
+        }
+        (results, truncated)
+    }
+}
+
+impl Csr {
+    fn seeds(&self, target: &str) -> Vec<u32> {
+        self.seeds_limited(target, 24)
+    }
+    pub(super) fn seeds_limited(&self, target: &str, limit: usize) -> Vec<u32> {
+        let Some(id) = self.find(target) else {
+            return Vec::new();
+        };
+        let lower = target.to_ascii_lowercase();
+        let mut out = Vec::new();
+        if let Ok(i) = self
+            .by_id
+            .binary_search_by_key(&id, |&n| self.symbols[n as usize].id_str)
+        {
+            out.push(self.by_id[i]);
+        }
+        for list in [
+            self.by_name_lower.get(lower.as_str()),
+            self.by_qname_lower.get(lower.as_str()),
+            self.by_file.get(&id),
+        ]
+        .into_iter()
+        .flatten()
+        {
+            out.extend(list.iter().copied().filter(|&n| {
+                let s = &self.symbols[n as usize];
+                s.name_str == id || s.qname_str == id || self.files[s.file as usize].path_str == id
+            }));
+        }
+        out.sort_unstable_by_key(|&n| {
+            let s = &self.symbols[n as usize];
+            let k = self.text(s.kind_str);
+            (
+                s.id_str != id,
+                !(is_type(k) || matches!(k, "table" | "view")),
+                self.text(s.id_str),
+            )
+        });
+        out.dedup();
+        out.truncate(limit);
+        out
+    }
+    pub(super) fn lexical_incoming(
+        &self,
+        n: u32,
+        s: &csr::SymbolRecord,
+    ) -> impl Iterator<Item = u32> + '_ {
+        let names = [
+            Some(s.name_str),
+            (s.name_str != s.qname_str).then_some(s.qname_str),
+        ];
+        names
+            .into_iter()
+            .flatten()
+            .filter_map(|id| self.unresolved_by_dst_name.get(&id))
+            .flatten()
+            .copied()
+            .filter(move |&i| self.compatible(&self.edges[i as usize], n))
+    }
+    fn compatible(&self, e: &EdgeRecord, node: u32) -> bool {
+        let Some(s) = self.symbols.get(node as usize) else {
+            return false;
+        };
+        let file = &self.files[s.file as usize];
+        let source = &self.files[e.src_file as usize];
+        let unqualified = self.text(e.dst_qual_str).is_empty();
+        if unqualified && file.flags & 1 != 0 && source.flags & 1 == 0 {
+            return false;
+        }
+        if !crate::query::method_compatible(
+            LangFamily::from_storage(self.text(source.lang_str)),
+            e.kind_bits & csr::METHOD_SCOPE != 0,
+            e.kind_bits & csr::METHOD_GENERIC_SCOPE != 0,
+            e.src_file == s.file,
+            self.text(s.kind_str) == "method",
+            s.flags & 1 != 0,
+        ) {
+            return false;
+        }
+        let qual = if unqualified {
+            e.dst_name_str
+        } else {
+            if e.dst_name_str != s.qname_str {
+                return false;
+            }
+            e.dst_qual_str
+        };
+        if e.kind() == "calls"
+            && self
+                .imports
+                .get(&(e.src_file, qual))
+                .is_some_and(|&path| path != file.path_str)
+        {
+            return false;
+        }
+        let lang = self.text(file.lang_str);
+        let src = self.text(self.files[e.src_file as usize].lang_str);
+        matches!(e.kind(), "rpc_dispatch" | "route_handler")
+            || (e.kind() == "sql_table" && lang == "sql")
+            || src == lang
+            || (LangFamily::from_storage(lang) != LangFamily::Other
+                && LangFamily::from_storage(lang) == LangFamily::from_storage(src))
+    }
+    fn step(&self, n: u32, target: &str, incoming: bool) -> Vec<(u32, bool)> {
+        self.step_limited(n, target, incoming, 100).0
+    }
+    fn step_limited(
+        &self,
+        n: u32,
+        target: &str,
+        incoming: bool,
+        step_limit: usize,
+    ) -> (Vec<(u32, bool)>, bool) {
+        // Record the raw probe size before traversal filters or deduplicates edges.
+        let finish = |out: Vec<_>| {
+            let truncated = out.len() >= step_limit;
+            (out, truncated)
+        };
+        if incoming {
+            let Some(s) = self.symbols.get(n as usize) else {
+                let out = self
+                    .find(target)
+                    .filter(|id| self.hidden.binary_search(id).is_err())
+                    .and_then(|id| self.by_destination.get(&id))
+                    .into_iter()
+                    .flatten()
+                    .take(step_limit)
+                    .map(|&id| (id, false))
+                    .collect();
+                return finish(out);
+            };
+            let unresolved = self.lexical_incoming(n, s);
+            let out = self
+                .incoming(n)
+                .chain(unresolved)
+                .take(step_limit)
+                .map(|i| (i, false))
+                .collect();
+            return finish(out);
+        }
+        let mut out = Vec::new();
+        let mut spelling = HashMap::new();
+        for i in self.adjacency(n, false) {
+            let e = &self.edges[i];
+            if matches!(e.kind(), "imports" | "type_ref") || e.kind_bits & EXTERNAL != 0 {
+                continue;
+            }
+            if e.kind() == "calls" && e.dst_node_or_none != NONE && e.kind_bits & REBOUND == 0 {
+                spelling
+                    .entry(e.dst_node_or_none)
+                    .and_modify(|v| {
+                        if *v != e.dst_name_str {
+                            *v = NONE
+                        }
+                    })
+                    .or_insert(e.dst_name_str);
+            }
+            out.push((i as u32, false));
+            if out.len() >= step_limit {
+                break;
+            }
+        }
+        for i in 0..out.len() {
+            let id = out[i].0;
+            let e = &self.edges[id as usize];
+            if e.kind() == "calls"
+                && spelling.get(&e.dst_node_or_none) == Some(&NONE)
+                && e.dst_name_str != e.dst_qname_str
+            {
+                out.push((id, true));
+            }
+        }
+        finish(out)
+    }
+}
+
+impl Csr {
+    fn prefix(&self, prefix: &str) -> impl Iterator<Item = u32> {
+        let first = self.dictionary.partition_point(|&i| self.text(i) < prefix);
+        self.dictionary
+            .iter()
+            .skip(first)
+            .copied()
+            .take_while(move |&i| self.text(i).starts_with(prefix))
+    }
+    // Legacy FTS5 counted two unindexed columns before the weighted text fields.
+    fn fts(
+        &self,
+        query: &str,
+        exact: bool,
+        symbol: bool,
+        accept: impl Fn(u32) -> bool,
+    ) -> Vec<(u32, f64)> {
+        let terms: Vec<_> = lexemes(query)
+            .filter(|s| s.len() >= 2)
+            .map(str::to_lowercase)
+            .collect();
+        let mut ranks = HashMap::<u32, (usize, f64)>::new();
+        for term in &terms {
+            let mut candidates = HashSet::new();
+            for id in self.prefix(term) {
+                if let Some(list) = self.postings.get(&id) {
+                    candidates.extend(list.iter().copied());
+                }
+            }
+            let (name, qname, path, sig) = if self.fts_external {
+                (8., 6., 2., 1.5)
+            } else {
+                (2., 1.5, 1., 1.)
+            };
+            let mut weighted = Vec::new();
+            for n in candidates {
+                let s = &self.symbols[n as usize];
+                let f = &self.files[s.file as usize];
+                let mut freq = 0.;
+                for (field, w) in [
+                    (s.name_str, name),
+                    (s.qname_str, qname),
+                    (f.path_str, if symbol { 0. } else { path }),
+                    (s.sig_str, if exact { 0. } else { sig }),
+                ] {
+                    if w > 0. {
+                        freq += w * lexemes(self.text(field))
+                            .filter(|word| word.to_lowercase().starts_with(term))
+                            .count() as f64;
+                    }
+                }
+                if freq > 0. {
+                    weighted.push((n, freq));
+                }
+            }
+            let field = if exact {
+                0
+            } else if symbol {
+                1
+            } else {
+                2
+            };
+            let extra = self
+                .prefix(term)
+                .next()
+                .and_then(|id| self.extra_df.get(&(id, term.len())))
+                .map_or(0, |counts| counts[field]);
+            let df = weighted.len() as f64 + f64::from(extra);
+            let idf = (((self.corpus_size as f64 - df + 0.5) / (df + 0.5)).ln()).max(1e-6);
+            for (n, freq) in weighted {
+                if !accept(n) {
+                    continue;
+                }
+                let norm = self.doc_lengths[n as usize] as f64 / self.avg_length;
+                let rank = ranks.entry(n).or_default();
+                rank.0 += 1;
+                rank.1 += idf * freq * 2.2 / (freq + 1.2 * (0.25 + 0.75 * norm));
+            }
+        }
+        let mut out: Vec<_> = ranks
+            .into_iter()
+            .filter_map(|(n, (count, score))| {
+                (!query.contains('.') || count == terms.len()).then_some((n, score))
+            })
+            .collect();
+        out.sort_unstable_by(|a, b| b.1.total_cmp(&a.1).then(a.0.cmp(&b.0)));
+        out
+    }
+}
+
+impl GraphSnapshot {
+    pub fn search(
+        &self,
+        query: &str,
+        lang: Option<&str>,
+        kind: Option<&str>,
+        limit: usize,
+    ) -> Vec<SymbolHit> {
+        let q = query.trim();
+        if q.is_empty() {
+            return Vec::new();
+        }
+        let c = &self.csr;
+        let limit = limit.clamp(1, 50);
+        let norm = |v: Option<&str>| {
+            v.map(str::trim)
+                .filter(|t| !t.is_empty())
+                .map(str::to_ascii_lowercase)
+        };
+        let lang = crate::query::normalize_language(lang);
+        let kind = norm(kind);
+        let accept = |n: u32| {
+            c.symbols.get(n as usize).is_some_and(|s| {
+                kind.as_ref().is_none_or(|k| c.text(s.kind_str) == k)
+                    && lang
+                        .as_ref()
+                        .is_none_or(|l| c.text(c.files[s.file as usize].lang_str) == l)
+            })
+        };
+        let lower = q.to_ascii_lowercase();
+        let mut scores = HashMap::<u32, f64>::new();
+        for map in [&c.by_name_lower, &c.by_qname_lower] {
+            if let Some(ids) = map.get(lower.as_str()) {
+                for &n in ids.iter() {
+                    let s = &c.symbols[n as usize];
+                    if accept(n) && (c.text(s.name_str) == q || c.text(s.qname_str) == q) {
+                        scores.insert(n, 100.);
+                    }
+                    if scores.len() >= 60 {
+                        break;
+                    }
+                }
+            }
+        }
+        for id in c.prefix(&lower) {
+            if scores.len() >= 60 {
+                break;
+            }
+            if let Some(ids) = c.by_name_lower.get(c.text(id)) {
+                for &n in ids.iter() {
+                    if accept(n) {
+                        scores.entry(n).or_insert(50.);
+                    }
+                    if scores.len() >= 60 {
+                        break;
+                    }
+                }
+            }
+        }
+        if let Some(list) = c.find(q).and_then(|id| c.by_destination.get(&id)) {
+            for e in list
+                .iter()
+                .map(|&i| &c.edges[i as usize])
+                .filter(|e| matches!(e.kind(), "route_handler" | "sql_table") && accept(e.src_node))
+                .take(50)
+            {
+                scores
+                    .entry(e.src_node)
+                    .or_insert(if e.kind() == "route_handler" {
+                        100.
+                    } else {
+                        35.
+                    });
+            }
+        }
+        let whitespace = q.contains(char::is_whitespace);
+        let exact = !whitespace && scores.values().any(|&x| x == 100.);
+        if exact {
+            let mut family: HashSet<_> = scores
+                .iter()
+                .filter_map(|(&n, &v)| (v == 100.).then_some(n))
+                .collect();
+            let mut queue: VecDeque<_> = family.iter().copied().collect();
+            while let Some(n) = queue.pop_front() {
+                if let Some(list) = c.heritage_children.get(&n) {
+                    for &child in list.iter() {
+                        if family.len() >= 512 {
+                            break;
+                        }
+                        if family.insert(child) {
+                            queue.push_back(child);
+                        }
+                    }
+                }
+            }
+            let mut extra: Vec<_> = family
+                .into_iter()
+                .filter(|&n| accept(n) && is_type(c.text(c.symbols[n as usize].kind_str)))
+                .collect();
+            extra.sort_unstable_by_key(|&n| c.text(c.symbols[n as usize].id_str));
+            for n in extra.into_iter().take(100) {
+                scores.entry(n).or_insert(65.);
+            }
+        }
+        let full = exact && scores.len() >= limit;
+        let symbol = exact || (q.contains('.') && !whitespace);
+        for (i, (n, rank)) in c
+            .fts(q, exact, symbol, accept)
+            .into_iter()
+            .take((limit * 4).max(30))
+            .enumerate()
+        {
+            let v = scores.entry(n).or_default();
+            let boost = 30. / (1 + i) as f64 + rank.clamp(0., 20.);
+            *v += if !c.tokens {
+                boost
+            } else if *v >= 50. {
+                boost.min(49.)
+            } else {
+                boost * 0.75
+            };
+        }
+        if c.tokens && !full {
+            let split = split_identifier_tokens(q);
+            let terms: Vec<_> = split.split_whitespace().collect();
+            let component = scores.is_empty() && terms.len() == 1 && split == q && q.len() > 1;
+            if component
+                || terms.len() > 1
+                || (terms.len() == 1
+                    && split != q
+                    && q.chars().count() > 1
+                    && q.chars().filter(|c| c.is_alphanumeric()).count() == split.chars().count())
+            {
+                let mut lists: Vec<_> = terms
+                    .iter()
+                    .map(|&t| c.by_token.get(t).map_or(&[][..], |v| &**v))
+                    .collect();
+                lists.sort_by_key(|v| v.len());
+                for all in [true, false] {
+                    if !all && (terms.len() < 2 || !whitespace || scores.len() >= limit) {
+                        break;
+                    }
+                    let mut matches = Vec::new();
+                    let mut seen = HashSet::new();
+                    for &n in lists
+                        .iter()
+                        .take(if all { 1 } else { lists.len() })
+                        .flat_map(|v| v.iter())
+                    {
+                        if !accept(n)
+                            || !seen.insert(n)
+                            || (all && !lists.iter().all(|v| v.binary_search(&n).is_ok()))
+                        {
+                            continue;
+                        }
+                        let s = &c.symbols[n as usize];
+                        let f = &c.files[s.file as usize];
+                        if component
+                            && !matches!(
+                                c.text(f.lang_str),
+                                "shell"
+                                    | "swift"
+                                    | "c"
+                                    | "cpp"
+                                    | "powershell"
+                                    | "java"
+                                    | "kotlin"
+                                    | "objc"
+                                    | "zig"
+                            )
+                        {
+                            continue;
+                        }
+                        let names = split_identifier_tokens(&format!(
+                            "{} {}",
+                            c.text(s.name_str),
+                            c.text(s.qname_str)
+                        ));
+                        let count = terms
+                            .iter()
+                            .filter(|&&t| names.split_whitespace().any(|x| x == t))
+                            .count();
+                        if symbol && ((all && count != terms.len()) || count == 0) {
+                            continue;
+                        }
+                        matches.push((n, count, names.split_whitespace().count()));
+                    }
+                    matches.sort_by_key(|&(n, count, len)| (std::cmp::Reverse(count), len, n));
+                    for (i, (n, _, _)) in matches.into_iter().take(limit).enumerate() {
+                        let v = scores.entry(n).or_default();
+                        *v = v.max(if all { 40. } else { 10. } + 9. / (1 + i) as f64);
+                    }
+                }
+            }
+        }
+        let mut ranked: Vec<_> = scores.into_iter().collect();
+        ranked.sort_unstable_by(|a, b| {
+            b.1.total_cmp(&a.1).then_with(|| {
+                c.text(c.symbols[a.0 as usize].id_str)
+                    .cmp(c.text(c.symbols[b.0 as usize].id_str))
+            })
+        });
+        ranked
+            .into_iter()
+            .take(limit)
+            .filter_map(|(n, v)| {
+                let mut h = c.hit(n)?;
+                h.score = Some((v * 100.).round() / 100.);
+                Some(h)
+            })
+            .collect()
+    }
+}
+
+impl GraphSnapshot {
+    pub(crate) fn neighbors(
+        &self,
+        ids: &[String],
+        incoming: bool,
+        limit: usize,
+    ) -> HashMap<String, Vec<EdgeHit>> {
+        let c = &self.csr;
+        let mut out = crate::context::bfs::Neighbors::default();
+        for id in ids {
+            let Some(key) = c.find(id) else { continue };
+            let Ok(pos) = c
+                .by_id
+                .binary_search_by_key(&key, |&n| c.symbols[n as usize].id_str)
+            else {
+                continue;
+            };
+            let node = c.by_id[pos];
+            let mut add = |i: usize| {
+                let e = &c.edges[i];
+                let Some(src) = c.symbols.get(e.src_node as usize) else {
+                    return;
+                };
+                let dst = c.symbols.get(e.dst_node_or_none as usize);
+                let next = if incoming {
+                    src
+                } else if let Some(dst) = dst {
+                    dst
+                } else {
+                    return;
+                };
+                let string = |k| c.text(k).to_owned();
+                let hit = EdgeHit {
+                    depth: 1,
+                    edge_kind: e.kind().into(),
+                    src_symbol_id: string(src.id_str),
+                    src_name: string(src.qname_str),
+                    src_rel_path: string(c.files[src.file as usize].path_str),
+                    dst_name: string(if e.kind() == "calls" {
+                        e.dst_qname_str
+                    } else {
+                        e.dst_name_str
+                    }),
+                    dst_symbol_id: dst.map(|s| string(s.id_str)),
+                    dst_rel_path: dst.map(|s| string(c.files[s.file as usize].path_str)),
+                    line: e.line,
+                    confidence: f64::from(e.conf_x1000) / 1000.,
+                };
+                out.add(id, c.text(next.id_str), hit, limit);
+            };
+            if incoming {
+                for i in c.incoming(node) {
+                    add(i as usize);
+                }
+                let s = &c.symbols[node as usize];
+                for key in [
+                    Some(s.name_str),
+                    (s.qname_str != s.name_str).then_some(s.qname_str),
+                ]
+                .into_iter()
+                .flatten()
+                {
+                    for &i in c.unresolved_by_dst_name.get(&key).into_iter().flatten() {
+                        if c.compatible(&c.edges[i as usize], node) {
+                            add(i as usize);
+                        }
+                    }
+                }
+            } else {
+                for i in c.adjacency(node, false) {
+                    if !matches!(c.edges[i].kind(), "imports" | "type_ref") {
+                        add(i);
+                    }
+                }
+            }
+        }
+        out.finish()
+    }
+}

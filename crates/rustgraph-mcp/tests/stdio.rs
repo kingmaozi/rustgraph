@@ -1,0 +1,423 @@
+use serde_json::{Value, json};
+use std::{
+    fs,
+    io::{BufRead, BufReader, Write},
+    path::{Path, PathBuf},
+    process::{Child, ChildStdout, Command, Stdio},
+    time::SystemTime,
+};
+use t3_core::{VerifiedProjectIdentity, sha256_hex};
+type Result<T = ()> = std::result::Result<T, Box<dyn std::error::Error>>;
+struct Fixture {
+    dir: PathBuf,
+    root: PathBuf,
+    data: PathBuf,
+}
+impl Drop for Fixture {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.dir);
+    }
+}
+impl Fixture {
+    fn new(label: &str) -> Result<Self> {
+        let dir = std::env::temp_dir().join(format!("rg-stdio-{label}-{}", std::process::id()));
+        fs::create_dir(&dir)?;
+        let f = Self {
+            root: dir.join("root"),
+            data: dir.join("data"),
+            dir,
+        };
+        fs::create_dir(&f.root)?;
+        let git = |args: &[&str]| -> Result {
+            let mut cmd = Command::new("git");
+            for (k, _) in std::env::vars_os() {
+                if k.as_encoded_bytes().starts_with(b"GIT_") {
+                    cmd.env_remove(k);
+                }
+            }
+            assert!(cmd.current_dir(&f.root).args(args).status()?.success());
+            Ok(())
+        };
+        git(&["init", "-q"])?;
+        fs::write(f.root.join("lib.rs"), "pub fn leaf() {}\n")?;
+        git(&["add", "lib.rs"])?;
+        fs::write(
+            f.root.join("lib.rs"),
+            "pub fn leaf() {}\npub fn caller() { leaf(); }\n",
+        )?;
+        Ok(f)
+    }
+    fn cmd(&self, args: &[&str]) -> Command {
+        let mut cmd = Command::new(env!("CARGO_BIN_EXE_rustgraph"));
+        cmd.arg("--root")
+            .arg(&self.root)
+            .args(args)
+            .arg("--data-dir")
+            .arg(&self.data);
+        cmd
+    }
+    fn cli(&self, args: &[&str]) -> Result<String> {
+        let out = self.cmd(args).output()?;
+        assert!(
+            out.status.success(),
+            "{args:?}: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        assert!(!out.stdout.is_empty());
+        Ok(String::from_utf8(out.stdout)?)
+    }
+    fn state(&self) -> Result<(SystemTime, u64, String)> {
+        let dir = t3_rustgraph::rustgraph_dir_for(
+            &self.data,
+            &VerifiedProjectIdentity::bind(&self.root)?,
+        );
+        let db = dir.join("graph.sqlite");
+        for ext in ["wal", "shm", "journal"] {
+            assert!(!dir.join(format!("graph.sqlite-{ext}")).exists());
+        }
+        let meta = fs::metadata(&db)?;
+        Ok((meta.modified()?, meta.len(), sha256_hex(&fs::read(db)?)))
+    }
+}
+struct Client(Child, BufReader<ChildStdout>);
+impl Client {
+    fn new(f: &Fixture, readonly: bool) -> Result<Self> {
+        let mut c = f
+            .cmd(if readonly {
+                &["mcp", "--readonly"]
+            } else {
+                &["mcp"]
+            })
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .spawn()?;
+        let stdout = c.stdout.take().ok_or("stdout")?;
+        Ok(Self(c, BufReader::new(stdout)))
+    }
+    fn send(&mut self, line: &str) -> Result {
+        writeln!(self.0.stdin.as_mut().ok_or("stdin")?, "{line}")?;
+        Ok(())
+    }
+    fn read(&mut self) -> Result<Value> {
+        let mut s = String::new();
+        self.1.read_line(&mut s)?;
+        Ok(serde_json::from_str(&s)?)
+    }
+    fn request(&mut self, method: &str, params: Value) -> Result<Value> {
+        self.send(&json!({"jsonrpc":"2.0","method":method,"params":params,"id":7}).to_string())?;
+        let v = self.read()?;
+        assert_eq!(v["id"], 7);
+        Ok(v)
+    }
+    fn tool(&mut self, name: &str, args: Value) -> Result<Value> {
+        self.request(
+            "tools/call",
+            json!({"name":format!("rustgraph_{name}"),"arguments":args}),
+        )
+    }
+    fn call(&mut self, name: &str, args: Value) -> Result<String> {
+        let v = self.tool(name, args)?;
+        assert_eq!(v["result"]["isError"], false, "{name}: {v}");
+        let text = v["result"]["content"][0]["text"]
+            .as_str()
+            .ok_or("no text")?;
+        assert!(!text.is_empty());
+        Ok(text.into())
+    }
+    fn finish(mut self) -> Result {
+        drop(self.0.stdin.take());
+        assert!(self.0.wait()?.success());
+        Ok(())
+    }
+}
+#[test]
+fn session() -> Result {
+    let f = Fixture::new("all")?;
+    let mut c = Client::new(&f, false)?;
+    c.send("")?;
+    c.send("  \t\r")?;
+    assert_eq!(
+        c.request("initialize", json!({}))?["result"]["serverInfo"]["name"],
+        "rustgraph"
+    );
+    c.send(r#"{"jsonrpc":"2.0","method":"notifications/initialized"}"#)?;
+    assert_eq!(c.request("ping", json!({}))?["result"], json!({}));
+    let list = c.request("tools/list", json!({}))?;
+    let names = list["result"]["tools"]
+        .as_array()
+        .ok_or("tools")?
+        .iter()
+        .map(|v| v["name"].as_str())
+        .collect::<Vec<_>>();
+    assert_eq!(
+        names,
+        [
+            "status",
+            "skeleton",
+            "search",
+            "callers",
+            "callees",
+            "impact",
+            "blast_siblings",
+            "context_pack",
+            "read_evidence",
+            "review_brief",
+            "cochange_peers",
+            "select_tests"
+        ]
+        .map(|n| format!("rustgraph_{n}"))
+        .iter()
+        .map(|n| Some(n.as_str()))
+        .collect::<Vec<_>>()
+    );
+    for (msg, code) in [("{", -32700), ("{}", -32600)] {
+        c.send(msg)?;
+        assert_eq!(c.read()?["error"]["code"], code);
+    }
+    assert_eq!(c.request("unknown", json!({}))?["error"]["code"], -32601);
+    assert_eq!(c.tool("search", json!({}))?["error"]["code"], -32602);
+    assert!(!f.data.exists());
+    for (name, a) in [
+        ("status", json!({})),
+        ("skeleton", json!({})),
+        ("search", json!({"query":"leaf"})),
+        ("callers", json!({"symbol":"leaf"})),
+        ("callees", json!({"symbol":"caller"})),
+        ("impact", json!({"symbol":"leaf"})),
+        ("blast_siblings", json!({"targets":["leaf"]})),
+        ("context_pack", json!({"symbols":["leaf"]})),
+        ("review_brief", json!({})),
+        ("cochange_peers", json!({"paths":["lib.rs"]})),
+        ("select_tests", json!({"changed_files":["lib.rs"]})),
+    ] {
+        let s = c.call(name, a)?;
+        if matches!(name, "callers" | "callees" | "search") {
+            assert!(s.contains("leaf"), "{name}: {s}");
+        }
+        if matches!(name, "review_brief" | "context_pack") {
+            assert!(s.contains("lib.rs"), "{s}");
+        }
+    }
+    let pack: Value = serde_json::from_str(
+        &c.call("context_pack", json!({"symbols":["leaf"],"format":"json"}))?,
+    )?;
+    assert!(
+        pack["evidenceRefs"]
+            .as_array()
+            .is_some_and(|a| !a.is_empty()),
+        "{pack}"
+    );
+    assert!(
+        c.call("read_evidence", json!({"refs":pack["evidenceRefs"]}))?
+            .contains("pub fn leaf")
+    );
+    fs::write(f.root.join("lib.rs"), "pub fn fresh_symbol() {}\n")?;
+    f.cli(&["index"])?;
+    assert!(
+        c.call("search", json!({"query":"fresh_symbol"}))?
+            .contains("fresh_symbol")
+    );
+    c.finish()
+}
+#[test]
+fn cli_and_readonly() -> Result {
+    let f = Fixture::new("cli")?;
+    let hook = ["hook", "--prompt", "leaf"];
+    assert_eq!(
+        serde_json::from_str::<Value>(&f.cli(&hook)?)?,
+        json!({"available":false,"stale":false,"hits":[],"skeleton":null})
+    );
+    let mut c = Client::new(&f, true)?;
+    assert_eq!(c.tool("status", json!({}))?["result"]["isError"], true);
+    c.finish()?;
+    assert!(!Path::new(&f.data).exists());
+    f.cli(&["index"])?;
+    let before = f.state()?;
+    assert_eq!(
+        serde_json::from_str::<Value>(&f.cli(&hook)?)?["available"],
+        true
+    );
+    let mut c = Client::new(&f, true)?;
+    assert!(c.call("search", json!({"query":"leaf"}))?.contains("leaf"));
+    assert_eq!(
+        c.tool("status", json!({"sync":true}))?["result"]["isError"],
+        true
+    );
+    c.finish()?;
+    assert_eq!(before, f.state()?);
+    for args in [
+        &["status"][..],
+        &["search", "leaf"],
+        &["callers", "leaf"],
+        &["callees", "caller"],
+        &["impact", "leaf"],
+        &["context-pack", "--symbol", "leaf"],
+        &["review-brief", "--format", "json"],
+        &["select-tests"],
+        &["--version"],
+        &["--help"],
+    ] {
+        f.cli(args)?;
+    }
+    Ok(())
+}
+
+#[test]
+fn readonly_timings() -> Result {
+    use std::time::Instant;
+    use t3_rustgraph::{RustGraph, context::ContextView, hook_recall_readonly};
+    let f = Fixture::new("timing")?;
+    f.cli(&["index"])?;
+    let mut times = Vec::new();
+    let mut bindings = Vec::new();
+    for _ in 0..100 {
+        let start = Instant::now();
+        let id = VerifiedProjectIdentity::bind(&f.root)?;
+        bindings.push(start.elapsed());
+        let graph = RustGraph::open_readonly_offline(&f.data, &id)?.ok_or("missing graph")?;
+        let result = hook_recall_readonly(ContextView::Store(&graph), Some("leaf"), 8, 6, 8)?;
+        assert!(result.skeleton.total_symbols >= 2);
+        drop(graph);
+        times.push(start.elapsed());
+    }
+    times.sort();
+    bindings.sort();
+    eprintln!(
+        "bind p50/p95 {:?}/{:?}, hook p50/p95 {:?}/{:?}",
+        bindings[49], bindings[94], times[49], times[94]
+    );
+    Ok(())
+}
+
+#[test]
+fn live_edits() -> Result {
+    let f = Fixture::new("edit")?;
+    let mut c = Client::new(&f, false)?;
+    c.call("status", json!({}))?;
+    fs::write(f.root.join("lib.rs"), "pub fn updated_leaf() {}\n")?;
+    fs::write(f.root.join("more.rs"), "pub fn added_symbol() {}\n")?;
+    assert!(c.call("review_brief", json!({}))?.contains("updated_leaf"));
+    let pack: Value = serde_json::from_str(&c.call(
+        "context_pack",
+        json!({"format":"json","symbols":["updated_leaf"]}),
+    )?)?;
+    let snippets = c.call("read_evidence", json!({"refs":pack["evidenceRefs"]}))?;
+    assert!(snippets.contains("\"status\":\"ok\"") && snippets.contains("pub fn updated_leaf"));
+    assert!(
+        c.call("search", json!({"query":"added_symbol"}))?
+            .contains("added_symbol")
+    );
+    fs::write(f.root.join("more.rs"), "pub fn later_edit() {}\n")?;
+    assert!(
+        c.call("search", json!({"query":"later_edit"}))?
+            .contains("later_edit")
+    );
+    c.finish()
+}
+#[test]
+fn switch_reader() -> Result {
+    let f = Fixture::new("switch")?;
+    f.cli(&["index"])?;
+    fs::rename(f.data.join("rustgraph"), f.data.join("codegraph"))?;
+    let mut c = Client::new(&f, true)?;
+    assert!(c.call("search", json!({"query":"leaf"}))?.contains("leaf"));
+    for name in ["new_symbol", "replaced_symbol"] {
+        fs::write(f.root.join("lib.rs"), format!("pub fn {name}() {{}}\n"))?;
+        if name == "replaced_symbol" {
+            fs::rename(f.data.join("rustgraph"), f.data.join("old"))?;
+        }
+        f.cli(&["index"])?;
+        assert!(c.call("search", json!({"query":name}))?.contains(name));
+    }
+    c.finish()
+}
+#[test]
+fn wal_rejected() -> Result {
+    let f = Fixture::new("wal")?;
+    f.cli(&["index"])?;
+    let db = t3_rustgraph::rustgraph_dir_for(&f.data, &VerifiedProjectIdentity::bind(&f.root)?)
+        .join("graph.sqlite");
+    let output = Command::new("sqlite3")
+        .arg(&db)
+        .arg("PRAGMA journal_mode=WAL;")
+        .output()?;
+    assert_eq!(String::from_utf8(output.stdout)?.trim(), "wal");
+    let before = f.state()?;
+    let hook = f.cmd(&["hook"]).output()?;
+    let mut c = Client::new(&f, true)?;
+    let status = c.tool("status", json!({}))?;
+    c.finish()?;
+    assert_eq!(before, f.state()?);
+    assert!(!hook.status.success() && String::from_utf8_lossy(&hook.stderr).contains("WAL"));
+    assert_eq!(status["result"]["isError"], true);
+    assert!(status.to_string().contains("WAL"));
+    Ok(())
+}
+#[test]
+fn staged_only() -> Result {
+    let f = Fixture::new("staged")?;
+    fs::write(f.root.join("lib.rs"), "pub fn leaf() {}\n")?;
+    assert!(f.cli(&["review-brief"])?.contains("lib.rs"));
+    let plan: Value = serde_json::from_str(&f.cli(&["select-tests"])?)?;
+    assert_eq!(plan["modules"], json!(["root"]));
+    let mut c = Client::new(&f, false)?;
+    assert!(c.call("review_brief", json!({}))?.contains("lib.rs"));
+    c.finish()
+}
+#[test]
+fn pure_deletion_hunk_does_not_wildcard_file_or_swallow_obligations() -> Result {
+    let f = Fixture::new("pure-del")?;
+    let git = |args: &[&str]| -> Result {
+        let mut cmd = Command::new("git");
+        for (k, _) in std::env::vars_os() {
+            if k.as_encoded_bytes().starts_with(b"GIT_") {
+                cmd.env_remove(k);
+            }
+        }
+        assert!(cmd.current_dir(&f.root).args(args).status()?.success());
+        Ok(())
+    };
+    fs::write(f.root.join("api.rs"), "pub fn target() {}\n")?;
+    fs::write(
+        f.root.join("caller.rs"),
+        "// line 1\n// line 2\npub fn untouched() {}\npub fn call_target() { target(); }\n",
+    )?;
+    git(&["add", "."])?;
+    git(&[
+        "-c",
+        "user.email=test@example.invalid",
+        "-c",
+        "user.name=Test",
+        "commit",
+        "-q",
+        "-m",
+        "base",
+    ])?;
+    // Modify api.rs and make ONLY a pure line deletion hunk in caller.rs (touching no symbols).
+    fs::write(
+        f.root.join("api.rs"),
+        "pub fn target(v: u32) -> u32 { v }\n",
+    )?;
+    fs::write(
+        f.root.join("caller.rs"),
+        "pub fn untouched() {}\npub fn call_target() { target(); }\n",
+    )?;
+    let brief: Value = serde_json::from_str(&f.cli(&["review-brief", "--format", "json"])?)?;
+    let changed = brief["changedSymbols"].as_array().ok_or("changedSymbols")?;
+    assert!(
+        changed.iter().any(|s| s["relPath"] == "api.rs"),
+        "expected api.rs in changedSymbols: {brief}"
+    );
+    assert!(
+        !changed.iter().any(|s| s["relPath"] == "caller.rs"),
+        "pure deletion hunk must not wildcard caller.rs symbols: {brief}"
+    );
+    let obligations = brief["unresolvedObligations"]
+        .as_array()
+        .ok_or("unresolvedObligations")?;
+    assert!(
+        obligations.iter().any(|o| o["targetPath"] == "caller.rs"),
+        "pure deletion hunk must not swallow caller.rs obligation: {brief}"
+    );
+    Ok(())
+}
