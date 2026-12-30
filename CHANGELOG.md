@@ -7,6 +7,19 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Changed
+
+- Batch R4 improves Rust call resolution across parent wildcards, path attributes, re-exports, separate impls, aliases and tuple or factory receivers. CommonJS destructuring, exports and object-literal factories now resolve across files. Extractor version 11 and edge resolver version 9 invalidate stale results.
+- Batch R4 rehashes current and previously dirty files even after a full-scan fallback. Census and co-change commands isolate Git repository overrides, and file discovery bypasses fsmonitor and the untracked cache.
+- Batch R5 builds resident token postings from borrowed fields with one shared 48-token limit. Base snapshots use a worktree range scan to count hidden terms for FTS ranking.
+
+### SQLite Storage & Schema Notes (schema_version = 3)
+
+- Batch R5 clusters these STRICT tables by primary key with `WITHOUT ROWID`: `cg_meta`, `cg_worktrees`, `cg_files`, `cg_cochange`, `cg_pagerank`, `cg_module_deps`, `cg_type_facts`, `cg_symbol_keys`, `cg_arch_slice`, `cg_hook_summary`, `cg_memory_links` and `cg_decl_facts`. Direct readers should use their declared keys and resolve worktree slots through `cg_worktrees`. The first writable open migrates existing tables. Offline reads leave the previous layout intact.
+- `cg_contract_sites` retains rowids because its two secondary indexes grow with the composite key. `cg_edges` keeps its integer ID and FTS5 hits still join to `cg_symbols.rowid`.
+- Removed `idx_cg_symbols_kind`. The partial `idx_cg_symbols_body_hash` covers `WHERE body_hash <> ''`. Readers should avoid forcing index names.
+- New declarations store an empty `file_sha`. For both layouts, use `COALESCE(NULLIF(d.file_sha,''), f.content_sha, '')` with `cg_decl_facts d LEFT JOIN cg_files f USING (worktree_id, rel_path)`. Migration retains historical hashes that differ from the file record.
+
 ## [0.1.0] - 2026-12-31
 
 First open-source release of RustGraph: standalone single-binary `rustgraph` CLI and 12-tool stdio MCP Server, backed by the `t3-rustgraph` code graph engine and pure-safe `t3-core` primitives.

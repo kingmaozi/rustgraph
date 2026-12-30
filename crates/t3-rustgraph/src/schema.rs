@@ -11,6 +11,7 @@ use t3_core::{T3Error, T3Result};
 pub const SCHEMA_VERSION: u32 = 3;
 
 pub(crate) const SECONDARY_INDEXES_SQL: &str = r#"
+CREATE INDEX IF NOT EXISTS idx_cg_files_rel ON cg_files (rel_path, worktree_id);
 CREATE INDEX IF NOT EXISTS idx_cg_cochange_a ON cg_cochange(worktree_id,file_a,weight DESC);
 CREATE INDEX IF NOT EXISTS idx_cg_cochange_b ON cg_cochange(worktree_id,file_b,weight DESC);
 DROP INDEX IF EXISTS idx_cg_decl_facts_wt_file;
@@ -22,8 +23,8 @@ CREATE INDEX IF NOT EXISTS idx_cg_symbols_wt_file ON cg_symbols (worktree_id, re
 CREATE INDEX IF NOT EXISTS idx_cg_symbols_name ON cg_symbols (name);
 CREATE INDEX IF NOT EXISTS idx_cg_symbols_prefix ON cg_symbols (name COLLATE NOCASE);
 CREATE INDEX IF NOT EXISTS idx_cg_symbols_qname ON cg_symbols (qualified_name);
-CREATE INDEX IF NOT EXISTS idx_cg_symbols_body_hash ON cg_symbols (body_hash);
-CREATE INDEX IF NOT EXISTS idx_cg_symbols_kind ON cg_symbols (kind);
+CREATE INDEX IF NOT EXISTS idx_cg_symbols_body_hash ON cg_symbols (body_hash) WHERE body_hash <> '';
+DROP INDEX IF EXISTS idx_cg_symbols_kind;
 CREATE INDEX IF NOT EXISTS idx_cg_pagerank_wt_rank ON cg_pagerank (worktree_id, rank DESC);
 CREATE INDEX IF NOT EXISTS idx_cg_facts_file ON cg_type_facts(worktree_id,rel_path);
 CREATE INDEX IF NOT EXISTS idx_cg_factory_calls ON cg_type_facts(symbol_id) WHERE has_receiver=1;
@@ -43,14 +44,14 @@ CREATE INDEX IF NOT EXISTS idx_cg_edges_kind ON cg_edges (edge_kind) WHERE edge_
 "#;
 
 const SCHEMA_SQL: &str = r#"
-CREATE TABLE IF NOT EXISTS cg_worktrees (slot TEXT PRIMARY KEY, worktree_id TEXT NOT NULL UNIQUE) STRICT;
+CREATE TABLE IF NOT EXISTS cg_worktrees (slot TEXT PRIMARY KEY, worktree_id TEXT NOT NULL UNIQUE) STRICT, WITHOUT ROWID;
 CREATE TABLE IF NOT EXISTS cg_decl_facts (
     worktree_id TEXT NOT NULL, rel_path TEXT NOT NULL,
     start_byte INTEGER NOT NULL, end_byte INTEGER NOT NULL, line_start INTEGER NOT NULL,
     kind TEXT NOT NULL, qname TEXT NOT NULL, sig_fp TEXT, body_fp TEXT,
-    file_sha TEXT NOT NULL, fp_version INTEGER NOT NULL,
+    file_sha TEXT NOT NULL DEFAULT '', fp_version INTEGER NOT NULL,
     PRIMARY KEY (worktree_id,rel_path,start_byte,end_byte,kind)
-) STRICT;
+) STRICT, WITHOUT ROWID;
 CREATE TABLE IF NOT EXISTS cg_contract_sites (
     worktree_id TEXT NOT NULL, rel_path TEXT NOT NULL,
     start_byte INTEGER NOT NULL, end_byte INTEGER NOT NULL, line INTEGER NOT NULL,
@@ -61,7 +62,7 @@ CREATE TABLE IF NOT EXISTS cg_contract_sites (
 CREATE TABLE IF NOT EXISTS cg_meta (
     key TEXT PRIMARY KEY,
     value TEXT NOT NULL
-) STRICT;
+) STRICT, WITHOUT ROWID;
 
 CREATE TABLE IF NOT EXISTS cg_files (
     worktree_id TEXT NOT NULL,
@@ -74,9 +75,7 @@ CREATE TABLE IF NOT EXISTS cg_files (
     deleted INTEGER NOT NULL DEFAULT 0,
     indexed_at_ms INTEGER NOT NULL,
     PRIMARY KEY (worktree_id, rel_path)
-) STRICT;
-
-CREATE INDEX IF NOT EXISTS idx_cg_files_rel ON cg_files (rel_path, worktree_id);
+) STRICT, WITHOUT ROWID;
 
 CREATE TABLE IF NOT EXISTS cg_symbols (
     id TEXT PRIMARY KEY,
@@ -118,7 +117,7 @@ CREATE TABLE IF NOT EXISTS cg_cochange (
     weight REAL NOT NULL,
     updated_at_ms INTEGER NOT NULL,
     PRIMARY KEY (worktree_id,file_a,file_b)
-) STRICT;
+) STRICT, WITHOUT ROWID;
 CREATE TABLE IF NOT EXISTS cg_pagerank (
     worktree_id TEXT NOT NULL,
     symbol_id TEXT NOT NULL,
@@ -127,7 +126,7 @@ CREATE TABLE IF NOT EXISTS cg_pagerank (
     community_id INTEGER NOT NULL DEFAULT 0,
     computed_at_ms INTEGER NOT NULL,
     PRIMARY KEY (worktree_id, symbol_id)
-) STRICT;
+) STRICT, WITHOUT ROWID;
 
 CREATE TABLE IF NOT EXISTS cg_edges (
     id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -151,24 +150,24 @@ CREATE TABLE IF NOT EXISTS cg_module_deps (
     dst_module TEXT NOT NULL,
     edge_count INTEGER NOT NULL,
     PRIMARY KEY (worktree_id, src_module, dst_module)
-) STRICT;
+) STRICT, WITHOUT ROWID;
 
 CREATE TABLE IF NOT EXISTS cg_type_facts (
  symbol_id TEXT PRIMARY KEY, worktree_id TEXT NOT NULL, rel_path TEXT NOT NULL, target TEXT, factory INTEGER, has_receiver INTEGER NOT NULL DEFAULT 0
-) STRICT;
+) STRICT, WITHOUT ROWID;
 CREATE TABLE IF NOT EXISTS cg_symbol_keys (
  symbol_id TEXT PRIMARY KEY, worktree_id TEXT NOT NULL, rel_path TEXT NOT NULL, stable_key TEXT NOT NULL
-) STRICT;
+) STRICT, WITHOUT ROWID;
 CREATE TABLE IF NOT EXISTS cg_hook_summary (
  worktree_id TEXT PRIMARY KEY, total_files INTEGER NOT NULL, total_symbols INTEGER NOT NULL,
  total_edges INTEGER NOT NULL, cycle_count INTEGER NOT NULL, top_modules_json TEXT NOT NULL,
  hub_symbols_json TEXT NOT NULL, computed_at_ms INTEGER NOT NULL
-) STRICT;
+) STRICT, WITHOUT ROWID;
 CREATE TABLE IF NOT EXISTS cg_arch_slice (
  worktree_id TEXT NOT NULL, module TEXT NOT NULL, file_count INTEGER NOT NULL,
  symbol_count INTEGER NOT NULL, incoming_deps INTEGER NOT NULL, outgoing_deps INTEGER NOT NULL,
  PRIMARY KEY(worktree_id,module)
-) STRICT;
+) STRICT, WITHOUT ROWID;
 
 CREATE TABLE IF NOT EXISTS cg_memory_links (
     worktree_id TEXT NOT NULL,
@@ -177,8 +176,46 @@ CREATE TABLE IF NOT EXISTS cg_memory_links (
     rel_path TEXT NOT NULL,
     link_kind TEXT NOT NULL,
     PRIMARY KEY (worktree_id, memory_id, symbol_id)
-) STRICT;
+) STRICT, WITHOUT ROWID;
 "#;
+
+// Reuse the canonical definitions for migration. Only static schema identifiers
+// enter the generated SQL, never identifiers from a database being upgraded.
+fn clustered_tables() -> impl Iterator<Item = (&'static str, &'static str)> {
+    SCHEMA_SQL.split(';').filter_map(|ddl| {
+        let ddl = ddl.trim().strip_prefix("CREATE TABLE IF NOT EXISTS ")?;
+        let (name, body) = ddl.split_once(' ')?;
+        body.ends_with("WITHOUT ROWID").then_some((name, body))
+    })
+}
+
+fn cluster_table(conn: &Connection, table: &str, body: &str) -> rusqlite::Result<()> {
+    let tmp = format!("_r5_mig_{table}");
+    conn.execute_batch(&format!("CREATE TABLE {tmp} {body}"))?;
+    // Older ALTER TABLE upgrades appended columns in a different order.
+    let columns: String = conn.query_row(
+        "SELECT group_concat(name, ',') FROM pragma_table_info(?1)",
+        [&tmp],
+        |r| r.get(0),
+    )?;
+    let (source, join) = if table == "cg_decl_facts" {
+        // Preserve a legacy digest if the corresponding file is missing or differs.
+        (
+            columns.replace(
+                "file_sha",
+                "CASE WHEN file_sha=f.content_sha THEN '' ELSE file_sha END",
+            ),
+            " LEFT JOIN cg_files f USING(worktree_id,rel_path)",
+        )
+    } else {
+        (columns.clone(), "")
+    };
+    conn.execute_batch(&format!(
+        "INSERT INTO {tmp} ({columns}) SELECT {source} FROM {table}{join};
+         DROP TABLE {table};
+         ALTER TABLE {tmp} RENAME TO {table};"
+    ))
+}
 
 pub(crate) fn has_pagerank_fan_in(conn: &Connection) -> T3Result<bool> {
     conn.query_row(
@@ -275,9 +312,27 @@ pub fn open_rw(db_path: &Path) -> T3Result<Connection> {
         })
         .map_err(sqlite_err)?;
     let has = |name: &str| objects.contains_key(name);
+    let mut rebuild = Vec::new();
+    let mut complete = true;
+    for (table, body) in clustered_tables() {
+        if let Some(sql) = objects.get(table) {
+            if !sql
+                .split_ascii_whitespace()
+                .collect::<String>()
+                .to_ascii_lowercase()
+                .contains("withoutrowid")
+            {
+                rebuild.push((table, body));
+            }
+        } else {
+            complete = false;
+        }
+    }
+    let obsolete_kind = has("idx_cg_symbols_kind");
     let mut obsolete = Vec::new();
     let mut partial = true;
     for (name, predicate) in [
+        ("idx_cg_symbols_body_hash", "wherebody_hash<>''"),
         ("idx_cg_edges_wt_target", "wheredst_rel_pathisnotnull"),
         ("idx_cg_edges_dst_id", "wheredst_symbol_idisnotnull"),
         ("idx_cg_edges_kind", "whereedge_kind<>'calls'"),
@@ -316,6 +371,8 @@ pub fn open_rw(db_path: &Path) -> T3Result<Connection> {
     let keys = has("cg_symbol_keys");
     let summaries = has("cg_hook_summary") && has("cg_arch_slice");
     let indexes = partial
+        && !obsolete_kind
+        && has("idx_cg_files_rel")
         && has("idx_cg_edges_wt_dst_nn")
         && has("idx_cg_edges_unresolved_imports")
         && !has("idx_cg_edges_wt_dst");
@@ -337,6 +394,8 @@ pub fn open_rw(db_path: &Path) -> T3Result<Connection> {
     let fan_in = !missing.iter().any(|m| m.0 == "cg_pagerank");
     let cochange = has("cg_cochange") && has("idx_cg_cochange_a") && has("idx_cg_cochange_b");
     if cochange
+        && complete
+        && rebuild.is_empty()
         && has("cg_worktrees")
         && !upgraded_fts
         && !redundant_prefix
@@ -373,6 +432,9 @@ pub fn open_rw(db_path: &Path) -> T3Result<Connection> {
             ))
             .map_err(sqlite_err)?;
         }
+    }
+    for &(table, body) in &rebuild {
+        cluster_table(&tx, table, body).map_err(sqlite_err)?;
     }
     for name in &obsolete {
         conn.execute_batch(&format!("DROP INDEX IF EXISTS {name}"))
@@ -436,7 +498,12 @@ pub fn open_rw(db_path: &Path) -> T3Result<Connection> {
     )
     .map_err(sqlite_err)?;
     tx.commit().map_err(sqlite_err)?;
-    if !obsolete.is_empty() || upgraded_fts || redundant_prefix {
+    if !rebuild.is_empty()
+        || obsolete_kind
+        || !obsolete.is_empty()
+        || upgraded_fts
+        || redundant_prefix
+    {
         reclaim_freelist(&conn, 64)?;
     }
     Ok(conn)

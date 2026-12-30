@@ -73,10 +73,12 @@ pub(crate) fn scan_decls(
 ) -> T3Result<bool> {
     // Disqualify global kind/qname indexes even on databases without ANALYZE statistics.
     let sql = format!(
-        "SELECT d.rel_path,s.name,d.qname,s.id,d.line_start,d.sig_fp,d.body_fp,d.file_sha
+        "SELECT d.rel_path,s.name,d.qname,s.id,d.line_start,d.sig_fp,d.body_fp,
+         CASE WHEN d.file_sha<>'' THEN d.file_sha ELSE COALESCE(f.content_sha,'') END
          FROM cg_decl_facts d JOIN cg_symbols s ON s.worktree_id=d.worktree_id
          AND s.rel_path=d.rel_path AND +s.qualified_name=d.qname AND +s.kind=d.kind
-         AND s.line_start=d.line_start AND d.fp_version={}",
+         AND s.line_start=d.line_start AND d.fp_version={}
+         LEFT JOIN cg_files f ON f.worktree_id=d.worktree_id AND f.rel_path=d.rel_path",
         crate::extract::DECL_FP_VERSION
     );
     scan(

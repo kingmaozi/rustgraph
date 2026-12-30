@@ -1371,7 +1371,7 @@ fn sync_tree_scope(
             .map_err(sqlite_err)?;
         }
         insert_file(tx, worktree_id, file_info, &content_sha, &extracted, now_ms)?;
-        side.insert(tx, worktree_id, rel_path, &content_sha)?;
+        side.insert(tx, worktree_id, rel_path)?;
         if !facts.is_empty() {
             let mut stmt=tx.prepare_cached("INSERT OR REPLACE INTO cg_type_facts(symbol_id,target,factory,worktree_id,rel_path) VALUES(?1,?2,?3,?4,?5)").map_err(sqlite_err)?;
             for fact in facts {
@@ -1637,7 +1637,7 @@ fn insert_file(
         insert_tokens
             .execute(params![
                 rowid,
-                split_identifier_tokens(&format!("{} {}", sym.name, sym.qualified_name)),
+                IdentifierTokens::new(&[&sym.name, &sym.qualified_name]).joined(),
                 path_tokens
             ])
             .map_err(sqlite_err)?;
@@ -1907,43 +1907,80 @@ fn resolve_relative_import(
 }
 
 pub(crate) fn split_identifier_tokens(raw: &str) -> String {
-    let mut tokens = Vec::new();
-    let mut chars = raw.char_indices().peekable();
-    let mut prev = ' ';
-    let mut start = 0;
-    while let Some((i, c)) = chars.next() {
-        if !c.is_alphanumeric()
-            || (prev.is_alphanumeric()
-                && (prev.is_numeric() != c.is_numeric()
-                    || (c.is_uppercase()
-                        && (prev.is_lowercase()
-                            || (prev.is_uppercase()
-                                && chars.peek().is_some_and(|(_, next)| next.is_lowercase()))))))
-        {
-            push_token(&mut tokens, &raw[start..i]);
-            if tokens.len() == 48 {
-                return tokens.join(" ");
-            }
-            start = if c.is_alphanumeric() {
-                i
-            } else {
-                i + c.len_utf8()
-            };
-        }
-        prev = c;
-    }
-    if raw.chars().nth(1).is_none() && prev.is_alphanumeric() {
+    if raw.chars().nth(1).is_none() && raw.starts_with(char::is_alphanumeric) {
         return raw.to_ascii_lowercase();
     }
-    push_token(&mut tokens, &raw[start..]);
-    tokens.join(" ")
+    IdentifierTokens::new(&[raw]).joined()
 }
 
-fn push_token(tokens: &mut Vec<String>, word: &str) {
-    if word.chars().nth(1).is_some() {
-        let lower = word.to_ascii_lowercase();
-        if !tokens.contains(&lower) {
-            tokens.push(lower);
+// Whitespace-separated fields share the same FTS token limit and deduplication.
+// Borrow slices until the caller needs the final ASCII-folded representation.
+pub(crate) struct IdentifierTokens<'a> {
+    parts: [&'a str; 48],
+    len: usize,
+}
+
+impl<'a> IdentifierTokens<'a> {
+    pub(crate) fn new(fields: &[&'a str]) -> Self {
+        let mut tokens = Self {
+            parts: [""; 48],
+            len: 0,
+        };
+        for &field in fields {
+            tokens.append(field);
+            if tokens.len == tokens.parts.len() {
+                break;
+            }
+        }
+        tokens
+    }
+
+    pub(crate) fn parts(&self) -> &[&'a str] {
+        &self.parts[..self.len]
+    }
+
+    fn joined(&self) -> String {
+        let mut joined = self.parts().join(" ");
+        joined.make_ascii_lowercase();
+        joined
+    }
+
+    fn append(&mut self, raw: &'a str) {
+        let mut chars = raw.char_indices().peekable();
+        let mut prev = ' ';
+        let mut start = 0;
+        while let Some((i, c)) = chars.next() {
+            if !c.is_alphanumeric()
+                || (prev.is_alphanumeric()
+                    && (prev.is_numeric() != c.is_numeric()
+                        || (c.is_uppercase()
+                            && (prev.is_lowercase()
+                                || (prev.is_uppercase()
+                                    && chars
+                                        .peek()
+                                        .is_some_and(|(_, next)| next.is_lowercase()))))))
+            {
+                self.push(&raw[start..i]);
+                if self.len == self.parts.len() {
+                    return;
+                }
+                start = if c.is_alphanumeric() {
+                    i
+                } else {
+                    i + c.len_utf8()
+                };
+            }
+            prev = c;
+        }
+        self.push(&raw[start..]);
+    }
+
+    fn push(&mut self, word: &'a str) {
+        if word.chars().nth(1).is_some()
+            && !self.parts().iter().any(|t| t.eq_ignore_ascii_case(word))
+        {
+            self.parts[self.len] = word;
+            self.len += 1;
         }
     }
 }

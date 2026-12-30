@@ -128,7 +128,11 @@ fn lifecycle() -> Result {
             |r| r.get(3),
         )?;
         assert!(
-            plan.contains(&format!("sqlite_autoindex_{table}_1")),
+            if table == "cg_decl_facts" {
+                plan.contains("USING PRIMARY KEY (worktree_id=? AND rel_path=?)")
+            } else {
+                plan.contains(&format!("sqlite_autoindex_{table}_1"))
+            },
             "{plan}"
         );
     }

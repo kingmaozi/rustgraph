@@ -873,15 +873,16 @@ impl RustGraph {
         let high_param_functions = oversized("param_count", BLOAT_PARAM_COUNT)?;
 
         let duplicate_wheels = {
-            let mut groups: BTreeMap<String, (u32, Vec<String>)> = BTreeMap::new();
+            // Index order also preserves the hash tie-breaker for equal spans.
+            let mut dupes = Vec::<DuplicateWheelGroup>::new();
             let mut stmt = self
                 .conn
                 .prepare(&format!(
                     "SELECT body_hash, line_span, rel_path, qualified_name, line_start \
                      FROM cg_symbols \
                      WHERE body_hash <> '' \
-                     AND {}",
-                    VisibleScope::new(wt).symbol_visible("cg_symbols", 1)
+                     AND {} ORDER BY body_hash",
+                    VisibleScope::new(wt).symbol_visible("+cg_symbols", 1)
                 ))
                 .map_err(sqlite_err)?;
             let rows = stmt
@@ -897,24 +898,25 @@ impl RustGraph {
                 .map_err(sqlite_err)?;
             for row in rows {
                 let (hash, span, path, qname, line) = row.map_err(sqlite_err)?;
-                let entry = groups.entry(hash).or_insert_with(|| (span, Vec::new()));
-                entry.0 = entry.0.max(span);
-                entry.1.push(format!("{path}:{line} ({qname})"));
+                let location = format!("{path}:{line} ({qname})");
+                if let Some(group) = dupes.last_mut().filter(|g| g.body_hash == hash) {
+                    group.line_span = group.line_span.max(span);
+                    group.locations.push(location);
+                } else {
+                    dupes.push(DuplicateWheelGroup {
+                        body_hash: hash,
+                        line_span: span,
+                        locations: vec![location],
+                    });
+                }
             }
-            let mut dupes: Vec<DuplicateWheelGroup> = groups
-                .into_iter()
-                .filter(|(_, (_, locs))| locs.len() >= 2)
-                .map(|(body_hash, (line_span, mut locations))| {
-                    locations.sort();
-                    DuplicateWheelGroup {
-                        body_hash,
-                        line_span,
-                        locations,
-                    }
-                })
-                .collect();
+            dupes.retain(|g| g.locations.len() >= 2);
             dupes.sort_by_key(|a| std::cmp::Reverse(a.line_span));
             dupes.truncate(20);
+            dupes.shrink_to_fit();
+            for group in &mut dupes {
+                group.locations.sort();
+            }
             dupes
         };
 

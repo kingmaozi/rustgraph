@@ -66,7 +66,7 @@ fn source_span(source: &str, part: &str) -> Option<(usize, usize)> {
     Some((ptr - base, end - base))
 }
 impl SideFacts {
-    pub(crate) fn insert(self, tx: &Connection, wt: &str, path: &str, sha: &str) -> T3Result<()> {
+    pub(crate) fn insert(self, tx: &Connection, wt: &str, path: &str) -> T3Result<()> {
         let mut d=tx.prepare_cached(
             "INSERT OR REPLACE INTO cg_decl_facts
              (worktree_id,rel_path,start_byte,end_byte,line_start,kind,qname,sig_fp,body_fp,file_sha,fp_version)
@@ -83,7 +83,7 @@ impl SideFacts {
                 x.qname,
                 x.sig,
                 x.body,
-                sha,
+                "",
                 DECL_FP_VERSION
             ])
             .map_err(sqlite_err)?;

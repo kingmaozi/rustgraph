@@ -4,9 +4,8 @@ use crate::{
     census::module_bucket_for_path,
     schema::sqlite_err,
     store::{
-        is_test_rel_path,
+        IdentifierTokens, is_test_rel_path,
         scope::{InheritedRebindings, VisibleScope},
-        split_identifier_tokens,
     },
 };
 use std::{collections::HashMap, hash::Hash, mem::size_of_val};
@@ -337,22 +336,16 @@ pub(super) fn load(g: &RustGraph, grow: &mut impl FnMut(usize) -> bool) -> T3Res
     let mut rows = stmt.query([wt]).map_err(sqlite_err)?;
     while let Some(r) = rows.next().map_err(sqlite_err)? {
         let path: String = r.get(0).map_err(sqlite_err)?;
-        let lang: String = r.get(1).map_err(sqlite_err)?;
+        let lang = text(r, 1)?;
         let file = FileRecord {
             path_str: pool.put(&path),
-            lang_str: pool.put(&lang),
+            lang_str: pool.put(lang),
             module_str: pool.put(&module_bucket_for_path(&path)),
             line_count: r.get(2).map_err(sqlite_err)?,
             symbol_count: 0,
             flags: u32::from(is_test_rel_path(&path)),
         };
-        file_shas.insert(
-            file.path_str,
-            (
-                files.len() as u32,
-                pool.put(&r.get::<_, String>(3).map_err(sqlite_err)?),
-            ),
-        );
+        file_shas.insert(file.path_str, (files.len() as u32, pool.put(text(r, 3)?)));
         paths.insert(path, files.len() as u32);
         files.push(file);
         file_is_overlay.push(!text(r, 4)?.is_empty());
@@ -372,7 +365,7 @@ pub(super) fn load(g: &RustGraph, grow: &mut impl FnMut(usize) -> bool) -> T3Res
         let mut rows = stmt.query([wt]).map_err(sqlite_err)?;
         while let Some(r) = rows.next().map_err(sqlite_err)? {
             for i in 0..3 {
-                hidden.push(pool.put(&r.get::<_, String>(i).map_err(sqlite_err)?));
+                hidden.push(pool.put(text(r, i)?));
                 if !grow(pool.bytes + hidden.len() * 4 + pool.map.len() * 8) {
                     return Ok(None);
                 }
@@ -430,8 +423,11 @@ pub(super) fn load(g: &RustGraph, grow: &mut impl FnMut(usize) -> bool) -> T3Res
         }
         pool.put(&lower);
         if tokens {
-            for t in split_identifier_tokens(&format!("{name} {qname} {path}")).split_whitespace() {
-                append(&mut by_token, t, node);
+            for t in IdentifierTokens::new(&[name, qname, path]).parts() {
+                lower.clear();
+                lower.push_str(t);
+                lower.make_ascii_lowercase();
+                append(&mut by_token, &lower, node);
                 posting_count += 1;
             }
         }
@@ -719,10 +715,15 @@ pub(super) fn load(g: &RustGraph, grow: &mut impl FnMut(usize) -> bool) -> T3Res
     // Retain only aggregate frequencies for prefixes of visible terms, never hidden text.
     let mut extra_df = HashMap::<(u32, usize), [u32; 3]>::new();
     let mut corpus_size = symbols.len();
+    // The base slot is the empty string, the smallest non-null TEXT key.
+    let hidden_scope = if wt.is_empty() {
+        "s.worktree_id > ?1".to_owned()
+    } else {
+        format!("NOT {}", scope.symbol_visible("s", 1))
+    };
     let mut other = c
         .prepare(&format!(
-            "SELECT name,qualified_name,signature,rel_path FROM cg_symbols s WHERE NOT {}",
-            scope.symbol_visible("s", 1)
+            "SELECT name,qualified_name,signature,rel_path FROM cg_symbols s WHERE {hidden_scope}"
         ))
         .map_err(sqlite_err)?;
     let mut other_rows = other.query([wt]).map_err(sqlite_err)?;
@@ -730,8 +731,7 @@ pub(super) fn load(g: &RustGraph, grow: &mut impl FnMut(usize) -> bool) -> T3Res
         corpus_size += 1;
         let mut counted = std::collections::HashSet::new();
         for (i, field) in [0, 0, 1, 2].into_iter().enumerate() {
-            let value: String = row.get(i).map_err(sqlite_err)?;
-            for word in lexemes(&value) {
+            for word in lexemes(text(row, i)?) {
                 total += 1;
                 let word = word.to_lowercase();
                 for len in word
