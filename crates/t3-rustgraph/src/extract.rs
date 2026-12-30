@@ -283,6 +283,8 @@ pub(crate) fn extract_with_facts(
         file_sym_id: &file_sym_id,
         symbols: Vec::new(),
         edges: Vec::new(),
+        cjs_exports: Vec::new(),
+        object_owners: HashMap::new(),
         import_names: HashSet::new(),
         seen_edges: HashSet::new(),
     };
@@ -317,6 +319,8 @@ struct WalkCtx<'a> {
     file_sym_id: &'a str,
     symbols: Vec<ExtractedSymbol>,
     edges: Vec<ExtractedEdge>,
+    cjs_exports: Vec<(&'a str, &'a str, u32)>,
+    object_owners: HashMap<usize, String>,
     import_names: HashSet<String>,
     seen_edges: HashSet<(String, &'static str, String)>,
 }
@@ -396,7 +400,7 @@ impl<'a> WalkCtx<'a> {
         let hash = body.map_or_else(String::new, |x| normalized_body_hash(self.txt(x), b.2));
         let id = self.push_sym(m, (self.txt(sig_n), 180), b, (params, hash));
         self.record_decl(sig_n, body);
-        self.return_fact(fn_n, &id);
+        self.return_fact(fn_n, &id, m.1);
         id
     }
 
@@ -504,6 +508,16 @@ impl<'a> WalkCtx<'a> {
         const GO_FNS: &str = "function_declaration method_declaration method_elem method_spec";
         let (kind, line, s) = (node.kind(), Self::line(node), self.source);
         let is_js = matches!(self.lang, L::TypeScript | L::Tsx | L::JavaScript);
+        if is_js && kind == "assignment_expression" && src == self.file_sym_id {
+            return self.common_js(node, src, depth);
+        }
+        if is_js
+            && kind == "object"
+            && let Some(q) = self.object_owners.remove(&node.start_byte())
+        {
+            self.object_members(node, Some(&q), src, depth);
+            return Some(());
+        }
         let handled = match (self.lang, kind) {
             (L::Rust, "use_declaration") => {
                 if let Some(arg) = node.child_by_field_name("argument") {
@@ -675,7 +689,31 @@ impl<'a> WalkCtx<'a> {
         let name = named(node, s)?;
         let q = join_qname(owner.filter(|_| self.lang == L::Rust), "::", name);
         if kind == "mod_item" && node.child_by_field_name("body").is_none() {
-            self.import(src, (name, name, "mod"), line, false);
+            let mut prev = node.prev_named_sibling();
+            let mut explicit = None;
+            while let Some(attr) = prev.filter(|a| a.kind() == "attribute_item") {
+                if let Some((key, value)) = self
+                    .txt(attr)
+                    .strip_prefix("#[")
+                    .and_then(|v| v.strip_suffix(']'))
+                    .and_then(|v| v.split_once('='))
+                    && key.trim() == "path"
+                    && let Some(path) = value
+                        .trim()
+                        .strip_prefix('"')
+                        .and_then(|v| v.strip_suffix('"'))
+                {
+                    explicit = Some(format!("mod:{path}"));
+                    break;
+                }
+                prev = attr.prev_named_sibling();
+            }
+            self.import(
+                src,
+                (name, name, explicit.as_deref().unwrap_or("mod")),
+                line,
+                false,
+            );
         }
         let m = (name, q.as_str(), sk, self.vis(node, name, exp));
         let id = self.push_sym(
@@ -684,6 +722,16 @@ impl<'a> WalkCtx<'a> {
             Self::line_bounds(node),
             (0, String::new()),
         );
+        if kind == "type_item"
+            && let Some(ty) = self.f(node, "type")
+            && ty.chars().all(|c| c.is_alphanumeric() || c == '_')
+        {
+            self.facts.push(TypeFact {
+                symbol_id: id.clone(),
+                target: ty.to_owned(),
+                factory: false,
+            });
+        }
         self.record_decl(node, node.child_by_field_name("body"));
         match self.lang {
             L::Rust => self.walk_body(node, Some(&q), &id, depth),

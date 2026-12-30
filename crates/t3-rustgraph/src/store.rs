@@ -929,20 +929,20 @@ fn base_needs_sync(conn: &Connection, base_root: &Path) -> T3Result<bool> {
 
 /// Bumped whenever cross-file edge resolution rules change so existing `graph.sqlite`
 /// databases re-resolve edges in place on the next sync without re-parsing unchanged files.
-pub(crate) const EDGE_RESOLVER_VERSION: &str = "8";
+pub(crate) const EDGE_RESOLVER_VERSION: &str = "9";
 // The same source hash can produce different symbols in different builds.
 // Preserve the historical marker for the complete grammar set.
 const fn extractor_version(systems: bool, apple: bool, jvm: bool) -> &'static str {
     match (systems, apple, jvm) {
-        (true, true, true) => "10",
-        (false, false, false) => "10:core",
+        (true, true, true) => "11",
+        (false, false, false) => "11:core",
         // Earlier builds without ObjC cached empty extractions for shared headers.
-        (true, false, false) => "10:systems",
-        (false, true, false) => "10:apple",
-        (false, false, true) => "10:jvm",
-        (true, true, false) => "10:systems+apple",
-        (true, false, true) => "10:systems+jvm",
-        (false, true, true) => "10:apple+jvm",
+        (true, false, false) => "11:systems",
+        (false, true, false) => "11:apple",
+        (false, false, true) => "11:jvm",
+        (true, true, false) => "11:systems+apple",
+        (true, false, true) => "11:systems+jvm",
+        (false, true, true) => "11:apple+jvm",
     }
 }
 
@@ -958,7 +958,7 @@ fn extractor_versions_distinguish_all_grammar_sets() {
         .map(|bits| extractor_version(bits & 1 != 0, bits & 2 != 0, bits & 4 != 0))
         .collect();
     assert_eq!(versions.len(), 8);
-    assert_eq!(extractor_version(true, true, true), "10");
+    assert_eq!(extractor_version(true, true, true), "11");
 }
 const PAGERANK_VERSION: &str = "2";
 pub(crate) mod scope;
@@ -1129,7 +1129,7 @@ fn sync_tree_scope(
         || reextract
         || !version_matches(conn, &resolver_key, EDGE_RESOLVER_VERSION)?;
     let (head, snapshot) = match crate::census::git_snapshot(root, &ignore) {
-        Some((head, snapshot)) if base_shas.is_none() => (head, Some(snapshot)),
+        Some((head, snapshot)) if !head.is_empty() => (head, Some(snapshot)),
         _ => (read_git_head(root), None),
     };
     let head_key = if worktree_id.is_empty() {
@@ -1141,12 +1141,13 @@ fn sync_tree_scope(
     let rank_key = scope_key("pagerank_version", worktree_id);
     let rank_stale = !version_matches(conn, &rank_key, PAGERANK_VERSION)?;
     let head_changed = !version_matches(conn, &head_key, &head)?;
-    let previous = meta_or(conn, "git_dirty_paths", "")?;
-    let mut snapshot_json = if base_shas.is_none() {
-        json!(snapshot).to_string()
-    } else {
-        previous.clone()
-    };
+    let dirty_key = scope_key("git_dirty_paths", worktree_id);
+    let previous = meta_or(conn, &dirty_key, "")?;
+    let prior = serde_json::from_str::<Snapshot>(&previous).ok();
+    let git_unknown =
+        (prior.is_none() || snapshot.is_none()) && crate::census::has_git_marker(root);
+    let bounded = snapshot.as_ref().filter(|(_, paths)| paths.len() <= 64);
+    let mut snapshot_json = json!(bounded).to_string();
     // At most 64 paths per snapshot. Leave room for both sets so a
     // partial census cannot cross the full census truncation boundary.
     let delta = if !full
@@ -1155,7 +1156,7 @@ fn sync_tree_scope(
         && !existing.is_empty()
         && existing.len().saturating_add(128) <= crate::census::MAX_INDEXED_FILES
     {
-        dirty_union(&previous, snapshot.as_ref())
+        dirty_union(prior.as_ref(), bounded)
     } else {
         None
     };
@@ -1175,12 +1176,17 @@ fn sync_tree_scope(
         .iter()
         .filter(|(path, file)| {
             // Hash every Git delta, including reverted and same-mtime edits.
-            // Full walks already checked file metadata.
+            // A full census still needs hashes for dirty paths and reversions.
             reextract
                 || (filter_stale
                     && script_language(file.lang)
                     && file.size_bytes >= MIN_BUNDLE_BYTES as u64)
                 || delta.is_some()
+                || git_unknown
+                || snapshot
+                    .iter()
+                    .chain(prior.iter())
+                    .any(|(_, dirty)| dirty.contains(*path))
                 || head_changed
                 || base_changed
                 || !existing
@@ -1414,7 +1420,7 @@ fn sync_tree_scope(
             write(*file, prepare(file))?;
         }
     }
-    if !complete && base_shas.is_none() {
+    if !complete {
         snapshot_json = "null".to_owned();
     }
     let tx = &*conn;
@@ -1476,7 +1482,7 @@ fn sync_tree_scope(
     }
     begin(conn, &mut transaction)?;
     if previous != snapshot_json {
-        set_meta(tx, "git_dirty_paths", &snapshot_json)?;
+        set_meta(tx, &dirty_key, &snapshot_json)?;
     }
     // full includes missing summaries and base generation changes.
     // Isolated new functions preserve bindings but change PageRank and totals.
@@ -1882,6 +1888,11 @@ fn resolve_relative_import(
         ".jsx",
         ".mjs",
         ".cjs",
+        ".mts",
+        ".cts",
+        "/index.cjs",
+        "/index.mts",
+        "/index.cts",
         "/index.ts",
         "/index.tsx",
         "/index.js",
@@ -1961,13 +1972,14 @@ fn begin<'a>(conn: &'a Connection, tx: &mut Option<rusqlite::Transaction<'a>>) -
 
 type Snapshot = (String, std::collections::BTreeSet<String>);
 fn dirty_union(
-    previous: &str,
+    previous: Option<&Snapshot>,
     current: Option<&Snapshot>,
 ) -> Option<std::collections::BTreeSet<String>> {
     let (fingerprint, paths) = current?;
-    let (old, mut union): Snapshot = serde_json::from_str(previous).ok()?;
+    let (old, mut union) = previous?.clone();
     union.extend(paths.iter().cloned());
-    if old != *fingerprint
+    if fingerprint.is_empty()
+        || old != *fingerprint
         || union
             .iter()
             .any(|p| p.ends_with('/') || p.rsplit('/').next() == Some(".gitignore"))

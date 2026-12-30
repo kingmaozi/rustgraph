@@ -1,15 +1,7 @@
 //! Bounded Git history, computed after structural sync releases its SQLite transaction.
 use super::*;
 use crate::census::is_ignored_rel_path;
-use std::{
-    cmp::Reverse,
-    io::Read,
-    process::{Command, Stdio},
-    rc::Rc,
-    sync::mpsc,
-    thread,
-    time::Duration,
-};
+use std::{cmp::Reverse, io::Read, process::Stdio, rc::Rc, sync::mpsc, thread, time::Duration};
 
 const COCHANGE_VERSION: &str = "1";
 const MAX_COCHANGE_COMMITS: usize = 300;
@@ -47,19 +39,7 @@ fn shallow_sig(root: &Path) -> String {
 }
 
 fn git(root: &Path, args: &[&str], deadline: Instant) -> Option<Vec<u8>> {
-    let mut cmd = Command::new("git");
-    for key in [
-        "GIT_TRACE",
-        "GIT_TRACE_SETUP",
-        "GIT_TRACE_PERFORMANCE",
-        "GIT_TRACE_PACKET",
-        "GIT_TRACE2",
-        "GIT_TRACE2_EVENT",
-        "GIT_TRACE2_PERF",
-    ] {
-        cmd.env_remove(key);
-    }
-    let mut child = cmd
+    let mut child = crate::census::git_command()
         .arg("-C")
         .arg(root)
         .args(args)

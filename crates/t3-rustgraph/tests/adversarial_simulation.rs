@@ -1451,7 +1451,7 @@ fn adv_core_to_full_reextracts_unchanged_c() -> T3Result<()> {
     assert_eq!(
         scalar(
             &g,
-            "SELECT count(*) FROM cg_meta WHERE key='extractor_version' AND value='10'"
+            "SELECT count(*) FROM cg_meta WHERE key='extractor_version' AND value='11'"
         )?,
         1
     );
@@ -1476,7 +1476,7 @@ fn adv_core_empty_c_index_has_distinct_marker() -> T3Result<()> {
     assert_eq!(
         scalar(
             &g,
-            "SELECT count(*) FROM cg_meta WHERE key='extractor_version' AND value='10:core'"
+            "SELECT count(*) FROM cg_meta WHERE key='extractor_version' AND value='11:core'"
         )?,
         1
     );

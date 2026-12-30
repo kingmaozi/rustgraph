@@ -61,7 +61,19 @@ fn object_bindings<'a>(pat: Node<'_>, s: &'a [u8]) -> Vec<(&'a str, &'a str)> {
     pat.named_children(&mut pat.walk())
         .filter_map(|p| match p.kind() {
             "shorthand_property_identifier_pattern" => Some((node_text(p, s), node_text(p, s))),
-            _ => Some((field(p, "key", s)?, field(p, "value", s)?)),
+            "object_assignment_pattern" => {
+                let left = field(p, "left", s)?;
+                Some((left, left))
+            }
+            _ => {
+                let value = p.child_by_field_name("value")?;
+                let local = if value.kind() == "assignment_pattern" {
+                    field(value, "left", s)?
+                } else {
+                    node_text(value, s)
+                };
+                Some((field(p, "key", s)?, local))
+            }
         })
         .collect()
 }
@@ -213,7 +225,156 @@ impl<'a> WalkCtx<'a> {
         ))
     }
 
+    fn rust_type(&self, mut n: Node<'_>, owner: Option<&str>, tuple: bool) -> Option<String> {
+        for _ in 0..12 {
+            if n.has_error() || n.is_missing() {
+                return None;
+            }
+            match n.kind() {
+                "generic_type" => {
+                    let ty = tail_ident(self.f(n, "type")?);
+                    if !ty.ends_with("Result")
+                        && !matches!(ty.as_str(), "Option" | "Box" | "Arc" | "Rc" | "Pin")
+                    {
+                        return is_ident(&ty).then(|| ty.to_owned());
+                    }
+                    let args = n.child_by_field_name("type_arguments")?;
+                    n = args.named_child(0)?;
+                }
+                "reference_type" | "pointer_type" => n = n.child_by_field_name("type")?,
+                "tuple_type" if tuple && n.named_child_count() <= 32 => {
+                    let fields = n
+                        .named_children(&mut n.walk())
+                        .filter(|c| !c.is_extra())
+                        .map(|c| self.rust_type(c, owner, false))
+                        .collect::<Option<Vec<_>>>()?;
+                    return Some(format!("({})", fields.join(",")));
+                }
+                "type_identifier" | "scoped_type_identifier" | "primitive_type" => {
+                    let name = tail_ident(self.txt(n));
+                    return if name == "Self" {
+                        owner.map(str::to_owned)
+                    } else {
+                        is_ident(&name).then(|| name.to_owned())
+                    };
+                }
+                _ => return None,
+            }
+        }
+        None
+    }
+
+    // Keep slots positional, including anonymous '_' and mutable patterns.
+    fn rust_pattern(&self, d: Node<'_>, name: &str) -> Option<Option<usize>> {
+        let simple = |node: Node<'_>| {
+            let id = if node.kind() == "mut_pattern" {
+                last_child(node)
+            } else {
+                Some(node)
+            };
+            id.is_some_and(|x| x.kind() == "identifier" && self.txt(x) == name)
+        };
+        if d.kind() == "assignment_expression" {
+            let left = d.child_by_field_name("left")?;
+            return (left.kind() == "identifier" && self.txt(left) == name).then_some(None);
+        }
+        let pat = d.child_by_field_name("pattern")?;
+        if pat.kind() == "tuple_struct_pattern" {
+            return (matches!(self.f(pat, "type")?, "Some" | "Ok")
+                && pat.named_child_count() == 2
+                && simple(pat.named_child(1)?))
+            .then_some(None);
+        }
+        if pat.kind() == "tuple_pattern" {
+            let mut idx = 0;
+            let mut slot = None;
+            for child in pat.children(&mut pat.walk()) {
+                if child.kind() == "remaining_field_pattern" {
+                    return None;
+                }
+                if child.kind() == "," {
+                    idx += 1;
+                }
+                if simple(child) {
+                    slot = Some(Some(idx));
+                }
+            }
+            return slot;
+        }
+        simple(pat).then_some(None)
+    }
+
+    fn rust_expr<'t>(&self, mut n: Node<'t>, slot: &mut Option<usize>) -> Option<Node<'t>> {
+        for _ in 0..16 {
+            match n.kind() {
+                "parenthesized_expression"
+                | "try_expression"
+                | "await_expression"
+                | "reference_expression" => {
+                    n = n
+                        .child_by_field_name("value")
+                        .or_else(|| n.named_child(0))?
+                }
+                "field_expression" if slot.is_none() => {
+                    *slot = Some(self.f(n, "field")?.parse().ok()?);
+                    n = n.child_by_field_name("value")?;
+                }
+                "call_expression" => {
+                    let fun = n.child_by_field_name("function")?;
+                    if !matches!(
+                        self.f(fun, "field"),
+                        Some("unwrap" | "expect" | "ok_or" | "ok_or_else")
+                    ) {
+                        return Some(n);
+                    }
+                    n = fun.child_by_field_name("value")?;
+                }
+                _ => return Some(n),
+            }
+        }
+        None
+    }
+
+    fn closure_factory(&self, d: Node<'_>, name: &str) -> Option<&'a str> {
+        let mut found = None;
+        scan_block_decls(d.parent()?, d.start_byte(), true, |decl| {
+            if self.binds(decl, name) {
+                found = Some(decl);
+            }
+        });
+        let closure = found?.child_by_field_name("value")?;
+        if closure.kind() != "closure_expression" || self.f(closure, "parameters")? != "||" {
+            return None;
+        }
+        let body = self.rust_expr(closure.child_by_field_name("body")?, &mut None)?;
+        self.f(body, "function")
+            .filter(|s| s.split("::").all(is_ident))
+    }
+
+    fn pattern_shadows(&self, pat: Node<'_>, name: &str) -> bool {
+        let mut cursor = pat.walk();
+        loop {
+            let node = cursor.node();
+            if matches!(node.kind(), "identifier" | "shorthand_field_identifier")
+                && self.txt(node) == name
+            {
+                return true;
+            }
+            if cursor.goto_first_child() {
+                continue;
+            }
+            while !cursor.goto_next_sibling() {
+                if !cursor.goto_parent() {
+                    return false;
+                }
+            }
+        }
+    }
+
     fn binds(&self, d: Node<'_>, raw: &str) -> bool {
+        if self.lang == L::Rust {
+            return self.rust_pattern(d, raw).is_some();
+        }
         ["pattern", "name", "left"]
             .iter()
             .find_map(|k| self.f(d, k))
@@ -236,10 +397,47 @@ impl<'a> WalkCtx<'a> {
             .then(|| val.named_child(0))
             .flatten();
         let f = self.f(v.unwrap_or(val), "function")?;
-        (!bind || (f != "require" && is_ident(f))).then_some((f, true))
+        (!bind
+            || (f != "require"
+                && (is_ident(f)
+                    || match self.lang {
+                        L::Rust => {
+                            f.split("::").all(is_ident)
+                                || f.split_once('.')
+                                    .is_some_and(|(a, b)| is_ident(a) && is_ident(b))
+                        }
+                        L::JavaScript | L::TypeScript | L::Tsx => f
+                            .split_once('.')
+                            .is_some_and(|(a, b)| self.import_names.contains(a) && is_ident(b)),
+                        _ => false,
+                    })))
+        .then_some((f, true))
     }
 
-    pub(super) fn return_fact(&mut self, node: Node<'_>, id: &str) {
+    pub(super) fn return_fact(&mut self, node: Node<'_>, id: &str, qualified: &str) {
+        if self.lang == L::Rust
+            && let Some(ty) = node.child_by_field_name("return_type")
+        {
+            if let Some(target) = self.rust_type(ty, qualified.rsplit_once("::").map(|p| p.0), true)
+            {
+                self.facts.push(TypeFact {
+                    symbol_id: id.to_owned(),
+                    target,
+                    factory: false,
+                });
+            }
+            return;
+        }
+        if matches!(self.lang, L::JavaScript | L::TypeScript | L::Tsx)
+            && let Some(target) = self.js_object(node, qualified)
+        {
+            self.facts.push(TypeFact {
+                symbol_id: id.to_owned(),
+                target,
+                factory: false,
+            });
+            return;
+        }
         let decl = self
             .f(node, "return_type")
             .or_else(|| self.f(node, "result"));
@@ -272,13 +470,31 @@ impl<'a> WalkCtx<'a> {
         }
     }
 
-    fn binding_type(&self, d: Node<'_>) -> Option<(&'a str, bool)> {
+    fn binding_type(
+        &self,
+        d: Node<'_>,
+        name: &str,
+        slot: &mut Option<usize>,
+    ) -> Option<(&'a str, bool)> {
         if let Some(ty) = self.f(d, "type") {
             return Some((base_type(ty.trim_start_matches(':').trim()), false));
         }
         let v = d
             .child_by_field_name("value")
             .or_else(|| d.child_by_field_name("right"))?;
+        if self.lang == L::Rust {
+            *slot = self.rust_pattern(d, name).flatten();
+            let val = self.rust_expr(v, slot)?;
+            let (path, factory) = self.expr_receiver(val, true)?;
+            if factory
+                && is_ident(path)
+                && self.f(val, "arguments") == Some("()")
+                && let Some(inner) = self.closure_factory(d, path)
+            {
+                return Some((inner, true));
+            }
+            return Some((path, factory));
+        }
         self.expr_receiver(v, true)
     }
 
@@ -297,9 +513,7 @@ impl<'a> WalkCtx<'a> {
             (L::Python, "call") => self
                 .f(v, "function")
                 .filter(|s| s.starts_with(char::is_uppercase)),
-            (L::Rust, "call_expression") => {
-                self.f(v, "function")?.strip_suffix("::new").map(base_type)
-            }
+
             _ => None,
         }
     }
@@ -325,7 +539,7 @@ impl<'a> WalkCtx<'a> {
         }
         (!ms.is_empty()).then_some(())?;
         let base = self.expression_type(e).or_else(|| {
-            self.owner(e, self.txt(e), o)
+            self.owner(e, self.txt(e), o, &mut None)
                 .filter(|(_, f)| !f)
                 .map(|(t, _)| t)
         })?;
@@ -353,7 +567,11 @@ impl<'a> WalkCtx<'a> {
                     let t = self.txt(val);
                     let ty = self
                         .expression_type(val)
-                        .or_else(|| self.owner(it, t, o).filter(|(_, f)| !f).map(|(x, _)| x))
+                        .or_else(|| {
+                            self.owner(it, t, o, &mut None)
+                                .filter(|(_, f)| !f)
+                                .map(|(x, _)| x)
+                        })
                         .or_else(|| self.import_names.contains(t).then_some(t));
                     hit = ty.map(|ty| (ty.to_owned(), k.to_owned()));
                 }
@@ -362,7 +580,13 @@ impl<'a> WalkCtx<'a> {
         })
     }
 
-    fn owner<'b>(&self, n: Node<'_>, r: &'b str, o: Option<&'b str>) -> Option<(&'b str, bool)>
+    fn owner<'b>(
+        &self,
+        n: Node<'_>,
+        r: &'b str,
+        o: Option<&'b str>,
+        slot: &mut Option<usize>,
+    ) -> Option<(&'b str, bool)>
     where
         'a: 'b,
     {
@@ -416,7 +640,7 @@ impl<'a> WalkCtx<'a> {
                     .named_children(&mut ps.walk())
                     .find(|x| self.binds(*x, r))
             {
-                return Some(self.binding_type(param));
+                return Some(self.binding_type(param, r, slot));
             }
             if self.lang == L::Rust && p.kind() == "function_item" {
                 return Some(None);
@@ -424,13 +648,196 @@ impl<'a> WalkCtx<'a> {
             if has_word(BLKS, p.kind()) {
                 let mut hit = None;
                 scan_block_decls(p, cur.start_byte(), true, |it| {
-                    hit = self.binds(it, r).then_some(it).or(hit);
+                    if self.binds(it, r) {
+                        hit = Some(Some(it));
+                    } else if self.lang == L::Rust
+                        && let Some(pat) = it.child_by_field_name("pattern")
+                        && pat.kind().ends_with("_pattern")
+                        && self.pattern_shadows(pat, r)
+                    {
+                        // Unsupported destructuring can shadow an outer receiver.
+                        // Block the unique same-file method heuristic as well.
+                        hit = Some(None);
+                    }
                 });
-                return hit.map(|decl| self.binding_type(decl));
+                return hit.map(|decl| match decl {
+                    Some(d) => self.binding_type(d, r, slot),
+                    None => Some(("@pattern", false)),
+                });
             }
             None
         })
         .flatten()
+    }
+
+    fn js_properties(&self, obj: Node<'_>) -> Vec<(&'a str, &'a str, bool)> {
+        obj.named_children(&mut obj.walk())
+            .take(64)
+            .filter_map(|p| {
+                let (key, value, inline) = match p.kind() {
+                    "shorthand_property_identifier" => (self.txt(p), self.txt(p), false),
+                    "method_definition" => {
+                        let key = self.f(p, "name")?;
+                        (key, key, true)
+                    }
+                    "pair" => {
+                        let key = self.f(p, "key")?;
+                        let value = p.child_by_field_name("value")?;
+                        match value.kind() {
+                            "identifier" => (key, self.txt(value), false),
+                            "arrow_function" | "function_expression" => (key, key, true),
+                            _ => return None,
+                        }
+                    }
+                    _ => return None,
+                };
+                (is_ident(key) && is_ident(value)).then_some((key, value, inline))
+            })
+            .collect()
+    }
+
+    fn js_object(&mut self, node: Node<'_>, qualified: &str) -> Option<String> {
+        let body = node.child_by_field_name("body")?;
+        let mut obj = if node.kind() == "arrow_function" && body.kind() != "statement_block" {
+            body
+        } else {
+            let ret = last_child(body)?;
+            if ret.kind() != "return_statement" {
+                return None;
+            }
+            let value = ret.named_child(0)?;
+            if value.kind() == "identifier" {
+                let mut init = None;
+                scan_block_decls(body, ret.start_byte(), false, |d| {
+                    if self.f(d, "name") == Some(self.txt(value))
+                        && d.parent()
+                            .is_some_and(|p| self.txt(p).starts_with("const "))
+                    {
+                        init = d.child_by_field_name("value");
+                    }
+                });
+                init?
+            } else {
+                value
+            }
+        };
+        if obj.kind() == "parenthesized_expression" {
+            obj = obj.named_child(0)?;
+        }
+        if obj.kind() != "object" {
+            return None;
+        }
+        self.object_owners
+            .insert(obj.start_byte(), qualified.to_owned());
+        let entries = self
+            .js_properties(obj)
+            .into_iter()
+            .map(|(key, value, inline)| {
+                if inline {
+                    format!("{key}={qualified}.{value}")
+                } else {
+                    format!("{key}={value}")
+                }
+            })
+            .collect::<Vec<_>>();
+        Some(format!("@obj:{}", entries.join(",")))
+    }
+
+    // Only direct members of an exported or returned literal own symbols.
+    pub(super) fn object_members(
+        &mut self,
+        obj: Node<'_>,
+        owner: Option<&str>,
+        src: &str,
+        depth: usize,
+    ) {
+        for child in obj.named_children(&mut obj.walk()) {
+            let member = match child.kind() {
+                "method_definition" => self.f(child, "name").map(|key| (key, child, K::Method)),
+                "pair" => self
+                    .f(child, "key")
+                    .zip(child.child_by_field_name("value"))
+                    .filter(|(_, v)| matches!(v.kind(), "function_expression" | "arrow_function"))
+                    .map(|(key, v)| (key, v, K::Function)),
+                _ => None,
+            };
+            if let Some((key, fun, kind)) = member.filter(|(key, _, _)| is_ident(key)) {
+                let q = join_qname(owner, ".", key);
+                let id = self.push_fn(
+                    (child, fun),
+                    (key, &q, kind, self.vis(child, key, owner.is_none())),
+                );
+                self.walk_field(fun, "body", None, Some(&id), depth + 1);
+            } else {
+                self.walk(child, None, Some(src), false, depth + 1);
+            }
+        }
+    }
+
+    pub(super) fn common_js(&mut self, n: Node<'_>, src: &str, depth: usize) -> Option<()> {
+        let lhs = self.f(n, "left")?;
+        let value = n.child_by_field_name("right")?;
+        let line = Self::line(n);
+        let key = if lhs == "module.exports" {
+            if value.kind() == "object" {
+                for (key, local, _) in self.js_properties(value) {
+                    self.cjs_exports.push((key, local, line));
+                }
+                self.object_members(value, None, src, depth);
+                return Some(());
+            }
+            "default"
+        } else {
+            lhs.strip_prefix("module.exports.")
+                .or_else(|| lhs.strip_prefix("exports."))?
+        };
+        if !is_ident(key) {
+            return None;
+        }
+        match value.kind() {
+            "identifier" => self.cjs_exports.push((key, self.txt(value), line)),
+            "function_expression" | "arrow_function" => {
+                let id = self.push_fn((n, value), (key, key, K::Function, ("pub", true)));
+                self.walk_field(value, "body", None, Some(&id), depth);
+            }
+            "call_expression" if self.f(value, "function") == Some("require") => {
+                let arg = value.child_by_field_name("arguments")?.named_child(0)?;
+                if arg.kind() != "string" {
+                    return None;
+                }
+                let path = clean_ident(self.txt(arg));
+                self.import(
+                    src,
+                    ("*", if key == "default" { "" } else { key }, &path),
+                    line,
+                    true,
+                );
+            }
+            _ => return None,
+        }
+        Some(())
+    }
+
+    fn finish_exports(&mut self) {
+        for (key, local, line) in std::mem::take(&mut self.cjs_exports) {
+            if let Some(sym) = self.symbols.iter_mut().find(|s| s.qualified_name == local) {
+                sym.is_exported = true;
+                sym.visibility = "pub".to_owned();
+                if key == "default" {
+                    sym.signature = format!("export default {}", sym.signature);
+                }
+                if key != local {
+                    self.import(self.file_sym_id, (local, key, "@local"), line, true);
+                }
+            } else if let Some(e) = self.edges.iter().find(|e| {
+                e.edge_kind == E::Imports
+                    && e.dst_qualifier == local
+                    && !e.dst_name.starts_with("export:")
+            }) {
+                let (name, scope) = (e.dst_name.clone(), e.dst_scope_rel.clone());
+                self.import(self.file_sym_id, (&name, key, &scope), line, true);
+            }
+        }
     }
 
     fn js_require(&mut self, n: Node<'_>, src: &str, line: u32) {
@@ -495,11 +902,18 @@ impl<'a> WalkCtx<'a> {
             let ds = (mem.is_empty() && is_js)
                 .then(|| self.destructured(n, raw, owner))
                 .flatten();
+            let mut slot = None;
             let (raw, inferred) = match ds.as_ref() {
                 Some((ty, key)) => (key.as_str(), Some((ty.as_str(), false))),
                 None if (simple && (!static_p || prefix == "Self")) || prefix == "super()" => {
-                    (raw, self.owner(n, prefix, owner))
+                    (raw, self.owner(n, prefix, owner, &mut slot))
                 }
+                None if self.lang == L::Rust && !static_p => (
+                    raw,
+                    receiver
+                        .and_then(|v| self.rust_expr(v, &mut slot))
+                        .and_then(|v| self.expr_receiver(v, true)),
+                ),
                 None => (
                     raw,
                     receiver
@@ -524,14 +938,46 @@ impl<'a> WalkCtx<'a> {
                     self.type_ref(src, qual, line);
                 }
             }
+            // Keep the conventional constructor spelling for search. Resolution
+            // still checks the factory's actual return fact before binding it.
+            if self.lang == L::Rust
+                && let Some(ty) = fac.and_then(|path| path.strip_suffix("::new"))
+            {
+                qual = ty;
+            }
             let mut scope = match fac {
-                Some(s) => format!("@factory:{s}"),
+                Some(path) => {
+                    let mut scope = format!("@factory:{path}");
+                    if self.lang == L::Rust
+                        && let Some((base, method)) = path.split_once('.')
+                    {
+                        let mut base_slot = None;
+                        if let Some((ty, factory)) = self.owner(n, base, owner, &mut base_slot) {
+                            if factory && !ty.contains('.') {
+                                scope = format!("@factory:{ty}");
+                                if let Some(i) = base_slot {
+                                    scope.push_str(&format!("#{i}"));
+                                }
+                                scope.push_str(&format!(">{method}"));
+                            } else if !factory {
+                                scope = format!("@factory:{ty}::{method}");
+                            }
+                        }
+                    }
+                    if let Some(idx) = slot {
+                        scope.push_str(&format!("#{idx}"));
+                    }
+                    scope
+                }
                 None if matches!(self.lang, L::Rust | L::Go) => qual.to_owned(),
                 None if tgt.kind() == "member_expression" => receiver
                     .and_then(|r| self.js_chain(r, owner))
                     .unwrap_or_default(),
                 None => String::new(),
             };
+            if qual == "@pattern" {
+                qual = "";
+            }
             if receiver.is_some() && !static_p && qual.is_empty() && scope.is_empty() {
                 // A typed generic call (and its immediate continuation) carries
                 // evidence beyond a common JavaScript method spelling.
@@ -571,6 +1017,7 @@ impl<'a> WalkCtx<'a> {
     }
 
     pub(super) fn finish(&mut self) {
+        self.finish_exports();
         const RS: &str = "ok some err box vec arc rc string matches println eprintln panic assert \
             assert_eq assert_ne debug_assert unwrap expect map_err ok_or ok_or_else is_some \
             is_none is_ok is_err is_some_and and_then unwrap_or unwrap_or_else unwrap_or_default \

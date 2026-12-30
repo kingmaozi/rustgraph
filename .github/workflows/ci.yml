@@ -35,6 +35,9 @@ jobs:
           ./target/release/rustgraph --version
           python3 - <<'PY'
           import json
+          import os
+          import select
+          import time
           import shutil
           import subprocess
           import tempfile
@@ -42,7 +45,7 @@ jobs:
 
           binary = str(Path("./target/release/rustgraph").resolve())
           version_out = subprocess.run(
-              [binary, "--version"], check=True, capture_output=True, text=True
+              [binary, "--version"], check=True, capture_output=True, text=True, timeout=15
           ).stdout.strip()
           expected_version = version_out.split()[-1]
           expected_tools = [
@@ -73,9 +76,19 @@ jobs:
                   proc.stdin.write(json.dumps(obj) + "\n")
                   proc.stdin.flush()
 
+              pending = bytearray()
+
               def recv():
-                  line = proc.stdout.readline()
-                  assert line, "server closed stdout unexpectedly"
+                  deadline = time.monotonic() + 15
+                  while b"\n" not in pending:
+                      remaining = max(0, deadline - time.monotonic())
+                      if not remaining or not select.select([proc.stdout], [], [], remaining)[0]:
+                          raise subprocess.TimeoutExpired(proc.args, 15)
+                      chunk = os.read(proc.stdout.fileno(), 65536)
+                      assert chunk, "server closed stdout unexpectedly"
+                      pending.extend(chunk)
+                  line, _, rest = pending.partition(b"\n")
+                  pending[:] = rest
                   return json.loads(line)
 
               send({
@@ -98,11 +111,21 @@ jobs:
               if proc is not None:
                   try:
                       proc.stdin.close()
-                  except Exception:
-                      pass
-                  proc.terminate()
-                  proc.wait(timeout=10)
-              shutil.rmtree(tmp, ignore_errors=True)
+                      proc.terminate()
+                      proc.wait(timeout=5)
+                  except (OSError, subprocess.TimeoutExpired):
+                      try:
+                          proc.kill()
+                      except OSError:
+                          pass
+                      try:
+                          proc.wait(timeout=5)
+                      except (OSError, subprocess.TimeoutExpired) as exc:
+                          raise RuntimeError("MCP process cleanup failed") from exc
+                  finally:
+                      shutil.rmtree(tmp, ignore_errors=True)
+              else:
+                  shutil.rmtree(tmp, ignore_errors=True)
           PY
 
   deny:

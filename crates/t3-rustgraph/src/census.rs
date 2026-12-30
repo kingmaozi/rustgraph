@@ -131,6 +131,12 @@ pub(crate) fn git_output(root: &Path, args: &[&str]) -> Option<std::process::Out
     }
     let out = git_command()
         .env("GIT_OPTIONAL_LOCKS", "0")
+        .args([
+            "-c",
+            "core.fsmonitor=false",
+            "-c",
+            "core.untrackedCache=false",
+        ])
         .arg("-C")
         .arg(root)
         .args(args)
@@ -171,7 +177,13 @@ fn git_status(project_root: &Path) -> Option<(String, BTreeSet<String>, BTreeSet
     let prefix = if project_root.join(".git").exists() {
         String::new()
     } else {
-        git_text(project_root, &["rev-parse", "--show-prefix"])
+        // Porcelain paths are root-relative. Keep any whitespace in a
+        // subdirectory name and remove only rev-parse's line terminator.
+        let prefix = git_output(project_root, &["rev-parse", "--show-prefix"])?;
+        String::from_utf8(prefix.stdout)
+            .ok()?
+            .strip_suffix('\n')?
+            .to_owned()
     };
     let mut changed = BTreeSet::new();
     let mut deleted = BTreeSet::new();
@@ -184,6 +196,9 @@ fn git_status(project_root: &Path) -> Option<(String, BTreeSet<String>, BTreeSet
     while let Some(entry) = entries.next() {
         if let Some(oid) = entry.strip_prefix("# branch.oid ") {
             head = oid.get(..12).unwrap_or_default().to_owned();
+            continue;
+        }
+        if entry.is_empty() {
             continue;
         }
         let fields = match entry.as_bytes().first()? {
@@ -540,7 +555,7 @@ pub fn module_bucket_for_path(rel_path: &str) -> String {
     parts[0].to_owned()
 }
 
-fn has_git_marker(root: &Path) -> bool {
+pub(crate) fn has_git_marker(root: &Path) -> bool {
     root.ancestors().any(|p| p.join(".git").exists())
 }
 
@@ -550,12 +565,22 @@ pub(crate) fn git_snapshot(
     root: &Path,
     ignore: &IgnoreRules,
 ) -> Option<(String, (String, BTreeSet<String>))> {
+    let (head, mut paths, deleted) = git_status(root)?;
+    paths.extend(deleted);
+    // An empty fingerprint disables partial census without losing dirty paths.
+    let fingerprint = exclude_stamp(root)
+        .map(|stamp| format!("{stamp}:{}", ignore.fingerprint))
+        .unwrap_or_default();
+    Some((head, (fingerprint, paths)))
+}
+
+fn exclude_stamp(root: &Path) -> Option<String> {
     let git = root.join(".git");
     if !git.is_dir() {
         return None;
     }
-    let fingerprint = match std::fs::metadata(git.join("info/exclude")) {
-        Ok(m) => format!(
+    match std::fs::metadata(git.join("info/exclude")) {
+        Ok(m) => Some(format!(
             "{}:{}",
             m.modified()
                 .ok()?
@@ -563,19 +588,25 @@ pub(crate) fn git_snapshot(
                 .ok()?
                 .as_nanos(),
             m.len()
-        ),
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => "absent".to_owned(),
-        Err(_) => return None,
-    };
-    let fingerprint = format!("{fingerprint}:{}", ignore.fingerprint);
-    let (head, mut paths, deleted) = git_status(root)?;
-    paths.extend(deleted);
-    (!head.is_empty() && paths.len() <= 64).then_some((head, (fingerprint, paths)))
+        )),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Some("absent".to_owned()),
+        Err(_) => None,
+    }
 }
 
-fn git_command() -> Command {
+pub(crate) fn git_command() -> Command {
     let mut command = Command::new("git");
     for variable in [
+        "GIT_DIR",
+        "GIT_WORK_TREE",
+        "GIT_INDEX_FILE",
+        "GIT_COMMON_DIR",
+        "GIT_OBJECT_DIRECTORY",
+        "GIT_ALTERNATE_OBJECT_DIRECTORIES",
+        "GIT_NAMESPACE",
+        "GIT_SUPER_PREFIX",
+        "GIT_CONFIG_PARAMETERS",
+        "GIT_CONFIG_COUNT",
         "GIT_TRACE",
         "GIT_TRACE_SETUP",
         "GIT_TRACE_PERFORMANCE",
