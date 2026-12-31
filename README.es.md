@@ -1,0 +1,306 @@
+# RustGraph
+
+[![CI](https://github.com/kingmaozi/rustgraph/actions/workflows/ci.yml/badge.svg)](https://github.com/kingmaozi/rustgraph/actions/workflows/ci.yml)
+[![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
+[![Release](https://img.shields.io/badge/Release-v0.2.0-brightgreen.svg)](https://github.com/kingmaozi/rustgraph/releases/tag/v0.2.0)
+![Rust: 100% Safe](https://img.shields.io/badge/Rust-100%25%20Safe-orange.svg)
+![15 Languages](https://img.shields.io/badge/Languages-15-informational.svg)
+![Zero Network](https://img.shields.io/badge/Network-Zero%20%2F%20Local--Only-success.svg)
+
+[English](README.md) | [简体中文](README.zh-CN.md) | [日本語](README.ja.md) | [한국어](README.ko.md) | **Español**
+
+Motor de grafo de código y servidor MCP en un único binario Rust 100% seguro, diseñado para búsqueda ultrarrápida de símbolos, trazado de llamadas, análisis de impacto, selección precisa de pruebas y paquetes de contexto acotados para agentes. Cero red, cero telemetría y aislamiento estricto de overlays en `worktrees` de Git.
+
+## Puntos destacados
+
+- **Ahorro masivo de tokens (`-78%` a `-99.7%`) y protección de cuotas de IA**: Sustituye la lectura ciega de archivos y diffs completos por paquetes de contexto acotados y ordenados por grafo (`context_pack`, `blast_siblings`, `impact_diff`, `review_brief <= 4 KB`) y salida compacta `format: "markdown"` en 11 de las 12 herramientas MCP (`rustgraph_read_evidence` `-82.0%` / `5.6×`; las 8 herramientas de grafo combinadas `-57.43%` / `2.35×`). Una sola llamada `context_pack(include_diff=true)` reduce otro `-63.7%` de bytes y `-52.4%` de latencia P50 frente a cadenas de 3 herramientas, aplanando picos de tokens y ráfagas de llamadas.
+- **Huella mínima en binario, disco y RAM**: Un único binario Rust de `~30 MiB` para los 15 lenguajes (`~10 MiB` para los 6 lenguajes núcleo mediante recorte de features de `t3-rustgraph`), `7×–11×` más ligero que las alternativas con Node, Python o daemons, sin Node.js, Python, Docker ni motores LLM/embeddings locales. Índice SQLite de `31–50 MiB` en repositorios de 436–598 archivos (`3.5×–7.3×` menor), snapshot CSR residente de `11.0–12.6 MiB`, pico RSS de `74–114 MiB` en indexado en frío (`~143–149 MiB` en MCP persistente, `14×–27×` menos RAM) y tope estricto LRU multi-repositorio de `90 MiB`.
+- **Indexado veloz, consultas submilisegundo y hooks `< 5 ms` sin escrituras**: `0.93 s` de indexado en frío sobre un monorepo de 598 archivos (`16.5×` más rápido que `colbymchenry/codegraph`, `284×` más rápido que `CodeGraphContext`), `31–66 ms` de sincronización incremental de un archivo, `5–13 ms` en no-op; consultas CSR en proceso de `4.63–36.2 µs` (`0.26–0.30 ms` P50 en MCP persistente, `3.47 ms` P50 en arranque en frío MCP) y apertura de hook de solo lectura sin escrituras en `0.20–0.24 ms` P50.
+- **Análisis de alta precisión en 15 lenguajes y detección de bugs consciente del diff**: Extracción Tree-sitter para 15 lenguajes (Rust, TypeScript/TSX, JavaScript, Python, Go, SQL, Shell, Swift, C, C++, PowerShell, Java, Kotlin, Objective-C y Zig) más DDL SQL determinista (8 combinaciones opcionales de features, por defecto `lang-all`). F1 `0.8837` sin filtro / `0.9548` con `--lang` (`97.94%` de recall) en el benchmark oro de 35 tareas y 6 lenguajes; `100.0%` de recall y `0` falsos positivos en la suite Wave 2 de 44 casos entre archivos en 4 lenguajes; líneas base en memoria automáticas con `git cat-file --batch` para `public_api_guard` (`0% -> 100%` recall), cobertura completa de renombrados `git mv` (`0% -> 100%`), `0` falsos positivos en ediciones solo de comentarios y `select_minimal_tests` de 3 saltos consciente de obligaciones (`0% -> 100%` recall).
+- **Rust 100% seguro y aislamiento estricto de `worktrees` de Git**: `#![forbid(unsafe_code)]` en `rustgraph-mcp` y `t3-core`; SQLite `STRICT` (`schema_version = 3`, 12 tablas auxiliares `WITHOUT ROWID`, journal `DELETE` sin residuos `-wal`/`-shm`, `auto_vacuum = INCREMENTAL`); VFS de solo lectura sin escrituras (`t3_strict_ro`) con protección fail-closed de cabecera WAL; los `worktrees` enlazados se superponen sobre el ámbito base sin filtraciones cruzadas.
+
+## Impacto medido en todo el ciclo de vida del proyecto
+
+Programar con IA en proyectos reales no es una búsqueda aislada, sino un ciclo continuo de 5 etapas: explorar, extraer, codificar, probar/compilar y revisar/desplegar. RustGraph opera de extremo a extremo como un único binario local sin red:
+
+```mermaid
+flowchart LR
+    RG["Binario local rustgraph (Cero red · Cero telemetría)"]
+    S1["1. Explorar · skeleton & context_pack (-99.71%)"]
+    S2["2. Extraer · context_pack_v3 & read_evidence (-82.0%)"]
+    S3["3. Codificar · blast_siblings & llamadas entre archivos (100%)"]
+    S4["4. Probar y compilar · select_minimal_tests (0% → 100%)"]
+    S5["5. Revisar y desplegar · review_brief ≤ 4 KB & API guard"]
+    RG --> S1
+    S1 --> S2
+    S2 --> S3
+    S3 --> S4
+    S4 --> S5
+    S5 -.-> S1
+```
+
+### Protección de cuotas de IA y reducción del riesgo de límites de tasa y restricciones de cuenta
+
+En repositorios medianos y grandes, un agente de código sin grafo estructural suele recurrir a la lectura ciega: cargar **15–42 archivos completos** y diffs de varios megabytes (**`500K–5.4M` caracteres** en un solo turno) mientras dispara ráfagas repetitivas de `grep` y `read_file`. Ese patrón agota rápidamente las cuotas de 5 horas o diarias, dispara con frecuencia los **límites de tasa TPM / RPM** del proveedor y eleva el riesgo de que los picos anómalos de tráfico automatizado de alta frecuencia activen alertas o restricciones en la cuenta de suscripción.
+
+RustGraph resuelve esta **causa raíz de ingeniería** directamente en tu máquina — **100% local, cero red, cero telemetría**:
+
+- Comprime la lectura ciega de archivos y diffs completos entre **`-78%` y `-99.7%`**, manteniendo cada turno dentro de presupuestos estrictos de bytes ordenados por grafo.
+- Condensa cadenas de 3 o más consultas de grafo y diff en una única llamada `context_pack(include_diff=true)` (**`-63.7%`** menos bytes y **`-52.4%`** menos latencia P50 frente a una cadena de 3 herramientas).
+- Aplana de raíz los picos de tokens y las tormentas de llamadas a herramientas para que los flujos intensivos de desarrollo asistido por IA operen de forma sostenible en franjas de cuota sanas, eficientes y de bajo riesgo.
+
+### Comparativa medida por etapa del ciclo de vida (5 etapas)
+
+| Etapa | Primitivas de RustGraph | Mejora medida en flujos reales |
+|---|---|---|
+| **1. Exploración (`Explore`)** | `skeleton` + `context_pack` | La localización de lógica núcleo en un repositorio de 553 archivos baja de **`2,051K → 6.0K` caracteres** (**`-99.71%`**, ahorrando `~511k–584k` tokens por llamada); la exploración de arquitectura se reduce **`-96.80%`**; el benchmark oro de 6 lenguajes y 35 tareas alcanza F1 **`0.9548`** (`--lang`, recall **`97.94%`**; sin filtro **`0.8837`**); ruido de bundles/minificados eliminado al **`100%`**. |
+| **2. Extracción precisa (`Extract`)** | `context_pack_v3` + `read_evidence` | `context_pack_v3` recorta otro **`-78.2%` a `-83.1%`** sobre v2/JSON; `read_evidence` en Markdown compacto ahorra **`-82.0%` (`5.6×`)** y `read_evidence_fair` multiplica **`9×`** la cobertura equitativa multi-archivo; las 8 herramientas de grafo en Markdown ahorran **`-57.43%` (`2.35×`)** en conjunto; un único `context_pack(include_diff=true)` ahorra **`-63.7%`** en bytes y **`-52.4%`** en latencia P50 frente a encadenar 3 herramientas. |
+| **3. Codificación segura (`Code`)** | `blast_siblings` + grafo de llamadas y renombrados | El análisis previo de radio de impacto y funciones hermanas ahorra **`-98.36%`** de caracteres; en Wave 2 (4 lenguajes, 44 casos entre archivos) el recall sube de **`54.5% → 100.0%`** (falsos positivos **`6 → 0`**); los renombrados multilínea con `git mv` (movimiento puro y movimiento con edición en cabecera) pasan de **`0% → 100%`** de recall de archivo completo para localizar llamadores y hermanos antes de editar. |
+| **4. Pruebas selectivas y compilación (`Test & Build`)** | `select_minimal_tests` + obligaciones diff R11 | Combina recorrido inverso de 3 saltos + afinidad de importaciones de prueba + obligaciones reales `impact_between` de R11 (llamadores eliminados, importadores tras renombrado y consumidores de contrato entre lenguajes `routes.ts -> client.ts -> client.test.ts`), elevando la cobertura de obligaciones y el recall de pruebas selectivas de **`0% → 100%`**. Ejecutar primero las pruebas impactadas detecta referencias rotas y fallos de compilación antes de la suite completa — verificado de forma continua en la CI zero-trust de RustGraph (**`456/456`** nextest, **`461/461`** en 3 ejecuciones consecutivas con `0` flakes, `clippy -D warnings`, `cargo deny` y los 3 jobs de GitHub Actions en `ubuntu-latest`, `macos-latest` y `cargo-deny` en verde). |
+| **5. Revisión y despliegue (`Review & Ship`)** | `review_brief` + `public_api_guard` + hook solo lectura | Tope estricto **`<= 4 KB`** (`-82.4%` / `5.7×`); la línea base en memoria mediante un solo proceso `git cat-file --batch` logra **`100%`** de recall en 3 clases frecuentes de bugs escapados + `public_api_guard` en modo `base_files` con recall de rupturas de API pública **`0% → 100%`** (incluso con `0` llamadores internos) + **`0%`** de fuga de ruido preexistente + **`0`** falsos positivos en cambios solo de comentarios; aislamiento estricto de `worktrees` enlazados de Git + hook de solo lectura sin escrituras en **`0.20–0.24 ms`**. |
+
+## Instalación y compilación
+
+Requiere la toolchain de Rust `1.100.1` fijada en `rust-toolchain.toml`.
+
+```bash
+cargo install --git https://github.com/kingmaozi/rustgraph rustgraph-mcp
+```
+
+O compilar desde el código fuente:
+
+```bash
+git clone https://github.com/kingmaozi/rustgraph.git
+cd rustgraph
+cargo build --release -p rustgraph-mcp
+./target/release/rustgraph --version
+```
+
+## Inicio rápido
+
+Indexa un repositorio y consúltalo desde la CLI:
+
+```bash
+rustgraph --root /path/to/repo index
+rustgraph --root /path/to/repo status
+rustgraph --root /path/to/repo search handle_request --limit 10 --format markdown
+```
+
+Orden de resolución del directorio de datos: bandera `--data-dir`, variable de entorno `RUSTGRAPH_DATA_DIR`, `$XDG_CACHE_HOME/rustgraph` y `$HOME/.cache/rustgraph`. Inicia el servidor MCP con `rustgraph mcp --root /path/to/repo` (añade `--readonly` para atender consultas sin disparar sincronizaciones).
+
+## Configuración de clientes MCP
+
+### Claude Code
+
+```bash
+claude mcp add rustgraph -- rustgraph mcp --root /path/to/repo
+```
+
+Archivo `.mcp.json` a nivel de proyecto:
+
+```json
+{
+  "mcpServers": {
+    "rustgraph": {
+      "command": "rustgraph",
+      "args": ["mcp", "--root", "/path/to/repo"]
+    }
+  }
+}
+```
+
+### Codex CLI
+
+Añade en `~/.codex/config.toml`:
+
+```toml
+[mcp_servers.rustgraph]
+command = "rustgraph"
+args = ["mcp", "--root", "/path/to/repo"]
+```
+
+### Cursor
+
+Archivo `.cursor/mcp.json` a nivel de proyecto:
+
+```json
+{
+  "mcpServers": {
+    "rustgraph": {
+      "command": "rustgraph",
+      "args": ["mcp", "--root", "/path/to/repo"]
+    }
+  }
+}
+```
+
+### Cliente MCP genérico
+
+Cualquier cliente MCP sobre stdio usa el mismo formato; define `RUSTGRAPH_DATA_DIR` en `env` para fijar el directorio de datos en disco:
+
+```json
+{
+  "mcpServers": {
+    "rustgraph": {
+      "command": "rustgraph",
+      "args": ["mcp", "--root", "/path/to/repo"],
+      "env": { "RUSTGRAPH_DATA_DIR": "/path/to/rustgraph-data" }
+    }
+  }
+}
+```
+
+## Herramientas MCP
+
+El servidor expone 12 herramientas `rustgraph_*` sobre stdio JSON-RPC (`initialize`, `tools/list`, `tools/call`):
+
+| Herramienta | Obligatorios | Opcionales | Propósito |
+|---|---|---|---|
+| `rustgraph_status` | — | `sync` | Estadísticas del índice |
+| `rustgraph_skeleton` | — | `max_modules`, `max_hubs`, `format` | Resumen de módulos y hubs |
+| `rustgraph_search` | `query` | `lang`, `kind`, `limit`, `format` | Buscar símbolos por nombre |
+| `rustgraph_callers` | `symbol` | `depth`, `limit`, `format` | Trazar llamadas entrantes |
+| `rustgraph_callees` | `symbol` | `depth`, `limit`, `format` | Trazar llamadas salientes |
+| `rustgraph_impact` | `symbol` | `depth`, `format` | Símbolos y archivos afectados |
+| `rustgraph_blast_siblings` | `targets` | `depth`, `max_siblings`, `max_tests`, `format` | Impacto, hermanos y pruebas |
+| `rustgraph_context_pack` | — | `query`, `symbols`, `files`, `changes`, `base_ref`, `include_diff`, `lang`, `budget_bytes`, `max_anchors`, `max_evidence`, `max_tests`, `format` | Paquete acotado de evidencia (admite modo consciente del diff) |
+| `rustgraph_read_evidence` | `refs` | `prev_stamps`, `max_total_bytes`, `max_bytes_per_snippet`, `format` | Leer fragmentos de evidencia |
+| `rustgraph_review_brief` | — | `changes`, `base_ref`, `budget_bytes`, `max_depth`, `max_tests`, `format` | Resumen de revisión de un diff o rangos |
+| `rustgraph_cochange_peers` | `paths` | `limit`, `format` | Archivos modificados juntos con frecuencia |
+| `rustgraph_select_tests` | Al menos uno de: `changed_files`, `changes`, `base_ref`, `include_diff=true` | `max_tests`, `format` (admite combinar las 4 entradas) | Plan mínimo de pruebas (las entradas diff incluyen cobertura de obligaciones) |
+
+11 de las 12 herramientas aceptan `format` (`markdown` o `json`): `rustgraph_context_pack` y `rustgraph_review_brief` usan `markdown` por defecto, mientras que las otras 9 (`rustgraph_skeleton`, `rustgraph_search`, `rustgraph_callers`, `rustgraph_callees`, `rustgraph_impact`, `rustgraph_blast_siblings`, `rustgraph_read_evidence`, `rustgraph_cochange_peers`, `rustgraph_select_tests`) mantienen `json` por defecto por compatibilidad hacia atrás. Las listas (`targets`, `symbols`, `files`, `paths`, `changed_files`) aceptan arreglos de cadenas; `refs` recibe referencias de evidencia devueltas por `rustgraph_context_pack`; `changes` recibe objetos `ChangedRange`; al indicar `include_diff=true` o `base_ref`, `rustgraph_context_pack` y `rustgraph_select_tests` calculan automáticamente el diff del árbol de trabajo o respecto a `base_ref` cargando líneas base en memoria mediante `git cat-file --batch`.
+
+## Referencia CLI
+
+```text
+rustgraph [--root DIR] [--data-dir DIR] COMMAND
+  mcp [--readonly]
+  index | status | hook [--prompt TEXT]
+  skeleton [--max-modules N] [--max-hubs N] [--format markdown|json]
+  search QUERY [--lang LANG] [--kind KIND] [--limit N] [--format markdown|json]
+  callers SYMBOL | callees SYMBOL [--depth N] [--limit N] [--format markdown|json]
+  impact SYMBOL [--depth N] [--format markdown|json]
+  blast-siblings --target T... [--depth N] [--max-siblings N] [--max-tests N] [--format markdown|json]
+  cochange-peers --path P... [--limit N] [--format markdown|json]
+  context-pack [--diff] [--base REF] [--changes-json JSON] [--query Q] [--symbol S]... [--file F]... [--budget N] [--format markdown|json]
+  review-brief [--base REF] [--changes-json JSON] [--budget N] [--format markdown|json]
+  select-tests [--diff] [--base REF] [--changes-json JSON] [--file F]... [--max-tests N] [--format markdown|json]
+  --version, -V | --help, -h
+```
+
+Ejemplos:
+
+```bash
+rustgraph --root /path/to/repo hook --prompt "fix login timeout"
+rustgraph skeleton --max-modules 12 --format markdown
+rustgraph search parse_config --lang rust --limit 10 --format markdown
+rustgraph callers handle_request --depth 2 --format markdown
+rustgraph callees handle_request --depth 2 --format markdown
+rustgraph impact handle_request --depth 2 --format markdown
+rustgraph blast-siblings --target handle_request --depth 2 --format markdown
+rustgraph cochange-peers --path src/lib.rs --limit 10 --format markdown
+rustgraph context-pack --symbol handle_request --budget 4096 --format markdown
+rustgraph context-pack --diff --budget 4096 --format markdown
+rustgraph review-brief --base main --format markdown
+rustgraph select-tests --diff --max-tests 10 --format markdown
+rustgraph select-tests --base main --max-tests 10 --format markdown
+rustgraph --root /path/to/repo mcp --readonly
+```
+
+## Impacto medido, benchmarks y huella de recursos
+
+Todas las mediciones provienen de compilaciones Release en Apple Silicon (macOS) dentro de directorios temporales aislados, documentadas en [docs/BENCHMARK_VS_CODEGRAPH.md](docs/BENCHMARK_VS_CODEGRAPH.md) y [CHANGELOG.md](CHANGELOG.md). Los niveles de latencia (CSR en proceso, MCP stdio persistente y subproceso CLI en frío) se informan por separado para mantener comparaciones estrictamente equivalentes.
+
+### 1. Ahorro de tokens y compresión de contexto (frente a lectura ciega de archivos / diffs)
+
+Medido en un **monorepo real multilenguaje de 553 archivos** (~13.9k símbolos / ~89.9k aristas) comparando el recuento exacto de caracteres en disco de archivos/diffs completos frente a las respuestas acotadas de RustGraph (ahorro estimado a `3.5–4.0` caracteres/token):
+
+| Escenario de trabajo | Línea base tradicional (archivos / diff) | Salida acotada de RustGraph | Reducción | Tokens ahorrados est. / llamada |
+|---|---:|---:|---:|---:|
+| Localización de funcionalidad núcleo (`context_pack` vs. 42 archivos) | 2,051,520 caracteres | **6,046 caracteres** | **-99.71%** | **~511k–584k** |
+| Radio de impacto y hermanos previos a editar (`blast_siblings` vs. 15 archivos) | 477,208 caracteres | **7,829 caracteres** | **-98.36%** | **~117k–134k** |
+| Impacto de PR grande de 47 archivos (`impact_diff` vs. diff + 47 archivos) | 5,418,714 caracteres | **41,798 caracteres** | **-99.23%** | **~1.34M–1.54M** |
+| Exploración inicial de arquitectura (`architecture_slice`) | 184,256 caracteres | **5,900 caracteres** | **-96.80%** | **~45k–51k** |
+
+En un **repositorio Rust más pequeño de 29 archivos** (~890 símbolos / ~6.5k aristas), las mismas primitivas reducen el contexto en **`-99.42%`** (`context_pack`), **`-99.18%`** (`blast_siblings`), **`-91.53%`** (`impact_diff`) y **`-42.98%`** (`architecture_slice`).
+
+**Compresión de protocolo y formato (frente a JSON / múltiples llamadas):**
+
+- `review_brief`: tope estricto de **`<= 4 KB`**, reduciendo tokens de prompt en **`-82.4%` (`5.7×`)** y acelerando ejecuciones en caliente en `-54.2%` (`2.19×`) con una sola invocación de Git diff.
+- `context_pack_v3`: ordenación por señal + ajuste de presupuesto sin asignaciones con `ByteCounter` que recorta tokens de prompt en **`-78.2%` a `-83.1%`** (frente a v2 sin comprimir / JSON) y baja la latencia P50 en `-20.9%`.
+- Llamada única `context_pack(include_diff=true)`: ahorra **`-63.7%`** de bytes y **`-52.4%`** de latencia P50 frente a encadenar 3 llamadas de grafo/diff.
+- `format: "markdown"` compacto en **11/12 herramientas MCP y CLI**: `rustgraph_read_evidence` reduce bytes en **`-82.0%` (`5.6×`)** y las 8 herramientas de grafo combinadas en **`-57.43%` (`2.35×`)**.
+- `read_evidence_fair`: el particionado equitativo multi-archivo multiplica por **`9×`** la cobertura de fragmentos dentro del mismo presupuesto de bytes.
+
+### 2. Espacio en disco, RAM y tamaño del binario
+
+| Recurso | RustGraph (Medido) | Comparativa / Límite de control |
+|---|---|---|
+| **Tamaño del binario (15 lenguajes, `lang-all`)** | **`~30 MiB`** (`29.97–30.13 MiB`) | **`7×–11×` menor** que `CodeGraphContext` (`209.3 MB`), `colbymchenry/codegraph` (`297.9 MB`) y `codebase-memory-mcp` (`336.3 MB`); cero runtime Node/Python/Docker/LLM |
+| **Tamaño del binario (6 lenguajes núcleo)** | **`~10 MiB`** (`10.16 MiB`) | `t3-rustgraph` con `--no-default-features` (Rust, TS/TSX, JS, Python, Go, SQL; 8 combinaciones opcionales de features) |
+| **Índice en disco (`graph.sqlite`, ~30 archivos)** | **`1.5–3.5 MiB`** (`1.47–3.47 MiB`) | Medido en repositorios de 29–33 archivos (423–892 símbolos / 3.5k–6.5k aristas) |
+| **Índice en disco (`graph.sqlite`, 436–598 archivos)** | **`31–50 MiB`** (`~63 KB/archivo`, `~2.95 KB/símbolo`) | Repositorio de 598 archivos: **`35.4 MB`** vs. `colbym` `124.5 MB` (**`3.5×`**), `codebase-memory-mcp` `208.5 MB` (**`5.9×`**), `CodeGraphContext` `256.9 MB` (**`7.3×`**); journal `DELETE` con **cero archivos `-wal`/`-shm`** |
+| **RAM CSR residente (`managed_bytes`)** | **`11.0–12.6 MiB`** (repos de 550–598 archivos) | Arena plana de cadenas 100% segura (`Intern`) + índices `u32` (`-5.0%` frente a cadenas en heap); `12%–14%` del presupuesto de `90 MiB` |
+| **Límite de memoria LRU multi-repositorio** | **`77.9 MiB <= 90 MiB`** tope | 3 repositorios de 1,000 archivos (3,000 archivos / 180,000 símbolos en total) desalojados automáticamente bajo el pool por defecto de `90 MiB`; `search` residente P95 permanece en `1.46 µs` |
+| **Pico RSS de SO del proceso completo** | **`74–114 MiB`** indexado en frío · **`~143–149 MiB`** MCP persistente | **`14×–19×` menos RAM** que `colbym` (`2,099 MB`) y **`21×–27×` menos** que `CodeGraphContext` (`3,061 MB`) |
+
+**Mecanismos de adelgazamiento en disco (`schema_version = 3`):**
+
+- Filtrado en doble capa de bundles/salidas generadas + `.rustgraphignore` elimina **`100%`** del ruido de bundles antes de indexar.
+- `PRAGMA auto_vacuum = INCREMENTAL` + `prune` recupera **`-34.7%`** del tamaño de la base tras la limpieza.
+- Ranuras compactas de `worktree` (`cg_worktrees`: `w1`, `w2`, …) + FTS5 de contenido externo (`content='cg_symbols'`) + FTS5 sin contenido borrable (`content='', contentless_delete=1`) evitan duplicar texto de símbolos entre ámbitos.
+- 12 tablas auxiliares `STRICT` agrupadas con `WITHOUT ROWID` + índice parcial `idx_cg_symbols_body_hash` (`WHERE body_hash <> ''`) reducen el tamaño de la BD en **`-6.9%` a `-8.0%`** (y `Impact` P95 en `-20%`).
+- Poda segura de ruido de bibliotecas estándar multilenguaje reduce las aristas totales del benchmark multilenguaje en **`-59.21%`** y el tamaño de BD en **`-13.76%`**, elevando la tasa de resolución de `calls` en el propio repo de `47.51% -> 54.67%` con `0` regresiones en aristas resueltas.
+
+### 3. Comparativa directa frente a herramientas CodeGraph populares
+
+Medido sobre la misma instantánea de **monorepo multilenguaje de 598 archivos** (521 archivos fuente indexados / ~12.5k símbolos / ~78.7k aristas) y el **benchmark oro de 35 tareas en 6 lenguajes** en directorios aislados sobre Apple Silicon (macOS):
+
+| Métrica | **RustGraph** | `colbymchenry/codegraph 1.6.7` | `codebase-memory-mcp 0.13.0` | `CodeGraphContext 0.6.16` |
+|---|---:|---:|---:|---:|
+| **Tiempo de indexado en frío** | **`0.93 s`** (`16.5×` / `3.5×` / `284×` más rápido) | `15.31 s` | `3.29 s` | `263.8 s` |
+| **Incremental de un archivo** | **`31–66 ms`**¹ | `726 ms` | `3,532 ms` | `242.4 s` |
+| **Sincronización no-op** | **`5–13 ms`** (report / wall) | `371 ms` | `701 ms` | `235.1 s` |
+| **`search` P50** (CSR / MCP / CLI)² | **`4.63 µs` / `0.30 ms` / `9.5 ms`** | `141 ms` | `710 ms` | `615 ms` |
+| **`callers` P50** (CSR / MCP / CLI)² | **`23.7 µs` / `0.26 ms` / `18.9 ms`** | `147 ms` | `1,415 ms` | `614 ms` |
+| **`impact` P50** (CSR / MCP / CLI)² | **`36.2 µs` / `0.27 ms` / `22.0 ms`** | `155 ms` | `703 ms` | `1,843 ms` |
+| **Apertura RO Hook / arranque en frío MCP** | **`0.20–0.24 ms`** RO (cero escrituras) / **`3.47 ms`** MCP P50 | — | — | — |
+| **Tamaño del índice en disco** | **`35.4 MB`** | `124.5 MB` (`3.5×`) | `208.5 MB` (`5.9×`) | `256.9 MB` (`7.3×`) |
+| **Pico OS RSS** | **`112.3 MB`** (CSR `11.0 MiB`; MCP persistente `~143–149 MiB`) | `2,099 MB` | `5.8 MB`³ | `3,061 MB` |
+| **Tamaño de distribución** | **`~30 MiB`** (15 langs) / **`~10 MiB`** (6 langs) | `297.9 MB` | `336.3 MB` | `209.3 MB` |
+| **Benchmark oro 35 tareas / 6 langs F1** | **`0.8837`** raw / **`0.9548`** (`--lang`, `97.94%` R) | `0.5281` | `0.4904` | `0.2987` |
+
+1. `31.1 ms` en edición local del cuerpo de una función; `58 ms` report / `66.0 ms` wall en la ejecución Phase 1.6 de 15 lenguajes (`69.9 ms` al añadir una función aislada). En la suite de 400 archivos, R9 también redujo el indexado en frío en `-11.0%` y la construcción CSR en `-12.2%`.
+2. Los tres niveles de latencia se presentan por separado sin mezclar escalas: **CSR** = P50 residente en proceso sobre la instantánea de 598 archivos (`callees` profundidad 2 tarda `0.79 µs`; las consultas CSR en caliente de `rustgraph-mcp` tardan `0.07–0.23 ms`, `7.1%–21.1%` más rápido con arena plana + CSR `u32`); **MCP** = P50 extremo a extremo en MCP stdio persistente sobre el monorepo multilenguaje de 553 archivos; **CLI** = tiempo real P50 de un subproceso de SO nuevo sobre la instantánea de 598 archivos (mismo modelo de invocación en frío que las herramientas externas).
+3. `codebase-memory-mcp` utiliza un daemon en segundo plano; `/usr/bin/time -l` mide únicamente el proceso lanzador CLI y excluye el RSS del daemon.
+
+### 4. Precisión, detección de bugs y seguridad de `worktrees`
+
+- **Benchmark oro de 35 tareas y 6 lenguajes (Go / TS / SQL / JS / Rust / Python)**: **`F1 = 0.8837`** sin filtro (`29/35` perfectas) y **`F1 = 0.9548`** con `--lang` (`97.94%` de recall, **`30/35` perfectas**, 32 tareas comunes sin SQL **`0.9655`**) — entre **`+35.6` y `+58.5` puntos porcentuales** por delante de `colbymchenry/codegraph` (`0.5281`), `codebase-memory-mcp` (`0.4904`) y `CodeGraphContext` (`0.2987`).
+- **Resolución de llamadas entre archivos Wave 2 (4 lenguajes) y cobertura `git mv`**: En la suite de alta dificultad de 44 casos en Rust / TypeScript / Python / Go (workspaces arbitrarios, re-exportaciones `pub use`, `#[path]`, `await`/`Promise<T>`, rutas `tsconfig`, anotaciones tipadas/unión en Python, retornos múltiples `:=` y llamadas entre archivos del mismo paquete en Go con aislamiento entre paquetes), el recall subió de **`54.5% -> 100.0%`** y los falsos positivos bajaron de **`6 -> 0`**. Los renombrados de módulos multilínea con `git mv` (movimiento puro y movimiento con edición en cabecera) logran **`0% -> 100%`** de recall completo de símbolos e importadores antiguos.
+- **`review_brief` consciente del diff y `public_api_guard`**: Carga automáticamente líneas base en memoria con un solo proceso `git cat-file --batch` (hasta 64 archivos, degradación controlada fuera de Git o sin commits) para detectar con exactitud `SignatureChanged` / `Deleted` / `Renamed`, localizar llamadores residuales y consumidores de contrato, y ejecutar `public_api_guard` en modo `base_files` (**`0% -> 100%`** de recall en eliminaciones o cambios de firma de exportaciones públicas incluso con `0` llamadores internos) — **`100%` de recall** en 3 clases frecuentes de bugs escapados, **`0` falsos positivos** en ediciones solo de comentarios/espacios y **`0%` de fuga** de ruido preexistente.
+- **Selección mínima de pruebas consciente de obligaciones (`select_minimal_tests`)**: Combina recorrido inverso de 3 saltos (`direct_call > transitive_call > profile_coverage > test_import > module_or_stem`), afinidad de importaciones de pruebas y obligaciones reales `impact_between` de R11 (llamadores eliminados, importadores tras renombrado y consumidores de contrato entre lenguajes `routes.ts -> client.ts -> client.test.ts`), elevando la cobertura de obligaciones y el recall de pruebas selectivas de **`0% -> 100%`**.
+- **Aislamiento estricto de `worktrees` de Git y cero escrituras**: Los `worktrees` enlazados se superponen al ámbito base mediante ranuras compactas (`cg_worktrees`) con lápidas de borrado estrictas por `worktree` y cero contaminación cruzada entre `worktrees` o proyectos; los hooks de solo lectura emplean `t3_strict_ro` (bloqueos reales `SHARED` de SQLite, nunca `immutable=1`), llamada única `O_NOFOLLOW_ANY` en macOS y guardia fail-closed de cabecera WAL de 20 bytes (`0.205 ms` P50 / `0.389 ms` P95 en `open_readonly_offline + project_skeleton`, muy por debajo del presupuesto de `< 5 ms`).
+- **Límite de alcance transparente (consultas estructurales vs. conceptuales)**: El motor FTS5 léxico/estructural alcanza `100%` de Hit@5 a nivel de archivo en búsquedas por símbolo/identificador, mientras que las consultas puramente conceptuales entre idiomas quedan fuera de FTS5 por diseño; la arquitectura opcional de vectores semánticos permanece estrictamente opt-in y desactivada por defecto (ver [docs/VECTOR_HYBRID_ANALYSIS.md](docs/VECTOR_HYBRID_ANALYSIS.md)).
+
+La metodología completa, la evolución por fases y las tablas de mediciones en crudo se encuentran en [docs/BENCHMARK_VS_CODEGRAPH.md](docs/BENCHMARK_VS_CODEGRAPH.md).
+
+## Espacio de trabajo y almacenamiento
+
+- `crates/t3-core` — primitivas 100% seguras (`SafePathGuard`, `FlockGuard`, `VerifiedProjectIdentity`, `WorktreeContext`, `ro_vfs`, `sha256_hex`, `T3Error` / `T3Result`); cero `unsafe`.
+- `crates/t3-rustgraph` — motor de grafo de código: extracción Tree-sitter, almacenamiento SQLite y APIs de consulta y contexto.
+- `crates/rustgraph-mcp` — binario `rustgraph`: CLI y servidor MCP sobre stdio.
+
+El almacenamiento utiliza tablas SQLite `STRICT` (`WITHOUT ROWID` en 12 tablas auxiliares), journal `DELETE`, vacuum incremental, ranuras compactas en `cg_worktrees` y búsqueda de texto completo FTS5. Quienes lean SQLite directamente deben seguir las indicaciones de resolución de ranuras, `WITHOUT ROWID` y uniones por `rowid` en [CHANGELOG.md](CHANGELOG.md).
+
+## Documentación
+
+- [docs/BENCHMARK_VS_CODEGRAPH.md](docs/BENCHMARK_VS_CODEGRAPH.md) — metodología de benchmarks y resultados medidos.
+- [docs/VECTOR_HYBRID_ANALYSIS.md](docs/VECTOR_HYBRID_ANALYSIS.md) — análisis opcional de vectores semánticos (desactivado por defecto).
+- [docs/T3_HUB_INTEGRATION.md](docs/T3_HUB_INTEGRATION.md) — contrato de integración con host y rutas de almacenamiento.
+- [CHANGELOG.md](CHANGELOG.md) — notas de versión y detalles de esquema.
+
+## Licencia
+
+Distribuido bajo la Licencia MIT. Consulta [LICENSE](LICENSE).
