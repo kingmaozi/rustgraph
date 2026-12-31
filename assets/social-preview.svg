@@ -1,0 +1,113 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1280 640" width="1280" height="640" fill="none">
+  <defs>
+    <linearGradient id="spBg" x1="0" y1="0" x2="1280" y2="640" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#0D1117"/>
+      <stop offset="55%" stop-color="#0B0F16"/>
+      <stop offset="100%" stop-color="#141112"/>
+    </linearGradient>
+    <radialGradient id="spGlowL" cx="24%" cy="50%" r="38%">
+      <stop offset="0%" stop-color="#F97316" stop-opacity="0.24"/>
+      <stop offset="60%" stop-color="#DE4C26" stop-opacity="0.06"/>
+      <stop offset="100%" stop-color="#0D1117" stop-opacity="0"/>
+    </radialGradient>
+    <radialGradient id="spGlowR" cx="85%" cy="18%" r="42%">
+      <stop offset="0%" stop-color="#FB923C" stop-opacity="0.11"/>
+      <stop offset="100%" stop-color="#0D1117" stop-opacity="0"/>
+    </radialGradient>
+    <pattern id="spGrid" width="40" height="40" patternUnits="userSpaceOnUse">
+      <circle cx="20" cy="20" r="1.15" fill="#94A3B8" fill-opacity="0.15"/>
+    </pattern>
+    <linearGradient id="spTitleAccent" x1="780" y1="220" x2="980" y2="310" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#FFB076"/>
+      <stop offset="50%" stop-color="#F97316"/>
+      <stop offset="100%" stop-color="#EA580C"/>
+    </linearGradient>
+    <linearGradient id="tileBg" x1="20" y1="16" x2="236" y2="240" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#171D26"/>
+      <stop offset="100%" stop-color="#090C10"/>
+    </linearGradient>
+    <radialGradient id="tileGlow" cx="52%" cy="48%" r="50%">
+      <stop offset="0%" stop-color="#F97316" stop-opacity="0.28"/>
+      <stop offset="70%" stop-color="#DE4C26" stop-opacity="0.05"/>
+      <stop offset="100%" stop-color="#090C10" stop-opacity="0"/>
+    </radialGradient>
+    <linearGradient id="rustStroke" x1="60" y1="54" x2="200" y2="202" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#FF9D5C"/>
+      <stop offset="50%" stop-color="#F2642A"/>
+      <stop offset="100%" stop-color="#C83E1B"/>
+    </linearGradient>
+    <linearGradient id="edgeStroke" x1="120" y1="136" x2="196" y2="196" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#FDBA74"/>
+      <stop offset="100%" stop-color="#EA580C"/>
+    </linearGradient>
+  </defs>
+
+  <!-- Backdrop -->
+  <rect width="1280" height="640" fill="url(#spBg)"/>
+  <rect width="1280" height="640" fill="url(#spGrid)"/>
+  <rect width="1280" height="640" fill="url(#spGlowL)"/>
+  <rect width="1280" height="640" fill="url(#spGlowR)"/>
+
+  <!-- Subtle decorative dependency traces on right margin -->
+  <path d="M1080 96 L1160 156 L1220 120" stroke="#F97316" stroke-opacity="0.22" stroke-width="2" stroke-linecap="round"/>
+  <path d="M1160 156 L1196 230" stroke="#94A3B8" stroke-opacity="0.16" stroke-width="2" stroke-linecap="round"/>
+  <circle cx="1080" cy="96" r="5" fill="#0D1117" stroke="#F97316" stroke-opacity="0.45" stroke-width="2.5"/>
+  <circle cx="1160" cy="156" r="6" fill="#0D1117" stroke="#FDBA74" stroke-opacity="0.5" stroke-width="2.5"/>
+  <circle cx="1220" cy="120" r="4.5" fill="#F97316" fill-opacity="0.45"/>
+  <circle cx="1196" cy="230" r="4.5" fill="#0D1117" stroke="#94A3B8" stroke-opacity="0.35" stroke-width="2"/>
+
+  <!-- Subtle frame border -->
+  <rect x="24" y="24" width="1232" height="592" rx="28" stroke="#30363D" stroke-opacity="0.7" stroke-width="1.5"/>
+
+  <!-- Left Hero Emblem (Scheme A scaled cleanly to 288x288 at x=104, y=176) -->
+  <g transform="translate(104, 176) scale(1.125)">
+    <rect x="8" y="8" width="240" height="240" rx="54" fill="url(#tileBg)"/>
+    <rect x="8" y="8" width="240" height="240" rx="54" fill="url(#tileGlow)"/>
+    <rect x="9.5" y="9.5" width="237" height="237" rx="52.5" stroke="#3B424D" stroke-width="3"/>
+    <polygon points="128,32 211,80 211,176 128,224 45,176 45,80" stroke="#F97316" stroke-opacity="0.18" stroke-width="2" stroke-dasharray="6 6"/>
+    <line x1="48" y1="74" x2="74" y2="74" stroke="#94A3B8" stroke-width="8" stroke-linecap="round"/>
+    <line x1="48" y1="182" x2="74" y2="182" stroke="#94A3B8" stroke-width="8" stroke-linecap="round"/>
+    <path d="M90 74 L90 182" stroke="url(#rustStroke)" stroke-width="14" stroke-linecap="round"/>
+    <path d="M90 74 L152 74 C176 74 188 88 188 108 C188 128 176 142 152 142 L90 142" stroke="url(#rustStroke)" stroke-width="14" stroke-linecap="round" stroke-linejoin="round"/>
+    <path d="M138 142 L186 184" stroke="url(#edgeStroke)" stroke-width="14" stroke-linecap="round"/>
+    <path d="M90 142 L176 108" stroke="#FDBA74" stroke-opacity="0.48" stroke-width="4" stroke-linecap="round"/>
+    <circle cx="90" cy="74" r="15" fill="#0D1117" stroke="#FF9D5C" stroke-width="7"/>
+    <circle cx="90" cy="142" r="15" fill="#0D1117" stroke="#F8FAFC" stroke-width="6.5"/>
+    <circle cx="90" cy="182" r="14" fill="#0D1117" stroke="#EA580C" stroke-width="6.5"/>
+    <circle cx="186" cy="108" r="16" fill="#F2642A" stroke="#FFF7ED" stroke-width="5"/>
+    <circle cx="186" cy="184" r="15" fill="#0D1117" stroke="#FF9D5C" stroke-width="7"/>
+    <circle cx="90" cy="142" r="4.5" fill="#FF9D5C"/>
+  </g>
+
+  <!-- Right Copy Block -->
+  <!-- Eyebrow pill -->
+  <rect x="448" y="178" width="428" height="36" rx="18" fill="#161B22" stroke="#EA580C" stroke-opacity="0.55" stroke-width="1.5"/>
+  <circle cx="470" cy="196" r="5" fill="#F97316"/>
+  <text x="486" y="201" fill="#FDBA74" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="14" font-weight="600" letter-spacing="1.2">MODEL CONTEXT PROTOCOL · RUST ENGINE</text>
+
+  <!-- Title -->
+  <text x="448" y="302" fill="#F8FAFC" font-family="-apple-system, BlinkMacSystemFont, 'SF Pro Display', 'Inter', sans-serif" font-size="82" font-weight="800" letter-spacing="-2">RustGraph</text>
+  <text x="862" y="302" fill="url(#spTitleAccent)" font-family="-apple-system, BlinkMacSystemFont, 'SF Pro Display', 'Inter', sans-serif" font-size="82" font-weight="800" letter-spacing="-2">MCP</text>
+
+  <!-- Subtitle -->
+  <text x="448" y="362" fill="#CBD5E1" font-family="-apple-system, BlinkMacSystemFont, 'SF Pro Text', 'Inter', sans-serif" font-size="23.5" font-weight="500">High-performance local code graph engine &amp; standalone MCP server</text>
+  <text x="448" y="398" fill="#8B949E" font-family="-apple-system, BlinkMacSystemFont, 'SF Pro Text', 'Inter', sans-serif" font-size="18.5" font-weight="400">Compact Markdown by default · Zero-write readonly hooks · Cross-file precision</text>
+
+  <!-- 4 Spec Pills -->
+  <g transform="translate(448, 438)">
+    <rect x="0" y="0" width="154" height="40" rx="10" fill="#161B22" stroke="#30363D" stroke-width="1.5"/>
+    <text x="77" y="26" text-anchor="middle" fill="#F8FAFC" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="15" font-weight="600">12 MCP Tools</text>
+
+    <rect x="168" y="0" width="158" height="40" rx="10" fill="#161B22" stroke="#30363D" stroke-width="1.5"/>
+    <text x="247" y="26" text-anchor="middle" fill="#F8FAFC" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="15" font-weight="600">15 Languages</text>
+
+    <rect x="340" y="0" width="184" height="40" rx="10" fill="#161B22" stroke="#EA580C" stroke-opacity="0.5" stroke-width="1.5"/>
+    <text x="432" y="26" text-anchor="middle" fill="#FDBA74" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="15" font-weight="600">&lt; 5 ms RO Hook</text>
+
+    <rect x="538" y="0" width="188" height="40" rx="10" fill="#161B22" stroke="#30363D" stroke-width="1.5"/>
+    <text x="632" y="26" text-anchor="middle" fill="#CBD5E1" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="15" font-weight="600">Single Binary</text>
+  </g>
+
+  <!-- Subtle bottom-right repo tag -->
+  <text x="1220" y="586" text-anchor="end" fill="#64748B" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="15" font-weight="500">github.com/kingmaozi/rustgraph · MIT</text>
+</svg>

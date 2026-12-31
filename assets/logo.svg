@@ -1,0 +1,43 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 256 256" width="256" height="256" fill="none">
+  <defs>
+    <linearGradient id="bgA" x1="20" y1="16" x2="236" y2="240" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#161B22"/>
+      <stop offset="100%" stop-color="#090C10"/>
+    </linearGradient>
+    <radialGradient id="glowA" cx="52%" cy="48%" r="50%">
+      <stop offset="0%" stop-color="#F97316" stop-opacity="0.24"/>
+      <stop offset="68%" stop-color="#DE4C26" stop-opacity="0.05"/>
+      <stop offset="100%" stop-color="#090C10" stop-opacity="0"/>
+    </radialGradient>
+    <linearGradient id="rustA" x1="60" y1="54" x2="200" y2="202" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#FF9D5C"/>
+      <stop offset="50%" stop-color="#F2642A"/>
+      <stop offset="100%" stop-color="#C83E1B"/>
+    </linearGradient>
+    <linearGradient id="edgeA" x1="120" y1="136" x2="196" y2="196" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#FDBA74"/>
+      <stop offset="100%" stop-color="#EA580C"/>
+    </linearGradient>
+  </defs>
+  <rect x="8" y="8" width="240" height="240" rx="54" fill="url(#bgA)"/>
+  <rect x="8" y="8" width="240" height="240" rx="54" fill="url(#glowA)"/>
+  <rect x="9.5" y="9.5" width="237" height="237" rx="52.5" stroke="#30363D" stroke-width="3"/>
+  <!-- Subtle precision hexagon grid -->
+  <polygon points="128,32 211,80 211,176 128,224 45,176 45,80" stroke="#F97316" stroke-opacity="0.16" stroke-width="2" stroke-dasharray="6 6"/>
+  <!-- Aligned MCP left input pins into top & bottom spine nodes -->
+  <line x1="48" y1="74" x2="74" y2="74" stroke="#94A3B8" stroke-width="8" stroke-linecap="round"/>
+  <line x1="48" y1="182" x2="74" y2="182" stroke="#94A3B8" stroke-width="8" stroke-linecap="round"/>
+  <!-- Stylized 'R' directed code-graph skeleton -->
+  <path d="M90 74 L90 182" stroke="url(#rustA)" stroke-width="14" stroke-linecap="round"/>
+  <path d="M90 74 L152 74 C176 74 188 88 188 108 C188 128 176 142 152 142 L90 142" stroke="url(#rustA)" stroke-width="14" stroke-linecap="round" stroke-linejoin="round"/>
+  <path d="M138 142 L186 184" stroke="url(#edgeA)" stroke-width="14" stroke-linecap="round"/>
+  <!-- Subtle inner call chord -->
+  <path d="M90 142 L176 108" stroke="#FDBA74" stroke-opacity="0.48" stroke-width="4" stroke-linecap="round"/>
+  <!-- Precision Graph Nodes locked directly onto path vertices -->
+  <circle cx="90" cy="74" r="15" fill="#0D1117" stroke="#FF9D5C" stroke-width="7"/>
+  <circle cx="90" cy="142" r="15" fill="#0D1117" stroke="#F8FAFC" stroke-width="6.5"/>
+  <circle cx="90" cy="182" r="14" fill="#0D1117" stroke="#EA580C" stroke-width="6.5"/>
+  <circle cx="186" cy="108" r="16" fill="#F2642A" stroke="#FFF7ED" stroke-width="5"/>
+  <circle cx="186" cy="184" r="15" fill="#0D1117" stroke="#FF9D5C" stroke-width="7"/>
+  <circle cx="90" cy="142" r="4.5" fill="#FF9D5C"/>
+</svg>

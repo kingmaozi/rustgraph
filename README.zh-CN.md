@@ -1,3 +1,7 @@
+<p align="center">
+  <img src="assets/logo.svg" alt="RustGraph MCP Logo" width="112" height="112" />
+</p>
+
 # RustGraph
 
 [![CI](https://github.com/kingmaozi/rustgraph/actions/workflows/ci.yml/badge.svg)](https://github.com/kingmaozi/rustgraph/actions/workflows/ci.yml)
