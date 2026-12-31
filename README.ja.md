@@ -119,6 +119,50 @@ command = "rustgraph"
 args = ["mcp", "--root", "/path/to/repo"]
 ```
 
+### Google Antigravity (AGY)
+
+グローバル設定ファイル `~/.gemini/config/mcp_config.json` に追記します（または Antigravity App で **Plugins → Installed → MCP Servers → Copy Config File Path** を開いて実際の設定ファイルパスを確認してください。プラグイン配布時は `plugins/<plugin-name>/mcp_config.json` を使用します）：
+
+```json
+{
+  "mcpServers": {
+    "rustgraph": {
+      "command": "rustgraph",
+      "args": ["mcp", "--root", "/path/to/repo"]
+    }
+  }
+}
+```
+
+確認と管理：Antigravity CLI で `/mcp` を実行してサーバーの状態確認や再読み込みを行えます。Antigravity App/IDE では **Software Engineering** レイアウトの **Plugins → Installed → MCP Servers**（またはエディタサイドバーの **... → MCP Servers**）から状態を確認できます。
+
+### Muse Code
+
+CLI から 1 行で登録できます（ユーザーグローバルは `~/.config/muse/settings.json` に保存、`--project` を付けるとリポジトリ直下の `.mcp.json` に保存）：
+
+```bash
+# User-global (~/.config/muse/settings.json)
+muse mcp add rustgraph -- rustgraph mcp --root /path/to/repo
+
+# Project-scoped (<repo>/.mcp.json)
+muse mcp add rustgraph --project -- rustgraph mcp --root /path/to/repo
+```
+
+または `~/.config/muse/settings.json`（もしくは `<repo>/.mcp.json`）の `mcpServers` に手動で追記します：
+
+```json
+{
+  "mcpServers": {
+    "rustgraph": {
+      "command": "rustgraph",
+      "args": ["mcp", "--root", "/path/to/repo"]
+    }
+  }
+}
+```
+
+`muse mcp list` を実行して登録・接続状態を確認します。
+
 ### Cursor
 
 プロジェクト単位の `.cursor/mcp.json`：

@@ -119,6 +119,50 @@ command = "rustgraph"
 args = ["mcp", "--root", "/path/to/repo"]
 ```
 
+### Google Antigravity (AGY)
+
+全局配置写入 `~/.gemini/config/mcp_config.json`（或在 Antigravity App 中打开 **Plugins → Installed → MCP Servers → Copy Config File Path** 获取实际配置文件路径；插件分发使用 `plugins/<plugin-name>/mcp_config.json`）：
+
+```json
+{
+  "mcpServers": {
+    "rustgraph": {
+      "command": "rustgraph",
+      "args": ["mcp", "--root", "/path/to/repo"]
+    }
+  }
+}
+```
+
+校验与管理：在 Antigravity CLI 中执行 `/mcp` 查看或重载服务；在 Antigravity App/IDE 中于 **Software Engineering** 布局下通过 **Plugins → Installed → MCP Servers**（或编辑器侧栏 **... → MCP Servers**）查看状态。
+
+### Muse Code
+
+支持一行 CLI 注册（用户全局写入 `~/.config/muse/settings.json`，加 `--project` 写入仓库根目录 `.mcp.json`）：
+
+```bash
+# User-global (~/.config/muse/settings.json)
+muse mcp add rustgraph -- rustgraph mcp --root /path/to/repo
+
+# Project-scoped (<repo>/.mcp.json)
+muse mcp add rustgraph --project -- rustgraph mcp --root /path/to/repo
+```
+
+或手动在 `~/.config/muse/settings.json`（或 `<repo>/.mcp.json`）的 `mcpServers` 下添加：
+
+```json
+{
+  "mcpServers": {
+    "rustgraph": {
+      "command": "rustgraph",
+      "args": ["mcp", "--root", "/path/to/repo"]
+    }
+  }
+}
+```
+
+运行 `muse mcp list` 验证挂载状态。
+
 ### Cursor
 
 项目级 `.cursor/mcp.json`：

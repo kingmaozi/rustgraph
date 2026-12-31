@@ -119,6 +119,50 @@ command = "rustgraph"
 args = ["mcp", "--root", "/path/to/repo"]
 ```
 
+### Google Antigravity (AGY)
+
+전역 설정 파일 `~/.gemini/config/mcp_config.json`에 추가합니다(또는 Antigravity App에서 **Plugins → Installed → MCP Servers → Copy Config File Path**를 열어 실제 설정 파일 경로를 확인하세요. 플러그인 배포 시에는 `plugins/<plugin-name>/mcp_config.json`을 사용합니다):
+
+```json
+{
+  "mcpServers": {
+    "rustgraph": {
+      "command": "rustgraph",
+      "args": ["mcp", "--root", "/path/to/repo"]
+    }
+  }
+}
+```
+
+확인 및 관리: Antigravity CLI에서 `/mcp`를 실행해 서버 상태를 확인하거나 다시 로드할 수 있으며, Antigravity App/IDE에서는 **Software Engineering** 레이아웃의 **Plugins → Installed → MCP Servers**(또는 에디터 사이드바의 **... → MCP Servers**)에서 상태를 확인할 수 있습니다.
+
+### Muse Code
+
+CLI 한 줄 명령으로 등록할 수 있습니다(사용자 전역 설정은 `~/.config/muse/settings.json`에 기록되며, `--project` 옵션을 추가하면 저장소 루트의 `.mcp.json`에 기록됩니다):
+
+```bash
+# User-global (~/.config/muse/settings.json)
+muse mcp add rustgraph -- rustgraph mcp --root /path/to/repo
+
+# Project-scoped (<repo>/.mcp.json)
+muse mcp add rustgraph --project -- rustgraph mcp --root /path/to/repo
+```
+
+또는 `~/.config/muse/settings.json`(혹은 `<repo>/.mcp.json`)의 `mcpServers` 아래에 수동으로 추가합니다:
+
+```json
+{
+  "mcpServers": {
+    "rustgraph": {
+      "command": "rustgraph",
+      "args": ["mcp", "--root", "/path/to/repo"]
+    }
+  }
+}
+```
+
+`muse mcp list`를 실행해 연결 상태를 확인하세요.
+
 ### Cursor
 
 프로젝트 범위 `.cursor/mcp.json`:
