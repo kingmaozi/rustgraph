@@ -4,7 +4,7 @@
 use crate::census::module_bucket_for_path;
 use crate::schema::sqlite_err;
 use crate::store::RustGraph;
-use crate::store::scope::{InheritedRebindings, SnapshotStamp, VisibleScope};
+use crate::store::scope::{InheritedRebindings, ReadSnapshot, SnapshotStamp, VisibleScope};
 use crate::types::{
     BloatReport, DuplicateWheelGroup, EdgeHit, ImpactReport, ModuleCycle, ModuleSummary,
     OversizedFileSignal, OversizedSymbolSignal, ProjectSkeleton, RustGraphStatus, SymbolHit,
@@ -937,19 +937,35 @@ impl RustGraph {
         max_modules: usize,
         max_hubs: usize,
     ) -> T3Result<ProjectSkeleton> {
+        let fits = max_modules <= 24 && max_hubs <= 24;
+        let direct = fits && self.read_only && !self.is_linked_worktree;
+        let summary = |wt: &str| -> T3Result<_> {
+            let mut result = cached_skeleton(&self.conn, wt)?;
+            if let Some(skeleton) = &mut result {
+                skeleton.top_modules.truncate(max_modules);
+                skeleton.hub_symbols.truncate(max_hubs);
+            }
+            Ok(result)
+        };
+        // Base summaries validate their own metadata and need no layout or slot
+        // lookup. Release our snapshot on a miss so read_snapshot can load it.
+        if direct {
+            let _snapshot = ReadSnapshot::begin(&self.conn)?;
+            if let Some(result) = summary("")? {
+                return Ok(result);
+            }
+        }
         let _snapshot = self.read_snapshot()?;
         let scope_id = self.storage_wt();
         let wt = scope_id.as_str();
         // Same-connection edits after sync (e.g. an in-place rank repair)
         // are not covered by the published summary.
-        if max_modules <= 24
-            && max_hubs <= 24
+        if fits
+            && !direct
             && self.has_hook_summary()
             && self.conn.total_changes() == self.synced_changes
-            && let Some(mut result) = cached_skeleton(&self.conn, wt)?
+            && let Some(result) = summary(wt)?
         {
-            result.top_modules.truncate(max_modules);
-            result.hub_symbols.truncate(max_hubs);
             return Ok(result);
         }
         // Recheck legacy capabilities in this snapshot, including for a reader
@@ -1054,21 +1070,26 @@ fn cached_skeleton(conn: &Connection, wt: &str) -> T3Result<Option<ProjectSkelet
     const SUMMARY: &str =
         "SELECT total_files,total_symbols,total_edges,cycle_count,top_modules_json,hub_symbols_json
          FROM cg_hook_summary WHERE worktree_id=?1
-         AND (SELECT value FROM cg_meta WHERE key='schema_version')=?2
+         AND (SELECT value FROM cg_meta WHERE key='schema_version')=CAST(?2 AS TEXT)
          AND EXISTS(SELECT 1 FROM cg_meta WHERE key=?3 AND value<>'')";
     let decode = |r: &rusqlite::Row<'_>| {
-        let modules: String = r.get(4)?;
-        let hubs: String = r.get(5)?;
-        let result = ProjectSkeleton {
+        let modules = r.get_ref(4)?.as_str()?;
+        let hubs = r.get_ref(5)?.as_str()?;
+        let mut result = ProjectSkeleton {
             total_files: r.get(0)?,
             total_symbols: r.get(1)?,
             total_edges: r.get(2)?,
             cycle_count: usize::try_from(r.get::<_, u32>(3)?).unwrap_or(usize::MAX),
             ..ProjectSkeleton::default()
         };
-        Ok((result, modules, hubs))
+        let (Ok(m), Ok(h)) = (serde_json::from_str(modules), serde_json::from_str(hubs)) else {
+            return Ok(None);
+        };
+        result.top_modules = m;
+        result.hub_symbols = h;
+        Ok(Some(result))
     };
-    let version = crate::schema::SCHEMA_VERSION.to_string();
+    let version = crate::schema::SCHEMA_VERSION;
     // Only overlays depend on the generation recorded by the base writer.
     let row = if wt.is_empty() {
         conn.query_row(SUMMARY, params![wt, version, "pagerank_version"], decode)
@@ -1090,23 +1111,17 @@ fn cached_skeleton(conn: &Connection, wt: &str) -> T3Result<Option<ProjectSkelet
     }
     .optional();
     // A long-lived reader may see a table dropped by a legacy writer.
-    let (mut result, modules, hubs) = match row {
-        Ok(Some(row)) => row,
-        Ok(None) => return Ok(None),
-        Err(_)
-            if !crate::schema::has_table(conn, "cg_hook_summary")?
-                || !crate::schema::has_table(conn, "cg_meta")? =>
+    match row {
+        Ok(result) => Ok(result.flatten()),
+        Err(e)
+            if e.sqlite_error_code() == Some(rusqlite::ErrorCode::Unknown)
+                && (!crate::schema::has_table(conn, "cg_hook_summary")?
+                    || !crate::schema::has_table(conn, "cg_meta")?) =>
         {
-            return Ok(None);
+            Ok(None)
         }
-        Err(e) => return Err(sqlite_err(e)),
-    };
-    let (Ok(m), Ok(h)) = (serde_json::from_str(&modules), serde_json::from_str(&hubs)) else {
-        return Ok(None);
-    };
-    result.top_modules = m;
-    result.hub_symbols = h;
-    Ok(Some(result))
+        Err(e) => Err(sqlite_err(e)),
+    }
 }
 
 fn live_skeleton(
