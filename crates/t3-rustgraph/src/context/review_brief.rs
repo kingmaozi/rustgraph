@@ -697,7 +697,7 @@ fn file_alerts(
                     let wt = &g.storage_wt();
                     let sql = format!(
                         "SELECT line_count FROM cg_files f WHERE rel_path=?2 AND {}",
-                        VisibleScope::new(wt).file_visible("f", 1, true)
+                        VisibleScope::for_conn(&g.conn, wt)?.file_visible("f", 1, true)
                     );
                     g.conn
                         .prepare_cached(&sql)

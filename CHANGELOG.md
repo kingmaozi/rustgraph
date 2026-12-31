@@ -7,6 +7,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### SQLite Storage & Schema Notes (schema_version = 3)
+
+- Linked worktrees borrow identical files by relative path, content hash and extractor version. The new `cg_wt_shares` table maps borrowers to immutable `s<N>` slots. The `idx_cg_wt_shares_source` index supports reverse lookups and cleanup after the last borrower releases a file. The base remains self-contained.
+- Writable opens add the table and index to existing v3 databases. Offline readers check the available schema and use the original visibility rules when the table is absent, without writing to the database or creating sidecars.
+- Inherited calls reuse edges when the visible symbol and destination path still match after rebinding. The index audit retained all eight `cg_edges` indexes for destination, source, kind, import and file probes, including file promotion and deletion. Incremental vacuum returns free pages after pruning, promotion and orphan cleanup. Legacy databases defer full vacuum until enough pages accumulate.
+
 ## [0.3.0] - 2026-12-31
 
 Milestone release covering batches R11–R13 and open-source engineering infrastructure upgrades. The `t3-rustgraph` crate keeps version `0.1.0` and `schema_version = 3` for zero-drift host ABI compatibility (`extractor_version = 14`, `edge_resolver_version = 11`).

@@ -277,7 +277,7 @@ pub(crate) fn build(
     }
     let stamp = ResidentStamp::load(g)?;
     let wt = stamp.active_worktree_id.as_str();
-    let scope = crate::store::scope::VisibleScope::new(wt);
+    let scope = crate::store::scope::VisibleScope::for_conn(&g.conn, wt)?;
     let capabilities = crate::store::side_table_capabilities(&g.conn, wt)?;
     let has_module_deps = has_table(&g.conn, "cg_module_deps")?;
     let cached_edges: Option<u32> = if wt.is_empty() && capabilities.2 && has_module_deps {

@@ -661,7 +661,7 @@ fn legacy_search(
          ORDER BY (LOWER(s.qualified_name) = ?1) DESC, (LOWER(s.name) = ?1) DESC, \
                   s.qualified_name ASC, s.id ASC \
          LIMIT ?6",
-        VisibleScope::new(wt).symbol_visible("s", 3)
+        graph.visible_scope(wt).symbol_visible("s", 3)
     );
     let mut stmt = graph.conn.prepare(&sql).map_err(sqlite_err)?;
     let ids: Vec<String> = stmt
@@ -696,7 +696,7 @@ fn legacy_search(
 fn legacy_status(graph: &RustGraph) -> T3Result<RustGraphStatus> {
     let scope_id = graph.storage_wt();
     let wt = scope_id.as_str();
-    let scope = VisibleScope::new(wt);
+    let scope = graph.visible_scope(wt);
     let mut languages: BTreeMap<String, u32> = BTreeMap::new();
     let mut modules: BTreeSet<String> = BTreeSet::new();
     let mut file_count = 0u32;
@@ -782,7 +782,7 @@ fn legacy_skeleton(
 ) -> T3Result<ProjectSkeleton> {
     let scope_id = graph.storage_wt();
     let wt = scope_id.as_str();
-    let scope = VisibleScope::new(wt);
+    let scope = graph.visible_scope(wt);
     let mut modules: HashMap<String, ModuleSummary> = HashMap::new();
     let mut total_files = 0u32;
     let mut total_symbols = 0u32;
@@ -902,7 +902,7 @@ impl ContextAdapter for StoreContextSession<'_> {
         let wt = self.graph.storage_wt();
         let sql = format!(
             "SELECT EXISTS(SELECT 1 FROM cg_edges e WHERE e.src_rel_path=?2 AND e.edge_kind='imports' AND e.dst_name GLOB 'export:*' AND {})",
-            VisibleScope::new(&wt).edge_visible("e", 1)
+            self.graph.visible_scope(&wt).edge_visible("e", 1)
         );
         self.graph
             .conn
@@ -921,7 +921,7 @@ impl ContextAdapter for StoreContextSession<'_> {
         };
         let sql = format!(
             "SELECT e.src_rel_path,e.dst_name,{qual},e.dst_rel_path FROM cg_edges e WHERE e.edge_kind='imports' AND e.dst_name GLOB 'export:*' AND {}",
-            VisibleScope::new(&wt).edge_visible("e", 1)
+            self.graph.visible_scope(&wt).edge_visible("e", 1)
         );
         let mut stmt = self.graph.conn.prepare_cached(&sql).map_err(sqlite_err)?;
         let mut rows = stmt.query([wt]).map_err(sqlite_err)?;
@@ -948,7 +948,7 @@ impl ContextAdapter for StoreContextSession<'_> {
             return Ok(vec![]);
         }
         let wt = g.storage_wt();
-        let scope = VisibleScope::new(&wt);
+        let scope = self.graph.visible_scope(&wt);
         let qualifier = if g.has_qualifier() {
             "e.dst_qualifier"
         } else {
@@ -1145,8 +1145,9 @@ impl ContextAdapter for StoreContextSession<'_> {
         let sql = format!(
             "SELECT s.id FROM cg_symbols s \
              JOIN cg_files f ON f.worktree_id = s.worktree_id AND f.rel_path = s.rel_path \
-             WHERE s.worktree_id IN ('',?2) AND s.rel_path = ?1 AND f.deleted = 0 AND {}",
-            VisibleScope::new(wt).symbol_visible("+s", 2)
+             WHERE s.worktree_id IN ({}) AND s.rel_path = ?1 AND f.deleted = 0 AND {}",
+            self.graph.visible_scope(wt).file_scopes(2),
+            self.graph.visible_scope(wt).symbol_visible("+s", 2)
         );
         let mut stmt = self.graph.conn.prepare_cached(&sql).map_err(sqlite_err)?;
         let ids: Vec<String> = stmt
@@ -1180,7 +1181,7 @@ impl ContextAdapter for StoreContextSession<'_> {
             return Ok(vec![]);
         }
         let wt = self.graph.storage_wt();
-        let scope = VisibleScope::new(&wt);
+        let scope = self.graph.visible_scope(&wt);
         let sql = format!(
             "SELECT DISTINCT e.src_rel_path,e.dst_rel_path FROM cg_edges e
             JOIN cg_files f ON f.rel_path=e.src_rel_path AND {}
@@ -1213,7 +1214,9 @@ impl ContextAdapter for StoreContextSession<'_> {
         let wt = scope_id.as_str();
         let sql = format!(
             "SELECT rel_path, lang FROM cg_files WHERE {}",
-            VisibleScope::new(wt).file_visible("cg_files", 1, true)
+            self.graph
+                .visible_scope(wt)
+                .file_visible("cg_files", 1, true)
         );
         let mut stmt = self.graph.conn.prepare(&sql).map_err(sqlite_err)?;
         let mut rows: Vec<(String, String)> = stmt
@@ -1269,7 +1272,7 @@ impl ContextAdapter for StoreContextSession<'_> {
              FROM cg_symbols s \
              JOIN cg_files f ON f.worktree_id = s.worktree_id AND f.rel_path = s.rel_path \
              WHERE f.deleted = 0 AND s.is_exported = 1 AND {}",
-            VisibleScope::new(wt).symbol_visible("s", 1)
+            self.graph.visible_scope(wt).symbol_visible("s", 1)
         );
         let mut stmt = self.graph.conn.prepare(&sql).map_err(sqlite_err)?;
         let rows = stmt

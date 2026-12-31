@@ -100,7 +100,7 @@ fn file_lines(view: ContextView<'_>) -> T3Result<BTreeMap<String, u32>> {
             let wt = &g.storage_wt();
             let sql = format!(
                 "SELECT rel_path,line_count FROM cg_files f WHERE {}",
-                VisibleScope::new(wt).file_visible("f", 1, true)
+                VisibleScope::for_conn(&g.conn, wt)?.file_visible("f", 1, true)
             );
             let mut stmt = g.conn.prepare(&sql).map_err(sqlite_err)?;
             stmt.query_map([wt], |r| Ok((r.get(0)?, r.get(1)?)))

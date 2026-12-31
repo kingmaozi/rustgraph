@@ -11,6 +11,7 @@ use t3_core::{T3Error, T3Result};
 pub const SCHEMA_VERSION: u32 = 3;
 
 pub(crate) const SECONDARY_INDEXES_SQL: &str = r#"
+CREATE INDEX IF NOT EXISTS idx_cg_wt_shares_source ON cg_wt_shares (source_wt, rel_path);
 CREATE INDEX IF NOT EXISTS idx_cg_files_rel ON cg_files (rel_path, worktree_id);
 CREATE INDEX IF NOT EXISTS idx_cg_cochange_a ON cg_cochange(worktree_id,file_a,weight DESC);
 CREATE INDEX IF NOT EXISTS idx_cg_cochange_b ON cg_cochange(worktree_id,file_b,weight DESC);
@@ -44,6 +45,10 @@ CREATE INDEX IF NOT EXISTS idx_cg_edges_kind ON cg_edges (edge_kind) WHERE edge_
 "#;
 
 const SCHEMA_SQL: &str = r#"
+CREATE TABLE IF NOT EXISTS cg_wt_shares (
+ worktree_id TEXT NOT NULL, rel_path TEXT NOT NULL, source_wt TEXT NOT NULL,
+ PRIMARY KEY(worktree_id,rel_path)
+) STRICT, WITHOUT ROWID;
 CREATE TABLE IF NOT EXISTS cg_worktrees (slot TEXT PRIMARY KEY, worktree_id TEXT NOT NULL UNIQUE) STRICT, WITHOUT ROWID;
 CREATE TABLE IF NOT EXISTS cg_decl_facts (
     worktree_id TEXT NOT NULL, rel_path TEXT NOT NULL,
@@ -397,6 +402,8 @@ pub fn open_rw(db_path: &Path) -> T3Result<Connection> {
         && complete
         && rebuild.is_empty()
         && has("cg_worktrees")
+        && has("cg_wt_shares")
+        && has("idx_cg_wt_shares_source")
         && !upgraded_fts
         && !redundant_prefix
         && missing.is_empty()
@@ -444,6 +451,15 @@ pub fn open_rw(db_path: &Path) -> T3Result<Connection> {
         .map_err(sqlite_err)?;
     // An older writer can leave newer side tables intact but stale, even in
     // dormant overlays. Invalidate every scope before publishing the upgrade.
+    if previous.is_some() && !has("cg_wt_shares") {
+        // Revisit legacy private copies on each overlay's next sync. The
+        // base resolver and all existing symbol identities remain valid.
+        tx.execute(
+            "DELETE FROM cg_meta WHERE key GLOB 'edge_resolver_version:*'",
+            [],
+        )
+        .map_err(sqlite_err)?;
+    }
     let upgraded = previous.is_some_and(|v| v < SCHEMA_VERSION);
     if upgraded || !external {
         tx.execute_batch("INSERT INTO cg_symbols_fts(cg_symbols_fts) VALUES('rebuild')")
@@ -507,10 +523,6 @@ pub fn open_rw(db_path: &Path) -> T3Result<Connection> {
         reclaim_freelist(&conn, 64)?;
     }
     Ok(conn)
-}
-
-pub(crate) fn reclaim_large_freelist(conn: &Connection) -> T3Result<bool> {
-    reclaim(conn, 1024, 1024)
 }
 
 pub(crate) fn reclaim_freelist(conn: &Connection, min_legacy_freelist: i64) -> T3Result<bool> {

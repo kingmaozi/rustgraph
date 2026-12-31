@@ -3,15 +3,38 @@ use super::*;
 
 pub(crate) struct VisibleScope {
     worktree_id: String,
+    has_shares: bool,
 }
 impl VisibleScope {
     pub(crate) fn new(wt: &str) -> Self {
+        Self::with_shares(wt, false)
+    }
+    pub(crate) fn has_shares(&self) -> bool {
+        self.is_overlay() && self.has_shares
+    }
+    pub(crate) fn for_conn(conn: &Connection, wt: &str) -> T3Result<Self> {
+        Ok(Self::with_shares(
+            wt,
+            !wt.is_empty() && has_table(conn, "cg_wt_shares")?,
+        ))
+    }
+    pub(crate) fn with_shares(wt: &str, has_shares: bool) -> Self {
         Self {
             worktree_id: wt.to_owned(),
+            has_shares,
         }
     }
     pub(crate) fn is_overlay(&self) -> bool {
         !self.worktree_id.is_empty()
+    }
+    pub(crate) fn file_scopes(&self, i: usize) -> String {
+        if self.has_shares() {
+            format!(
+                "SELECT '' UNION SELECT ?{i} UNION SELECT source_wt FROM cg_wt_shares WHERE worktree_id=?{i}"
+            )
+        } else {
+            format!("'', ?{i}")
+        }
     }
     fn visible(&self, a: &str, i: usize, edge: bool) -> String {
         let owned = format!("{a}.worktree_id=?{i}");
@@ -26,6 +49,15 @@ impl VisibleScope {
         } else {
             ("rel_path", String::new())
         };
+        if self.has_shares {
+            let blocked =
+                format!("SELECT rel_path FROM cg_files WHERE worktree_id=?{i}{overrides}");
+            let shares =
+                format!("SELECT source_wt,rel_path FROM cg_wt_shares WHERE worktree_id=?{i}");
+            return format!("({owned} OR ({a}.{path} NOT IN ({blocked}) AND (
+                ({a}.worktree_id,{a}.{path}) IN ({shares}) OR
+                ({a}.worktree_id='' AND {a}.{path} NOT IN (SELECT rel_path FROM cg_wt_shares WHERE worktree_id=?{i})))))");
+        }
         format!(
             "({owned} OR ({a}.worktree_id='' AND {a}.{path} NOT IN (SELECT rel_path FROM cg_files WHERE worktree_id=?{i}{overrides})))"
         )
@@ -121,14 +153,20 @@ impl Drop for ReadSnapshot<'_> {
 #[derive(Default)]
 pub(crate) struct InheritedRebindings {
     pub(crate) base_to_overlay: HashMap<String, String>,
-    shadowed_edge_paths: HashSet<String>,
+    pub(crate) shared_sources: Vec<String>,
+    shared_paths: HashMap<String, String>,
+    owned_files: HashSet<String>,
+    edge_override_paths: HashSet<String>,
     overlay_to_bases: HashMap<String, Vec<String>>,
     pub(crate) hidden: HashSet<String>,
 }
 impl InheritedRebindings {
     // Mirrors VisibleScope::edge_visible, including paths overridden by edges alone.
     pub(crate) fn is_edge_visible(&self, wt: &str, edge_wt: &str, path: &str) -> bool {
-        edge_wt == wt || (edge_wt.is_empty() && !self.shadowed_edge_paths.contains(path))
+        edge_wt == wt
+            || (!self.owned_files.contains(path)
+                && !self.edge_override_paths.contains(path)
+                && edge_wt == self.shared_paths.get(path).map_or("", String::as_str))
     }
 
     pub(crate) fn load(conn: &Connection, wt: &str) -> T3Result<Self> {
@@ -136,55 +174,78 @@ impl InheritedRebindings {
         if wt.is_empty() {
             return Ok(out);
         }
-        out.shadowed_edge_paths = conn
-            .prepare_cached(
-                "SELECT rel_path FROM cg_files WHERE worktree_id=?1
-             UNION SELECT src_rel_path FROM cg_edges WHERE worktree_id=?1",
-            )
-            .map_err(sqlite_err)?
-            .query_map([wt], |r| r.get(0))
-            .map_err(sqlite_err)?
-            .collect::<rusqlite::Result<_>>()
-            .map_err(sqlite_err)?;
-        // Preserve the old LIMIT 1 tie-break without a correlated lookup for each base row.
-        let key = |row: &rusqlite::Row<'_>| -> rusqlite::Result<(String, String, String)> {
-            Ok((row.get(1)?, row.get(2)?, row.get(3)?))
+        let paths = |sql: &str| {
+            conn.prepare_cached(sql)
+                .and_then(|mut q| q.query_map([wt], |r| r.get(0))?.collect())
+                .map_err(sqlite_err)
         };
-        let mut overlay = HashMap::new();
-        let mut live = conn
-            .prepare_cached(
-                "SELECT s.id, s.rel_path, s.qualified_name, s.kind
-             FROM cg_files f JOIN cg_symbols s
-               ON s.worktree_id = f.worktree_id AND s.rel_path = f.rel_path
-             WHERE f.worktree_id = ?1 AND f.deleted = 0 ORDER BY s.line_start, s.id",
-            )
-            .map_err(sqlite_err)?;
-        let mut rows = live.query([wt]).map_err(sqlite_err)?;
-        while let Some(row) = rows.next().map_err(sqlite_err)? {
-            let id: String = row.get(0).map_err(sqlite_err)?;
-            overlay.entry(key(row).map_err(sqlite_err)?).or_insert(id);
+        out.owned_files = paths("SELECT rel_path FROM cg_files WHERE worktree_id=?1")?;
+        out.edge_override_paths =
+            paths("SELECT DISTINCT src_rel_path FROM cg_edges WHERE worktree_id=?1")?;
+        if has_table(conn, "cg_wt_shares")? {
+            out.shared_paths = conn
+                .prepare_cached("SELECT rel_path,source_wt FROM cg_wt_shares WHERE worktree_id=?1")
+                .and_then(|mut q| q.query_map([wt], |r| Ok((r.get(0)?, r.get(1)?)))?.collect())
+                .map_err(sqlite_err)?;
+            out.shared_sources
+                .extend(out.shared_paths.values().cloned());
+            out.shared_sources.sort_unstable();
+            out.shared_sources.dedup();
         }
+        // Keep indexed, two-pass probes for ordinary overlays, including
+        // legacy databases where the sharing table does not exist.
+        let owned = "SELECT s.id,s.rel_path,s.qualified_name,s.kind,0
+             FROM cg_files f JOIN cg_symbols s
+               ON s.worktree_id=f.worktree_id AND s.rel_path=f.rel_path
+             WHERE f.worktree_id=?1 AND f.deleted=0 ORDER BY s.line_start,s.id";
+        let base = "SELECT b.id,b.rel_path,b.qualified_name,b.kind,1
+             FROM cg_files f JOIN cg_symbols b ON b.worktree_id='' AND b.rel_path=f.rel_path
+             WHERE f.worktree_id=?1 ORDER BY b.id";
+        // Only load base replacements for paths missing from a borrowed slot.
+        let shared="WITH files AS (
+            SELECT rel_path,worktree_id,deleted FROM cg_files WHERE worktree_id=?1
+            UNION ALL SELECT rel_path,source_wt,0 FROM cg_wt_shares WHERE worktree_id=?1
+        ), missing AS (
+            SELECT f.rel_path,f.worktree_id FROM cg_files f
+            WHERE f.worktree_id IN (SELECT source_wt FROM cg_wt_shares WHERE worktree_id=?1)
+            AND f.deleted=0 AND NOT EXISTS (SELECT 1 FROM cg_wt_shares sh WHERE sh.worktree_id=?1
+            AND sh.rel_path=f.rel_path AND sh.source_wt=f.worktree_id)
+        ), candidates(rel_path,wt,original) AS (
+            SELECT rel_path,worktree_id,0 FROM files WHERE deleted=0
+            UNION SELECT rel_path,'',0 FROM missing WHERE rel_path NOT IN (SELECT rel_path FROM files)
+            UNION SELECT rel_path,'',1 FROM files
+            UNION SELECT rel_path,worktree_id,1 FROM missing)
+        SELECT s.id,s.rel_path,s.qualified_name,s.kind,c.original
+        FROM candidates c JOIN cg_symbols s ON s.worktree_id=c.wt AND s.rel_path=c.rel_path
+        ORDER BY c.original,s.line_start,s.id";
+        let queries: &[&str] = if out.shared_sources.is_empty() {
+            &[owned, base]
+        } else {
+            &[shared]
+        };
+        let mut live = HashMap::<_, String>::new();
+        for &sql in queries {
+            let mut q = conn.prepare_cached(sql).map_err(sqlite_err)?;
+            let mut rows = q.query([wt]).map_err(sqlite_err)?;
 
-        let mut base = conn
-            .prepare_cached(
-                "SELECT b.id, b.rel_path, b.qualified_name, b.kind, f.deleted
-             FROM cg_files f JOIN cg_symbols b ON b.worktree_id = '' AND b.rel_path = f.rel_path
-             WHERE f.worktree_id = ?1 ORDER BY b.id",
-            )
-            .map_err(sqlite_err)?;
-        let mut rows = base.query([wt]).map_err(sqlite_err)?;
-        while let Some(row) = rows.next().map_err(sqlite_err)? {
-            let id: String = row.get(0).map_err(sqlite_err)?;
-            if !row.get::<_, bool>(4).map_err(sqlite_err)?
-                && let Some(target) = overlay.get(&key(row).map_err(sqlite_err)?)
-            {
-                out.base_to_overlay.insert(id.clone(), target.clone());
-                out.overlay_to_bases
-                    .entry(target.clone())
-                    .or_default()
-                    .push(id);
-            } else {
-                out.hidden.insert(id);
+            while let Some(row) = rows.next().map_err(sqlite_err)? {
+                let id = text_field(row, 0)?.to_owned();
+                let key = (
+                    text_field(row, 1)?.to_owned(),
+                    text_field(row, 2)?.to_owned(),
+                    text_field(row, 3)?.to_owned(),
+                );
+                if !row.get::<_, bool>(4).map_err(sqlite_err)? {
+                    live.entry(key).or_insert(id);
+                } else if let Some(target) = live.get(&key) {
+                    out.base_to_overlay.insert(id.clone(), target.clone());
+                    out.overlay_to_bases
+                        .entry(target.clone())
+                        .or_default()
+                        .push(id);
+                } else {
+                    out.hidden.insert(id);
+                }
             }
         }
         Ok(out)

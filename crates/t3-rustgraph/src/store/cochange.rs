@@ -253,7 +253,7 @@ pub(super) fn refresh(conn: &mut Connection, root: &Path, wt: &str, head: &str) 
         if version_matches(conn, &scope_key("extractor_version", wt), EXTRACTOR_VERSION)? {
             let sql = format!(
                 "SELECT rel_path FROM cg_files WHERE {}",
-                VisibleScope::new(wt).file_visible("cg_files", 1, true)
+                VisibleScope::for_conn(conn, wt)?.file_visible("cg_files", 1, true)
             );
             live_files = conn
                 .prepare(&sql)

@@ -50,7 +50,7 @@ fn scan<T>(
     let predicate = filter.map_or("1".to_owned(), |(column, _)| format!("d.{column}=?2"));
     let sql = format!(
         "{sql} WHERE {} AND {predicate}",
-        VisibleScope::new(wt).symbol_visible("d", 1)
+        g.visible_scope(wt).symbol_visible("d", 1)
     );
     let mut stmt = g.conn.prepare_cached(&sql).map_err(sqlite_err)?;
     let mut rows = if let Some((_, v)) = filter {
@@ -160,7 +160,7 @@ impl SideRead for StoreContextSession<'_> {
             .query_row(
                 &format!(
                     "SELECT content_sha FROM cg_files f WHERE rel_path=?2 AND {}",
-                    VisibleScope::new(wt).file_visible("f", 1, true)
+                    self.graph.visible_scope(wt).file_visible("f", 1, true)
                 ),
                 params![wt, path],
                 |r| r.get(0),

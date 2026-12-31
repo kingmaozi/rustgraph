@@ -7,7 +7,7 @@ pub(super) fn compute_and_store_pagerank(
     now: i64,
     full: bool,
 ) -> T3Result<()> {
-    let scope = VisibleScope::new(wt);
+    let scope = VisibleScope::for_conn(tx, wt)?;
     let mut symbols = tx
         .prepare(&format!(
             "SELECT id FROM cg_symbols WHERE {} ORDER BY id",

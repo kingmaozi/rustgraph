@@ -576,7 +576,7 @@ pub(super) fn load(
     let c = &g.conn;
     let scope_id = g.storage_wt();
     let wt = scope_id.as_str();
-    let scope = VisibleScope::new(wt);
+    let scope = VisibleScope::for_conn(c, wt)?;
     let mut oversized_files = Vec::new();
     let mut pool = Intern::default();
     let mut files = Vec::with_capacity(file_count);
@@ -624,10 +624,7 @@ pub(super) fn load(
     let mut hidden = Vec::new();
     if !wt.is_empty() {
         let mut stmt = c
-            .prepare(
-                "SELECT s.id,s.name,s.qualified_name FROM cg_symbols s
-            JOIN cg_files f ON f.rel_path=s.rel_path AND f.worktree_id=?1 WHERE s.worktree_id=''",
-            )
+            .prepare(&format!("SELECT s.id,s.name,s.qualified_name FROM cg_symbols s WHERE s.worktree_id='' AND NOT {}",scope.symbol_visible("s",1)))
             .map_err(sqlite_err)?;
         let mut rows = stmt.query([wt]).map_err(sqlite_err)?;
         while let Some(r) = rows.next().map_err(sqlite_err)? {
@@ -837,7 +834,10 @@ pub(super) fn load(
     let mut reexport_edges = Vec::new();
     let mut export_names = std::collections::HashSet::new();
     let mut external = std::collections::HashSet::new();
-    for scope_id in std::iter::once(wt).chain((!wt.is_empty()).then_some("")) {
+    for scope_id in std::iter::once(wt)
+        .chain((!wt.is_empty()).then_some(""))
+        .chain(rebindings.shared_sources.iter().map(String::as_str))
+    {
         let mut rows = stmt.query([scope_id]).map_err(sqlite_err)?;
         while let Some(r) = rows.next().map_err(sqlite_err)? {
             let edge_wt = text(r, 11)?;
@@ -901,7 +901,7 @@ pub(super) fn load(
                 };
             }
             let mapped = dst
-                .filter(|_| edge_wt.is_empty())
+                .filter(|_| edge_wt != wt)
                 .and_then(|id| rebindings.base_to_overlay.get(id));
             if mapped.is_some() {
                 kind_bits |= REBOUND

@@ -115,6 +115,7 @@ struct Layout {
     has_module_deps: bool,
     has_fts: bool,
     has_worktrees: bool,
+    has_wt_shares: bool,
     has_hook_summary: bool,
     fts_external: bool,
     fts_tokens_contentless: bool,
@@ -151,6 +152,7 @@ impl ReadState {
                 has_module_deps: true,
                 has_fts: true,
                 has_worktrees: true,
+                has_wt_shares: true,
                 has_hook_summary: true,
                 fts_external: true,
                 fts_tokens_contentless: true,
@@ -396,6 +398,9 @@ impl RustGraph {
     pub(crate) fn storage_wt(&self) -> String {
         self.read_state.borrow().active_worktree_id.clone()
     }
+    pub(crate) fn visible_scope(&self, wt: &str) -> VisibleScope {
+        VisibleScope::with_shares(wt, self.read_state.borrow().layout.has_wt_shares)
+    }
     pub(crate) fn has_core_tables(&self) -> bool {
         self.read_state.borrow().layout.has_core_tables
     }
@@ -597,6 +602,7 @@ impl RustGraph {
 
 pub(crate) mod cochange;
 const WORKTREE_TABLES: &[&str] = &[
+    "cg_wt_shares",
     "cg_files",
     "cg_symbols",
     "cg_symbol_keys",
@@ -625,6 +631,7 @@ fn layout(conn: &Connection) -> T3Result<Layout> {
         match text_field(row, 0)? {
             "cg_files" | "cg_symbols" | "cg_edges" => core += 1,
             "cg_hook_summary" | "cg_meta" => summary += 1,
+            "cg_wt_shares" => result.has_wt_shares = true,
             "cg_worktrees" => result.has_worktrees = true,
             "cg_module_deps" => result.has_module_deps = true,
             "cg_symbols_fts" => {
@@ -863,14 +870,16 @@ impl RustGraph {
         retained.insert(self.public_worktree_id.clone());
         ids.retain(|id| {
             !id.is_empty()
+                && !shared_slot(id)
                 && !retained.contains(id)
                 && (!linked_only || linked_id(id) || compact_slot(id))
         });
         if !ids.is_empty() {
             delete_scopes(&tx, &ids, true)?;
         }
+        let gc = gc_orphan_shared_files(&tx)?;
         tx.commit().map_err(sqlite_err)?;
-        if !ids.is_empty() {
+        if gc > 0 || !ids.is_empty() {
             crate::schema::reclaim_freelist(&self.conn, 1024)?;
         }
         self.synced_changes = self.conn.total_changes();
@@ -1026,6 +1035,7 @@ mod resolve;
 
 #[derive(Debug, Clone)]
 struct StoredFileMeta {
+    shared: Option<String>,
     content_sha: String,
     size_bytes: u64,
     mtime_ns: i64,
@@ -1060,8 +1070,11 @@ fn load_scope_shas(
 ) -> T3Result<HashMap<String, StoredFileMeta>> {
     let mut stmt = conn
         .prepare(
-            "SELECT rel_path, content_sha, size_bytes, mtime_ns, indexed_at_ms, deleted \
-             FROM cg_files WHERE worktree_id = ?1",
+            "SELECT rel_path, content_sha, size_bytes, mtime_ns, indexed_at_ms, deleted,NULL \
+             FROM cg_files WHERE worktree_id = ?1
+             UNION ALL SELECT f.rel_path,f.content_sha,f.size_bytes,f.mtime_ns,f.indexed_at_ms,f.deleted,f.worktree_id
+             FROM cg_wt_shares sh JOIN cg_files f ON f.worktree_id=sh.source_wt AND f.rel_path=sh.rel_path
+             WHERE sh.worktree_id=?1",
         )
         .map_err(sqlite_err)?;
     let rows = stmt
@@ -1069,6 +1082,7 @@ fn load_scope_shas(
             Ok((
                 r.get::<_, String>(0)?,
                 StoredFileMeta {
+                    shared: r.get(6)?,
                     content_sha: r.get(1)?,
                     size_bytes: u64::try_from(r.get::<_, i64>(2)?.max(0)).unwrap_or(0),
                     mtime_ns: r.get(3)?,
@@ -1112,6 +1126,194 @@ fn version_matches(conn: &Connection, key: &str, value: &str) -> T3Result<bool> 
     )
     .map_err(sqlite_err)
 }
+fn shared_slot(id: &str) -> bool {
+    id.strip_prefix('s').is_some_and(|n| {
+        !n.is_empty() && !n.starts_with('0') && n.bytes().all(|b| b.is_ascii_digit())
+    })
+}
+
+fn share_candidates(conn: &Connection, wt: &str) -> T3Result<HashMap<(String, String), String>> {
+    let mut result = HashMap::new();
+    if !wt.is_empty() {
+        let mut q = conn
+            .prepare(
+                "SELECT f.rel_path,f.content_sha,f.worktree_id FROM cg_files f
+            JOIN cg_meta m ON m.key='extractor_version:'||f.worktree_id AND m.value=?2
+            WHERE f.worktree_id<>'' AND f.worktree_id<>?1 AND f.deleted=0
+            ORDER BY f.worktree_id",
+            )
+            .map_err(sqlite_err)?;
+        let mut rows = q.query([wt, EXTRACTOR_VERSION]).map_err(sqlite_err)?;
+        while let Some(r) = rows.next().map_err(sqlite_err)? {
+            let src = text_field(r, 2)?;
+            if shared_slot(src) || compact_slot(src) {
+                result
+                    .entry((text_field(r, 0)?.to_owned(), text_field(r, 1)?.to_owned()))
+                    .or_insert_with(|| src.to_owned());
+            }
+        }
+    }
+    Ok(result)
+}
+
+fn borrow_file(tx: &Connection, wt: &str, path: &str, slot: &str) -> T3Result<()> {
+    tx.prepare_cached(
+        "INSERT OR REPLACE INTO cg_wt_shares(worktree_id,rel_path,source_wt) VALUES(?1,?2,?3)",
+    )
+    .and_then(|mut q| q.execute([wt, path, slot]))
+    .map_err(sqlite_err)?;
+    Ok(())
+}
+
+// Move the rows, including FTS rowids and stable identities, exactly once.
+// A slot may pack many paths but never two revisions of the same path.
+fn promote_file(tx: &Connection, src: &str, path: &str) -> T3Result<String> {
+    if shared_slot(src) {
+        return Ok(src.to_owned());
+    }
+    let existing: Option<String> = tx
+        .query_row(
+            "SELECT (SELECT substr(key,length('extractor_version:')+1) AS slot FROM cg_meta
+        WHERE key GLOB 'extractor_version:s[1-9]*' AND value=?1
+        AND NOT EXISTS(SELECT 1 FROM cg_files WHERE worktree_id=substr(key,length('extractor_version:')+1) AND rel_path=?2)
+        ORDER BY length(key),key LIMIT 1)",
+            [EXTRACTOR_VERSION, path],
+            |r| r.get(0),
+        )
+        .map_err(sqlite_err)?;
+    let slot = if let Some(slot) = existing {
+        slot
+    } else {
+        let seq = meta_or(tx, "shared_slot_seq", "0")?
+            .parse::<u64>()
+            .ok()
+            .and_then(|n| n.checked_add(1))
+            .ok_or_else(|| T3Error::Sqlite("invalid shared slot sequence".into()))?;
+        set_meta(tx, "shared_slot_seq", &seq.to_string())?;
+        let slot = format!("s{seq}");
+        set_meta(
+            tx,
+            &scope_key("extractor_version", &slot),
+            EXTRACTOR_VERSION,
+        )?;
+        slot
+    };
+    for table in [
+        "cg_files",
+        "cg_symbols",
+        "cg_symbol_keys",
+        "cg_edges",
+        "cg_decl_facts",
+        "cg_contract_sites",
+        "cg_type_facts",
+    ] {
+        let column = if table == "cg_edges" {
+            "src_rel_path"
+        } else {
+            "rel_path"
+        };
+        tx.prepare_cached(&format!(
+            "UPDATE {table} SET worktree_id=?1 WHERE worktree_id=?2 AND {column}=?3"
+        ))
+        .and_then(|mut q| q.execute([slot.as_str(), src, path]))
+        .map_err(sqlite_err)?;
+    }
+    borrow_file(tx, src, path, &slot)?;
+    Ok(slot)
+}
+
+// A borrowed call may still resolve through the identity of an orphaned
+// target. Freeze the effective IDs for those callers before removing that
+// identity. Unaffected paths and the shared edge rows stay untouched.
+fn preserve_borrowed_calls(tx: &Connection) -> T3Result<()> {
+    let mut orphan_ids = HashSet::new();
+    let mut targets=tx.prepare(
+        "SELECT d.id,d.worktree_id FROM cg_symbols d WHERE d.worktree_id GLOB 's[1-9]*'
+         AND NOT EXISTS(SELECT 1 FROM cg_wt_shares t WHERE t.source_wt=d.worktree_id AND t.rel_path=d.rel_path)"
+    ).map_err(sqlite_err)?;
+    let mut rows = targets.query([]).map_err(sqlite_err)?;
+    while let Some(r) = rows.next().map_err(sqlite_err)? {
+        if shared_slot(text_field(r, 1)?) {
+            orphan_ids.insert(text_field(r, 0)?.to_owned());
+        }
+    }
+    if orphan_ids.is_empty() {
+        return Ok(());
+    }
+    // Drive both borrower selection and cleanup from the same validated slots.
+    let ids = json!(orphan_ids).to_string();
+    let mut q=tx.prepare(
+        "SELECT DISTINCT sh.worktree_id,sh.rel_path FROM cg_edges e
+         JOIN cg_wt_shares sh ON sh.source_wt=e.worktree_id AND sh.rel_path=e.src_rel_path
+         WHERE e.dst_symbol_id IN (SELECT value FROM json_each(?1))
+         AND NOT EXISTS(SELECT 1 FROM cg_edges p WHERE p.worktree_id=sh.worktree_id AND p.src_rel_path=sh.rel_path)"
+    ).map_err(sqlite_err)?;
+    let mut borrowers = HashMap::<String, Vec<String>>::new();
+    let mut rows = q.query([&ids]).map_err(sqlite_err)?;
+    while let Some(r) = rows.next().map_err(sqlite_err)? {
+        borrowers
+            .entry(text_field(r, 0)?.to_owned())
+            .or_default()
+            .push(text_field(r, 1)?.to_owned());
+    }
+    for (wt, paths) in borrowers {
+        let aliases = InheritedRebindings::load(tx, &wt)?;
+        let mut cleared: HashSet<&str> = aliases.hidden.iter().map(String::as_str).collect();
+        cleared.extend(orphan_ids.iter().map(String::as_str));
+        tx.execute(
+            "WITH aliases AS MATERIALIZED (SELECT key,value FROM json_each(?3)),
+             cleared AS MATERIALIZED (SELECT value FROM json_each(?4))
+             INSERT INTO cg_edges(worktree_id,src_symbol_id,src_rel_path,dst_name,dst_qualifier,
+             dst_scope_rel,dst_symbol_id,dst_rel_path,edge_kind,line,confidence)
+             SELECT ?1,e.src_symbol_id,e.src_rel_path,e.dst_name,e.dst_qualifier,e.dst_scope_rel,
+                CASE WHEN a.value IS NOT NULL THEN a.value WHEN h.value IS NOT NULL THEN NULL ELSE e.dst_symbol_id END,
+                CASE WHEN a.value IS NULL AND h.value IS NOT NULL THEN NULL ELSE e.dst_rel_path END,
+                e.edge_kind,e.line,e.confidence
+             FROM cg_wt_shares sh JOIN cg_edges e ON e.worktree_id=sh.source_wt AND e.src_rel_path=sh.rel_path
+             LEFT JOIN aliases a ON a.key=e.dst_symbol_id
+             LEFT JOIN cleared h ON h.value=e.dst_symbol_id
+             WHERE sh.worktree_id=?1 AND sh.rel_path IN (SELECT value FROM json_each(?2)) ORDER BY e.id",
+             params![wt,json!(paths).to_string(),json!(aliases.base_to_overlay).to_string(),json!(cleared).to_string()]
+        ).map_err(sqlite_err)?;
+    }
+    // Every current borrower now has a private edge set. Retire only
+    // dead bindings on the masked source rows, keeping lexical facts for
+    // future borrowers to resolve against their own visible symbols.
+    tx.execute(
+        "UPDATE cg_edges SET dst_symbol_id=NULL,dst_rel_path=NULL
+         WHERE dst_symbol_id IN (SELECT value FROM json_each(?1))
+         AND EXISTS(SELECT 1 FROM cg_wt_shares sh WHERE sh.source_wt=cg_edges.worktree_id
+                    AND sh.rel_path=cg_edges.src_rel_path)",
+        [ids],
+    )
+    .map_err(sqlite_err)?;
+    Ok(())
+}
+
+fn gc_orphan_shared_files(tx: &Connection) -> T3Result<usize> {
+    let mut files=tx.prepare(
+        "SELECT f.worktree_id,f.rel_path FROM cg_files f WHERE f.worktree_id GLOB 's[1-9]*'
+         AND NOT EXISTS(SELECT 1 FROM cg_wt_shares sh WHERE sh.source_wt=f.worktree_id AND sh.rel_path=f.rel_path)"
+    ).map_err(sqlite_err)?;
+    let orphans = files
+        .query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))
+        .and_then(Iterator::collect::<rusqlite::Result<Vec<_>>>)
+        .map_err(sqlite_err)?;
+    if !orphans.is_empty() {
+        preserve_borrowed_calls(tx)?;
+    }
+    let mut deleted = 0;
+    for (slot, path) in orphans {
+        if !shared_slot(&slot) {
+            continue;
+        }
+        delete_file_rows(tx, &mut HashSet::new(), &slot, &path)?;
+        tx.execute("DELETE FROM cg_meta WHERE substr(key,instr(key,':')+1)=?1 AND NOT EXISTS(SELECT 1 FROM cg_files WHERE worktree_id=?1)",[slot]).map_err(sqlite_err)?;
+        deleted += 1;
+    }
+    Ok(deleted)
+}
+
 fn sync_tree_scope(
     conn: &mut Connection,
     root: &Path,
@@ -1290,6 +1492,9 @@ fn sync_tree_scope(
             }
         }
     }
+    let reusable = share_candidates(conn, worktree_id)?;
+    let mut freelist_dirty = false;
+    let mut released = false;
     let prepare = |&(path, info): &(&String, &DiscoveredFile)| -> T3Result<_> {
         let Ok(bytes) = guard.read_regular_limited(Path::new(path), MAX_READ_BYTES) else {
             return Ok(FileObservation::Unreadable);
@@ -1307,30 +1512,64 @@ fn sync_tree_scope(
         {
             return Ok(FileObservation::Inherit);
         }
-        if !reextract
-            && let Some(prev) = existing.get(path)
+        let candidate = if reusable.is_empty() {
+            None
+        } else {
+            reusable.get(&(path.clone(), sha.clone()))
+        };
+        if let Some(prev) = existing.get(path)
             && !prev.deleted
             && prev.content_sha == sha
         {
-            return Ok(FileObservation::Unchanged {
-                refresh_meta: prev.mtime_ns != info.mtime_ns || prev.size_bytes != info.size_bytes,
+            match &prev.shared {
+                Some(src) if candidate == Some(src) => {
+                    return Ok(FileObservation::Unchanged {
+                        refresh_meta: false,
+                    });
+                }
+                None if !reextract => {
+                    return Ok(FileObservation::Unchanged {
+                        refresh_meta: prev.mtime_ns != info.mtime_ns
+                            || prev.size_bytes != info.size_bytes,
+                    });
+                }
+                _ => {}
+            }
+        }
+        if let Some(src) = candidate {
+            return Ok(FileObservation::Share {
+                sha,
+                source_wt: src.clone(),
             });
         }
+        let id_scope = crate::extract::id_scope(worktree_id, &sha);
         let mut facts = Vec::new();
         let mut side = crate::extract::SideFacts::default();
         Ok(FileObservation::Replace {
             sha,
-            output: extract_with_facts(
-                worktree_id,
-                path,
-                info.lang,
-                source,
-                &mut facts,
-                &mut side,
-            )?,
+            output: extract_with_facts(&id_scope, path, info.lang, source, &mut facts, &mut side)?,
             side,
             facts,
         })
+    };
+    let mut remove = |names: &mut HashSet<String>, path: &str| -> T3Result<()> {
+        if let Some(src) = existing.get(path).and_then(|m| m.shared.as_deref()) {
+            collect_symbol_names(conn, names, src, path)?;
+            conn.execute(
+                "DELETE FROM cg_wt_shares WHERE worktree_id=?1 AND rel_path=?2",
+                [worktree_id, path],
+            )
+            .map_err(sqlite_err)?;
+            conn.execute(
+                "DELETE FROM cg_edges WHERE worktree_id=?1 AND src_rel_path=?2",
+                [worktree_id, path],
+            )
+            .map_err(sqlite_err)?;
+            released = true;
+        } else {
+            delete_file_rows(conn, names, worktree_id, path)?;
+        }
+        Ok(())
     };
     let mut bundles = Vec::new();
     let mut write = |(rel_path, file_info): (&String, &DiscoveredFile),
@@ -1358,10 +1597,31 @@ fn sync_tree_scope(
                 unchanged_files += 1;
                 return Ok(());
             }
+            FileObservation::Share { sha, source_wt } => {
+                begin(conn, &mut transaction)?;
+                if existing.contains_key(rel_path) {
+                    remove(&mut removed_names, rel_path)?;
+                } else {
+                    collect_symbol_names(conn, &mut removed_names, "", rel_path)?;
+                    conn.execute(
+                        "DELETE FROM cg_edges WHERE worktree_id=?1 AND src_rel_path=?2",
+                        [worktree_id, rel_path],
+                    )
+                    .map_err(sqlite_err)?;
+                }
+                let target = promote_file(conn, &source_wt, rel_path)?;
+                debug_assert_eq!(reusable.get(&(rel_path.clone(), sha)), Some(&source_wt));
+                borrow_file(conn, worktree_id, rel_path, &target)?;
+                freelist_dirty = true;
+                dirty.insert(rel_path.clone());
+                indexed_files += 1;
+                return Ok(());
+            }
             FileObservation::Inherit => {
                 if existing.contains_key(rel_path) {
                     begin(conn, &mut transaction)?;
-                    delete_file_rows(conn, &mut removed_names, worktree_id, rel_path)?;
+                    remove(&mut removed_names, rel_path)?;
+                    freelist_dirty = true;
                     dirty.insert(rel_path.clone());
                 }
                 unchanged_files += 1;
@@ -1409,7 +1669,7 @@ fn sync_tree_scope(
             if reused.contains(rel_path) {
                 delete_file_symbols(tx, worktree_id, rel_path)?;
             } else {
-                delete_file_rows(tx, &mut old_names, worktree_id, rel_path)?;
+                remove(&mut old_names, rel_path)?;
             }
             for sym in &extracted.symbols {
                 old_names.remove(&sym.name);
@@ -1488,7 +1748,7 @@ fn sync_tree_scope(
     {
         let mut delete_paths = |path: &String, tombstone: bool| -> T3Result<()> {
             begin(conn, &mut transaction)?;
-            delete_file_rows(tx, &mut removed_names, worktree_id, path)?;
+            remove(&mut removed_names, path)?;
             if tombstone {
                 collect_symbol_names(tx, &mut removed_names, "", path)?;
                 tx.prepare_cached("INSERT INTO cg_files
@@ -1510,6 +1770,7 @@ fn sync_tree_scope(
             if let Some(base) = base_shas {
                 for (path, meta) in base {
                     if !meta.deleted
+                        && delta.as_ref().is_none_or(|paths| paths.contains(path))
                         && !discovered.contains_key(path)
                         && !existing.get(path).is_some_and(|m| m.deleted)
                     {
@@ -1542,6 +1803,9 @@ fn sync_tree_scope(
         ));
     }
     begin(conn, &mut transaction)?;
+    if released || migrated {
+        freelist_dirty |= gc_orphan_shared_files(tx)? > 0;
+    }
     if previous != snapshot_json {
         set_meta(tx, &dirty_key, &snapshot_json)?;
     }
@@ -1550,7 +1814,7 @@ fn sync_tree_scope(
     let resolve_needed = full || dirty != reused;
     if full || !dirty.is_empty() {
         if resolve_needed {
-            resolve::resolve_edges(
+            freelist_dirty |= resolve::resolve_edges(
                 tx,
                 &manifest,
                 worktree_id,
@@ -1558,7 +1822,7 @@ fn sync_tree_scope(
                 &removed_names,
                 full,
                 !full && removed_names.is_empty() && dirty == local_edits,
-            )?;
+            )? > 0;
         }
         if worktree_id.is_empty() {
             tx.execute_batch("DELETE FROM cg_hook_summary WHERE worktree_id<>''; DELETE FROM cg_arch_slice WHERE worktree_id<>'';").map_err(sqlite_err)?;
@@ -1608,10 +1872,8 @@ fn sync_tree_scope(
 
     if let Some(tx) = transaction {
         tx.commit().map_err(sqlite_err)?;
-        if migrated {
-            crate::schema::reclaim_freelist(conn, 64)?;
-        } else if deleted_files > 0 {
-            crate::schema::reclaim_large_freelist(conn)?;
+        if migrated || deleted_files > 0 || freelist_dirty {
+            crate::schema::reclaim_freelist(conn, 1024)?;
         }
     }
 
@@ -2053,6 +2315,10 @@ enum FileObservation {
         refresh_meta: bool,
     },
     Inherit,
+    Share {
+        sha: String,
+        source_wt: String,
+    },
     Replace {
         sha: String,
         output: crate::extract::FileExtraction,

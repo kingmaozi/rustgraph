@@ -167,7 +167,7 @@ impl Index {
             rust_crates: manifest.rust_crates().clone(),
             ..Self::default()
         };
-        let scope = VisibleScope::new(wt);
+        let scope = VisibleScope::for_conn(tx, wt)?;
         let mut stmt = tx
             .prepare(&format!(
                 "SELECT rel_path FROM cg_files WHERE {}",
@@ -2157,13 +2157,14 @@ fn same_edges(
 // differ need a private edge set. Rebuild those sets when the overlay changes,
 // so reverting a deletion also restores ambiguous base calls.
 fn inherited_overrides(tx: &Connection, wt: &str, index: &Index) -> T3Result<HashSet<String>> {
+    let rebindings = InheritedRebindings::load(tx, wt)?;
     let mut sources = HashSet::new();
     let mut stmt = tx
         .prepare(&format!(
             "SELECT src_rel_path,src_symbol_id,edge_kind,dst_name,dst_qualifier,
                 dst_scope_rel,dst_symbol_id,dst_rel_path,id
-         FROM cg_edges WHERE worktree_id='' AND {}",
-            VisibleScope::new(wt).edge_visible("cg_edges", 1)
+         FROM cg_edges WHERE worktree_id<>?1 AND {}",
+            VisibleScope::for_conn(tx, wt)?.edge_visible("cg_edges", 1)
         ))
         .map_err(sqlite_err)?;
     let mut rows = stmt.query([wt]).map_err(sqlite_err)?;
@@ -2199,7 +2200,10 @@ fn inherited_overrides(tx: &Connection, wt: &str, index: &Index) -> T3Result<Has
             );
             (sym, sym.map(|s| s.file.as_str()))
         };
-        if r.get_ref(6).map_err(sqlite_err)?.as_str().ok() != sym.map(|s| s.id.as_str())
+        let raw = r.get_ref(6).map_err(sqlite_err)?.as_str().ok();
+        let effective = raw.map(|d| rebindings.base_to_overlay.get(d).map_or(d, String::as_str));
+        if raw.is_some_and(|d| rebindings.hidden.contains(d))
+            || effective != sym.map(|s| s.id.as_str())
             || r.get_ref(7).map_err(sqlite_err)?.as_str().ok() != path
         {
             sources.insert(src.to_owned());
@@ -2320,10 +2324,11 @@ pub(super) fn resolve_edges(
     removed_names: &HashSet<String>,
     full: bool,
     local: bool,
-) -> T3Result<()> {
+) -> T3Result<usize> {
     let full = full || !wt.is_empty();
+    let mut pruned = 0;
     if !wt.is_empty() {
-        tx.execute("DELETE FROM cg_edges WHERE worktree_id=?1 AND src_rel_path NOT IN (SELECT rel_path FROM cg_files WHERE worktree_id=?1)",[wt]).map_err(sqlite_err)?;
+        pruned=tx.execute("DELETE FROM cg_edges WHERE worktree_id=?1 AND src_rel_path NOT IN (SELECT rel_path FROM cg_files WHERE worktree_id=?1)",[wt]).map_err(sqlite_err)?;
     }
     let mut index = Index::load(tx, wt, manifest, local.then_some(dirty))?;
     if !wt.is_empty() {
@@ -2334,7 +2339,7 @@ pub(super) fn resolve_edges(
                     dst_qualifier,dst_scope_rel,edge_kind,line,confidence)
                  SELECT ?1,src_symbol_id,src_rel_path,dst_name,dst_qualifier,dst_scope_rel,
                     edge_kind,line,confidence FROM cg_edges
-                 WHERE worktree_id='' AND src_rel_path IN (SELECT value FROM json_each(?2)) ORDER BY id",
+                 WHERE worktree_id=COALESCE((SELECT source_wt FROM cg_wt_shares WHERE worktree_id=?1 AND rel_path=cg_edges.src_rel_path),'') AND src_rel_path IN (SELECT value FROM json_each(?2)) ORDER BY id",
                 params![wt,json!(sources).to_string()]
             ).map_err(sqlite_err)?;
             index = Index::load(tx, wt, manifest, None)?;
@@ -2524,10 +2529,10 @@ pub(super) fn resolve_edges(
             sym.map(|s| s.file.as_str()),
         )?;
     }
-    if local {
-        return Ok(());
+    if !local {
+        rebuild_module_deps(tx, wt, &index, dirty, &affected, full)?;
     }
-    rebuild_module_deps(tx, wt, &index, dirty, &affected, full)
+    Ok(pruned)
 }
 fn rebuild_module_deps(
     tx: &Connection,

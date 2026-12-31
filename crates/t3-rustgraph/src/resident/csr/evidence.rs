@@ -76,7 +76,7 @@ pub(super) fn load(
         let scope_id = g.storage_wt();
         let wt = scope_id.as_str();
         let sql=format!("SELECT d.worktree_id,d.rel_path,d.qname,d.kind,d.start_byte,d.line_start,d.sig_fp,d.body_fp
-            FROM cg_decl_facts d WHERE {} AND d.fp_version={}",VisibleScope::new(wt).symbol_visible("d",1),crate::extract::DECL_FP_VERSION);
+            FROM cg_decl_facts d WHERE {} AND d.fp_version={}",VisibleScope::for_conn(&g.conn,wt)?.symbol_visible("d",1),crate::extract::DECL_FP_VERSION);
         let mut stmt = g.conn.prepare(&sql).map_err(sqlite_err)?;
         let mut rows = stmt.query([wt]).map_err(sqlite_err)?;
         while let Some(r) = rows.next().map_err(sqlite_err)? {
@@ -90,7 +90,7 @@ pub(super) fn load(
             let Some(kind) = pool.get(text(r, 3)?) else {
                 continue;
             };
-            let overlay = !wt.is_empty() && text(r, 0)? == wt;
+            let overlay = !text(r, 0)?.is_empty();
             let line = r.get::<_, u32>(5).map_err(sqlite_err)?;
             let Some(&head) = heads.get(&(overlay, file, qname_str, kind, line)) else {
                 continue;

@@ -116,7 +116,7 @@ impl RustGraph {
                      LEFT JOIN cg_files cf ON cf.worktree_id=s.worktree_id AND cf.rel_path=s.rel_path \
                      WHERE (s.name = ?1 OR s.qualified_name = ?1 OR s.name LIKE ?2 ESCAPE '\\') AND (?4 IS NULL OR cf.lang=?4) AND (?5 IS NULL OR s.kind=?5) \
                      AND {}
-                     ORDER BY (s.name=?1 OR s.qualified_name=?1) DESC LIMIT 60",VisibleScope::new(wt).symbol_visible("+s",3)),
+                     ORDER BY (s.name=?1 OR s.qualified_name=?1) DESC LIMIT 60",self.visible_scope(wt).symbol_visible("+s",3)),
                 )
                 .map_err(sqlite_err)?;
             let rows = stmt
@@ -145,7 +145,7 @@ impl RustGraph {
             }
         }
 
-        let scope = VisibleScope::new(wt);
+        let scope = self.visible_scope(wt);
         let mut routes = self
             .conn
             .prepare_cached(&format!(
@@ -154,7 +154,7 @@ impl RustGraph {
              JOIN cg_files f ON f.worktree_id=s.worktree_id AND f.rel_path=s.rel_path
              WHERE +e.edge_kind IN ('route_handler','sql_table') AND e.dst_name=?1
                AND {} AND {} AND (?3 IS NULL OR f.lang=?3) AND (?4 IS NULL OR s.kind=?4) {}",
-                edge_scopes(wt, 2),
+                edge_scopes(wt, 2, !rebindings.shared_sources.is_empty()),
                 scope.symbol_visible("+s", 2),
                 probe_limit(wt, 50)
             ))
@@ -179,17 +179,10 @@ impl RustGraph {
         let exact_identifier =
             !trimmed.contains(char::is_whitespace) && scored.values().any(|v| *v == 100.0);
         if exact_identifier {
-            let mut roots: Vec<_> = scored
+            // Historical IDs are lookup keys only. Count live types toward the BFS limit.
+            let roots = scored
                 .iter()
-                .filter_map(|(id, score)| (*score == 100.0).then_some(id))
-                .collect();
-            roots.extend(
-                rebindings
-                    .base_to_overlay
-                    .iter()
-                    .filter_map(|(base, id)| (scored.get(id) == Some(&100.0)).then_some(base)),
-            );
-            // A recursive UNION visits each ID once in breadth-first order.
+                .filter_map(|(id, score)| (*score == 100.0).then_some(id));
             let mut family = Vec::new();
             let mut seen = HashSet::new();
             for root in roots {
@@ -202,27 +195,41 @@ impl RustGraph {
             }
             let mut children = self
                 .conn
-                .prepare_cached(
+                .prepare_cached(&format!(
                     "SELECT e.src_symbol_id,e.worktree_id,e.src_rel_path FROM cg_edges e
                  WHERE e.dst_symbol_id=?1 AND +e.edge_kind IN ('extends','implements')
-                   AND (+e.worktree_id=?2 OR +e.worktree_id='')",
-                )
+                   AND {}",
+                    edge_scopes(wt, 2, !rebindings.shared_sources.is_empty())
+                ))
                 .map_err(sqlite_err)?;
             let mut cursor = 0;
             while cursor < family.len() && family.len() < 512 {
-                let mut rows = children
-                    .query(params![family[cursor], wt])
-                    .map_err(sqlite_err)?;
+                let current = family[cursor].clone();
                 cursor += 1;
-                while family.len() < 512
-                    && let Some(row) = rows.next().map_err(sqlite_err)?
-                {
-                    if !visible_row(row, 1, 2, wt, rebindings)? {
-                        continue;
+                let probes = std::iter::once((current.as_str(), false)).chain(
+                    rebindings
+                        .originals(&current)
+                        .iter()
+                        .map(|id| (id.as_str(), true)),
+                );
+                for (probe, inherited_only) in probes {
+                    if family.len() == 512 {
+                        break;
                     }
-                    let id: String = row.get(0).map_err(sqlite_err)?;
-                    if seen.insert(id.clone()) {
-                        family.push(id);
+                    let mut rows = children.query(params![probe, wt]).map_err(sqlite_err)?;
+                    while family.len() < 512
+                        && let Some(row) = rows.next().map_err(sqlite_err)?
+                    {
+                        if !visible_row(row, 1, 2, wt, rebindings)?
+                            || (inherited_only
+                                && row.get::<_, String>(1).map_err(sqlite_err)? == wt)
+                        {
+                            continue;
+                        }
+                        let id: String = row.get(0).map_err(sqlite_err)?;
+                        if seen.insert(id.clone()) {
+                            family.push(id);
+                        }
                     }
                 }
             }
@@ -284,7 +291,7 @@ impl RustGraph {
                      WHERE cg_symbols_fts MATCH ?1 AND (?4 IS NULL OR cf.lang=?4) AND (?5 IS NULL OR s.kind=?5) \
                      AND {}
                      ORDER BY rank ASC \
-                     LIMIT ?3",VisibleScope::new(wt).symbol_visible("s",2)),
+                     LIMIT ?3",self.visible_scope(wt).symbol_visible("s",2)),
                 )
                 .map_err(sqlite_err)?;
             let fetch = i64::try_from(clamped_limit.saturating_mul(4).max(30)).unwrap_or(60);
@@ -350,7 +357,7 @@ impl RustGraph {
                      WHERE cg_symbols_fts_tokens MATCH ?1 AND (?4 IS NULL OR cf.lang=?4) AND (?5 IS NULL OR s.kind=?5)
                      AND (?6=0 OR cf.lang IN ('shell','swift','c','cpp','powershell','java','kotlin','objc','zig'))
                      AND {}
-                     ORDER BY distance,{id} LIMIT ?3",VisibleScope::new(wt).symbol_visible("s",2))
+                     ORDER BY distance,{id} LIMIT ?3",self.visible_scope(wt).symbol_visible("s",2))
                 };
                 let mut stmt = self.conn.prepare_cached(sql).map_err(sqlite_err)?;
                 for op in [" AND ", " OR "] {
@@ -640,7 +647,7 @@ impl RustGraph {
         let scope_id = self.storage_wt();
         let wt = scope_id.as_str();
         // Drive visibility checks from indexed candidates. rel_path uses the composite
-        // (worktree_id, rel_path) index, so restrict it to the two possible scopes.
+        // (worktree_id, rel_path) index, so restrict it to the possible source scopes.
         let mut stmt = self
             .conn
             .prepare_cached(&format!(
@@ -648,14 +655,14 @@ impl RustGraph {
                 SELECT id FROM cg_symbols WHERE id = ?1
                 UNION SELECT id FROM cg_symbols WHERE qualified_name = ?1
                 UNION SELECT id FROM cg_symbols WHERE name = ?1
-                UNION SELECT id FROM cg_symbols WHERE worktree_id IN ('', ?2) AND rel_path = ?1
+                UNION SELECT id FROM cg_symbols WHERE worktree_id IN ({}) AND rel_path = ?1
              )
              SELECT s.id,s.name,s.kind,s.rel_path,s.qualified_name FROM cands CROSS JOIN cg_symbols s ON s.id = cands.id
              WHERE {}
              ORDER BY (s.id=?1) DESC,
                       s.kind IN ('struct','class','enum','trait','interface','table','view') DESC,
                       s.id ASC LIMIT {limit}",
-                VisibleScope::new(wt).symbol_visible("+s", 2)
+                self.visible_scope(wt).file_scopes(2),self.visible_scope(wt).symbol_visible("+s", 2)
             ))
             .map_err(sqlite_err)?;
         stmt.query_map(params![target, wt], |r| {
@@ -832,7 +839,7 @@ impl RustGraph {
                      WHERE line_count >= ?1 \
                      AND {}
                      ORDER BY line_count DESC LIMIT 25",
-                    VisibleScope::new(wt).file_visible("cg_files", 2, true)
+                    self.visible_scope(wt).file_visible("cg_files", 2, true)
                 ))
                 .map_err(sqlite_err)?;
             let rows = stmt
@@ -849,7 +856,7 @@ impl RustGraph {
         };
 
         let oversized = |metric: &str, threshold: u32| -> T3Result<Vec<OversizedSymbolSignal>> {
-            let visible = VisibleScope::new(wt).symbol_visible("cg_symbols", 2);
+            let visible = self.visible_scope(wt).symbol_visible("cg_symbols", 2);
             let mut stmt = self
                 .conn
                 .prepare_cached(&format!(
@@ -875,16 +882,24 @@ impl RustGraph {
         let duplicate_wheels = {
             // Index order also preserves the hash tie-breaker for equal spans.
             let mut dupes = Vec::<DuplicateWheelGroup>::new();
-            let mut stmt = self
-                .conn
-                .prepare(&format!(
+            let scope = self.visible_scope(wt);
+            // Preserve the original partial-index scan on the base and legacy layouts.
+            let sql = if !scope.has_shares() {
+                format!(
                     "SELECT body_hash, line_span, rel_path, qualified_name, line_start \
                      FROM cg_symbols \
                      WHERE body_hash <> '' \
                      AND {} ORDER BY body_hash",
                     VisibleScope::new(wt).symbol_visible("+cg_symbols", 1)
-                ))
-                .map_err(sqlite_err)?;
+                )
+            } else {
+                format!(
+                    "SELECT body_hash, line_span, rel_path, qualified_name, line_start
+                         FROM cg_symbols WHERE body_hash <> '' AND {} ORDER BY body_hash",
+                    scope.symbol_visible("+cg_symbols", 1)
+                )
+            };
+            let mut stmt = self.conn.prepare(&sql).map_err(sqlite_err)?;
             let rows = stmt
                 .query_map([wt], |r| {
                     Ok((
@@ -989,7 +1004,7 @@ impl RustGraph {
                 .prepare(&format!(
                     "SELECT rel_path, lang FROM cg_files \
                  WHERE {}",
-                    VisibleScope::new(wt).file_visible("cg_files", 1, true)
+                    self.visible_scope(wt).file_visible("cg_files", 1, true)
                 ))
                 .map_err(sqlite_err)?;
             let rows = stmt
@@ -1013,7 +1028,7 @@ impl RustGraph {
             .query_row(
                 &format!(
                     "SELECT COUNT(*) FROM cg_symbols WHERE {}",
-                    VisibleScope::new(wt).symbol_visible("cg_symbols", 1)
+                    self.visible_scope(wt).symbol_visible("cg_symbols", 1)
                 ),
                 [wt],
                 |r| r.get(0),
@@ -1156,7 +1171,7 @@ fn live_skeleton(
              SELECT worktree_id,rel_path FROM cg_files WHERE {})
              SELECT f.rel_path,COUNT(s.rel_path) FROM visible f LEFT JOIN cg_symbols s
              ON s.worktree_id=f.worktree_id AND s.rel_path=f.rel_path GROUP BY f.rel_path",
-            VisibleScope::new(wt).file_visible("cg_files", 1, true)
+            VisibleScope::for_conn(conn, wt)?.file_visible("cg_files", 1, true)
         )
     };
     {
@@ -1215,23 +1230,20 @@ fn live_skeleton(
                  WHERE e.worktree_id = ?1 \
                  GROUP BY s.id"
         } else {
-            &format!("SELECT COALESCE(live_s.qualified_name, raw_s.qualified_name) AS qname, \
-                        COALESCE(live_s.rel_path, raw_s.rel_path) AS rpath, \
-                        COALESCE(live_s.line_start, raw_s.line_start) AS lstart, \
-                        COUNT(e.id) AS fan_in,COALESCE(live_s.id,raw_s.id) AS sid \
-                 FROM cg_edges e \
-                 JOIN cg_symbols raw_s ON raw_s.id = e.dst_symbol_id \
-                 LEFT JOIN cg_files ov ON raw_s.worktree_id = '' AND ov.worktree_id = ?1 AND ov.rel_path = raw_s.rel_path \
-                 LEFT JOIN cg_symbols live_s ON live_s.id = ( \
-                      SELECT s2.id FROM cg_symbols s2 \
-                      WHERE ov.rel_path IS NOT NULL AND ov.deleted = 0 \
-                        AND s2.worktree_id = ?1 AND s2.rel_path = raw_s.rel_path \
-                        AND s2.qualified_name = raw_s.qualified_name AND s2.kind = raw_s.kind \
-                      ORDER BY s2.line_start ASC, s2.id ASC LIMIT 1 \
-                 ) \
-                 WHERE {}
-                   AND (ov.rel_path IS NULL OR live_s.id IS NOT NULL) \
-                 GROUP BY COALESCE(live_s.id, raw_s.id)",VisibleScope::new(wt).edge_visible("e",1))
+            let scope = VisibleScope::for_conn(conn, wt)?;
+            &format!(
+                "SELECT live.qualified_name AS qname,live.rel_path AS rpath,live.line_start,
+                COUNT(e.id) AS fan_in,live.id AS sid FROM cg_edges e
+                JOIN cg_symbols raw ON raw.id=e.dst_symbol_id
+                JOIN cg_symbols live ON live.id=CASE WHEN {} THEN raw.id ELSE
+                (SELECT s.id FROM cg_symbols s WHERE s.rel_path=raw.rel_path
+                AND s.qualified_name=raw.qualified_name AND s.kind=raw.kind AND {}
+                ORDER BY s.line_start,s.id LIMIT 1) END
+                WHERE {} GROUP BY live.id",
+                scope.symbol_visible("raw", 1),
+                scope.symbol_visible("s", 1),
+                scope.edge_visible("e", 1)
+            )
         };
         // Use the dependency resolver's path rules on the already visible
         // files, so cached and legacy rankings cannot disagree about tests.
@@ -1297,7 +1309,7 @@ fn visible_edge_count(conn: &Connection, wt: &str, has_pagerank_fan_in: bool) ->
     } else {
         &format!(
             "SELECT COUNT(*) FROM cg_edges WHERE {}",
-            VisibleScope::new(wt).edge_visible("cg_edges", 1)
+            VisibleScope::for_conn(conn, wt)?.edge_visible("cg_edges", 1)
         )
     };
     conn.query_row(sql, [wt], |r| r.get(0)).map_err(sqlite_err)
@@ -1451,7 +1463,7 @@ fn load_target_symbol_meta(
 }
 
 const SOURCE_FILE_JOIN: &str = "JOIN cg_files f ON f.rel_path=e.src_rel_path AND f.worktree_id=COALESCE(
-    (SELECT worktree_id FROM cg_files WHERE worktree_id=e.worktree_id AND rel_path=e.src_rel_path),'')";
+    (SELECT worktree_id FROM cg_files WHERE worktree_id=e.worktree_id AND rel_path=e.src_rel_path),(SELECT worktree_id FROM cg_symbols WHERE id=e.src_symbol_id),'')";
 const COUNT_INCOMING: &str = "(e.edge_kind<>'imports' OR EXISTS(SELECT 1 FROM cg_symbols s WHERE s.id=e.src_symbol_id AND s.kind<>'constant'))";
 
 fn compatible_family(family: &str) -> String {
@@ -1461,14 +1473,16 @@ fn compatible_family(family: &str) -> String {
 
 #[cfg(test)]
 fn incoming_sql(wt: &str, filter: &str, unresolved: Option<EdgeFeatures>) -> String {
-    incoming_sql_with_limit(wt, filter, unresolved, 100)
+    incoming_sql_with_limit(wt, filter, unresolved, 100, false)
 }
 
 // Keep SQLite on the selective destination index. In an overlay, only
 // visible rows consume the limit, so stop stepping the cursor in Rust.
-fn edge_scopes(wt: &str, param: usize) -> String {
+fn edge_scopes(wt: &str, param: usize, shared: bool) -> String {
     if wt.is_empty() {
         format!("+e.worktree_id=?{param}")
+    } else if shared {
+        format!("?{param} IS NOT NULL")
     } else {
         format!("(+e.worktree_id=?{param} OR +e.worktree_id='')")
     }
@@ -1502,6 +1516,7 @@ fn incoming_sql_with_limit(
     filter: &str,
     unresolved: Option<EdgeFeatures>,
     step_limit: usize,
+    shared: bool,
 ) -> String {
     let (dst, join, param, extra) = if let Some(has_q) = unresolved {
         let qualifier = unresolved_qualifier(has_q.qualifier, "?2", "?5");
@@ -1520,7 +1535,7 @@ fn incoming_sql_with_limit(
             String::new(),
         )
     };
-    let visible = edge_scopes(wt, param);
+    let visible = edge_scopes(wt, param, shared);
     // A rejected lexical candidate must not consume the traversal limit.
     let (limit, columns) = unresolved.map_or_else(
         || (probe_limit(wt, step_limit), String::new()),
@@ -1558,6 +1573,7 @@ fn incoming_unresolved_sql(wt: &str, has_qualifier: bool) -> String {
             scope: has_qualifier,
         },
         100,
+        false,
     )
 }
 
@@ -1565,12 +1581,14 @@ fn incoming_unresolved_sql_with_limit(
     wt: &str,
     has_qualifier: EdgeFeatures,
     step_limit: usize,
+    shared: bool,
 ) -> String {
     incoming_sql_with_limit(
         wt,
         "+e.dst_symbol_id IS NULL AND e.dst_name IN (?1,?2)",
         Some(has_qualifier),
         step_limit,
+        shared,
     )
 }
 
@@ -1602,9 +1620,9 @@ fn unresolved_probe_sql(probe_visible: &str, features: EdgeFeatures) -> String {
            AND {COUNT_INCOMING} AND {probe_visible} AND {family}")
 }
 
-fn count_probes(wt: &str, has_q: EdgeFeatures) -> [String; 3] {
+fn count_probes(wt: &str, has_q: EdgeFeatures, shared: bool) -> [String; 3] {
     let ids = "WITH ids(id) AS (SELECT value FROM json_each(?1))";
-    let scopes = edge_scopes(wt, 2);
+    let scopes = edge_scopes(wt, 2, shared);
     if wt.is_empty() {
         return [
             format!("{ids} SELECT e.src_symbol_id,count(*) FROM ids CROSS JOIN cg_edges e
@@ -1614,8 +1632,9 @@ fn count_probes(wt: &str, has_q: EdgeFeatures) -> [String; 3] {
             unresolved_probe_sql(&scopes,has_q),
         ];
     }
+    let wts = edge_sources(shared);
     [
-        format!("{ids}, wts(wt) AS (VALUES (?2), (''))
+        format!("{ids}, wts(wt) AS ({wts})
             SELECT e.src_symbol_id,e.worktree_id,e.src_rel_path FROM wts CROSS JOIN ids CROSS JOIN cg_edges e
             WHERE e.worktree_id=wts.wt AND e.src_symbol_id=ids.id"),
         format!("{ids} SELECT e.dst_symbol_id,e.worktree_id,e.src_rel_path FROM ids CROSS JOIN cg_edges e
@@ -1715,7 +1734,8 @@ pub(crate) fn hydrate_with_columns(
         serde_json::json!(destinations).to_string(),
         serde_json::json!(unresolved).to_string(),
     ];
-    let [outgoing, resolved, lexical] = count_probes(wt, has_q);
+    let [outgoing, resolved, lexical] =
+        count_probes(wt, has_q, !rebindings.shared_sources.is_empty());
     let mut stmt = conn.prepare_cached(&lexical).map_err(sqlite_err)?;
     let mut rows = stmt.query(params![unresolved, wt]).map_err(sqlite_err)?;
     while let Some(row) = rows.next().map_err(sqlite_err)? {
@@ -1756,7 +1776,7 @@ pub(crate) fn hydrate_with_columns(
                 let path: String = row.get(2).map_err(sqlite_err)?;
                 // Only inherited base edges may reference a shadowed original ID.
                 if !rebindings.is_edge_visible(wt, &edge_wt, &path)
-                    || (!edge_wt.is_empty() && !hits.contains_key(&id))
+                    || (edge_wt == wt && !hits.contains_key(&id))
                 {
                     continue;
                 }
@@ -1865,9 +1885,7 @@ fn query_incoming_edges_with_limit(
         if !wt.is_empty()
             && conn
                 .query_row(
-                    "SELECT EXISTS(SELECT 1 FROM cg_symbols b JOIN cg_files f
-             ON f.worktree_id=?1 AND f.rel_path=b.rel_path
-             WHERE b.worktree_id='' AND (b.name=?2 OR b.qualified_name=?2 OR b.id=?2))",
+                    &format!("SELECT EXISTS(SELECT 1 FROM cg_symbols b WHERE b.worktree_id='' AND NOT {} AND (b.name=?2 OR b.qualified_name=?2 OR b.id=?2))",VisibleScope::for_conn(conn,wt)?.symbol_visible("b",1)),
                     params![wt, dst_name],
                     |r| r.get::<_, bool>(0),
                 )
@@ -1876,7 +1894,13 @@ fn query_incoming_edges_with_limit(
             return Ok((out, false));
         }
         let step_truncated = probe(
-            &incoming_sql_with_limit(wt, "e.dst_name=?1", None, step_limit),
+            &incoming_sql_with_limit(
+                wt,
+                "e.dst_name=?1",
+                None,
+                step_limit,
+                !rebindings.shared_sources.is_empty(),
+            ),
             params![dst_name, wt],
             false,
             None,
@@ -1884,7 +1908,13 @@ fn query_incoming_edges_with_limit(
         return Ok((out, step_truncated));
     }
     if probe(
-        &incoming_sql_with_limit(wt, "e.dst_symbol_id=?1", None, step_limit),
+        &incoming_sql_with_limit(
+            wt,
+            "e.dst_symbol_id=?1",
+            None,
+            step_limit,
+            !rebindings.shared_sources.is_empty(),
+        ),
         params![dst_symbol_id, wt],
         false,
         None,
@@ -1897,9 +1927,10 @@ fn query_incoming_edges_with_limit(
                 && probe(
                     &incoming_sql_with_limit(
                         wt,
-                        "e.dst_symbol_id=?1 AND +e.worktree_id=''",
+                        "e.dst_symbol_id=?1 AND +e.worktree_id<>?2",
                         None,
                         step_limit,
+                        !rebindings.shared_sources.is_empty(),
                     ),
                     params![base_id, wt],
                     true,
@@ -1910,7 +1941,12 @@ fn query_incoming_edges_with_limit(
             }
         }
         let step_truncated = probe(
-            &incoming_unresolved_sql_with_limit(wt, has_qualifier, step_limit),
+            &incoming_unresolved_sql_with_limit(
+                wt,
+                has_qualifier,
+                step_limit,
+                !rebindings.shared_sources.is_empty(),
+            ),
             params![
                 meta.name,
                 meta.qualified_name,
@@ -1965,7 +2001,14 @@ pub(crate) fn explain_incoming_edge_plans(
     Ok((resolved, unresolved))
 }
 
-fn outgoing_sql(wt: &str, has_q: bool) -> String {
+fn edge_sources(shared: bool) -> &'static str {
+    if shared {
+        "SELECT ?2 UNION ALL SELECT '' UNION ALL SELECT DISTINCT source_wt FROM cg_wt_shares WHERE worktree_id=?2"
+    } else {
+        "VALUES (?2),('')"
+    }
+}
+fn outgoing_sql(wt: &str, has_q: bool, shared: bool) -> String {
     let external = if has_q {
         "AND NOT (e.edge_kind='calls' AND e.dst_symbol_id IS NULL AND e.dst_qualifier<>'' AND EXISTS(
             SELECT 1 FROM cg_edges imp WHERE imp.worktree_id=e.worktree_id AND imp.src_rel_path=e.src_rel_path
@@ -1977,14 +2020,11 @@ fn outgoing_sql(wt: &str, has_q: bool) -> String {
     } else {
         ""
     };
+    let sources = format!("WITH wts(wt) AS ({})", edge_sources(shared));
     let (cte, driver, scope) = if wt.is_empty() {
         ("", "", "?2")
     } else {
-        (
-            "WITH wts(wt) AS (VALUES (?2),(''))",
-            "wts CROSS JOIN",
-            "wts.wt",
-        )
+        (sources.as_str(), "wts CROSS JOIN", "wts.wt")
     };
     let limit = probe_limit(wt, 100);
     format!("{cte} SELECT e.id,e.edge_kind,e.src_symbol_id,COALESCE(s.qualified_name,e.src_rel_path),
@@ -2004,13 +2044,14 @@ pub fn edge_probe_sql(wt: &str, has_q: bool) -> [String; 6] {
             qualifier: has_q,
             scope: has_q,
         },
+        false,
     );
     [
         outgoing,
         resolved,
         lexical,
-        outgoing_sql(wt, has_q),
-        incoming_sql_with_limit(wt, "e.dst_symbol_id=?1", None, 100),
+        outgoing_sql(wt, has_q, false),
+        incoming_sql_with_limit(wt, "e.dst_symbol_id=?1", None, 100, false),
         incoming_unresolved_sql_with_limit(
             wt,
             EdgeFeatures {
@@ -2018,6 +2059,7 @@ pub fn edge_probe_sql(wt: &str, has_q: bool) -> [String; 6] {
                 scope: has_q,
             },
             100,
+            false,
         ),
     ]
 }
@@ -2033,7 +2075,11 @@ fn query_outgoing_edges(
         return Ok(Vec::new());
     }
     let mut stmt = conn
-        .prepare_cached(&outgoing_sql(wt, has_q))
+        .prepare_cached(&outgoing_sql(
+            wt,
+            has_q,
+            !rebindings.shared_sources.is_empty(),
+        ))
         .map_err(sqlite_err)?;
     let mut rows = stmt.query(params![src_symbol_id, wt]).map_err(sqlite_err)?;
     let mut raw_edges = Vec::new();
@@ -2186,7 +2232,7 @@ impl RustGraph {
                 pairs.extend(rebindings.originals(id).iter().map(|base| (id, base)));
             }
         }
-        let visible = edge_scopes(wt, 2);
+        let visible = edge_scopes(wt, 2, !rebindings.shared_sources.is_empty());
         let driver = if incoming {
             "e.dst_symbol_id=p.probe"
         } else {
@@ -2212,7 +2258,7 @@ impl RustGraph {
  CASE WHEN e.edge_kind='calls' THEN ds.qualified_name ELSE e.dst_name END,
  ds.id,ds.rel_path,e.line,e.confidence,e.worktree_id,p.target,NULL,NULL,NULL,NULL,NULL,NULL,NULL
  FROM p CROSS JOIN cg_edges e ON {driver} JOIN cg_symbols s ON s.id=e.src_symbol_id JOIN cg_symbols ds ON ds.id=e.dst_symbol_id
- WHERE {visible} AND {incoming_filter} AND (p.target=p.probe OR e.worktree_id='') {unresolved}");
+ WHERE {visible} AND {incoming_filter} AND (p.target=p.probe OR e.worktree_id<>?2) {unresolved}");
         let mut stmt = self.conn.prepare_cached(&sql).map_err(sqlite_err)?;
         let mut rows = stmt
             .query(params![serde_json::json!(pairs).to_string(), wt])

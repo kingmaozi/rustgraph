@@ -178,10 +178,25 @@ fn make_edge(src: &str, kind: E, dst: (&str, &str, &str), line: u32, conf: f64) 
     }
 }
 
+// A promoted revision can outlive its original worktree. Salt both
+// declarations and file anchors, leaving base IDs and stable keys unchanged.
+pub(crate) fn id_scope<'a>(wt: &'a str, sha: &str) -> std::borrow::Cow<'a, str> {
+    if wt.is_empty() {
+        wt.into()
+    } else {
+        format!("{wt}\0{sha}\0{}", crate::store::EXTRACTOR_VERSION).into()
+    }
+}
+
 /// Extracts symbols and directed edges for one source file.
 pub fn extract_file(wt: &str, rel: &str, lang: Language, source: &str) -> T3Result<FileExtraction> {
+    let scope = if wt.is_empty() {
+        wt.into()
+    } else {
+        id_scope(wt, &sha256_hex(source.as_bytes()))
+    };
     extract_with_facts(
-        wt,
+        &scope,
         rel,
         lang,
         source,
