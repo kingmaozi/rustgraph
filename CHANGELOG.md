@@ -7,15 +7,41 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.2.0] - 2026-12-31
+
+Milestone release covering batches R4–R10. The `t3-rustgraph` crate keeps version `0.1.0` and `schema_version = 3` for zero-drift host ABI compatibility (extractor version `13`, edge resolver version `10`).
+
+### Added
+
+- **In-memory `base_files` baseline diffing & `ContextRequestV3` passthrough (R8 `686db6a`, R10 `15f6bbc`)**: Added optional in-memory `base_files` to `ImpactBetweenRequest`, `ReviewBriefRequest`, and `ContextRequestV3` for zero-write baseline extraction. `rustgraph-mcp` automatically feeds `review_brief` via a single-process `git cat-file --batch` loader (up to 64 files, with graceful non-git/unborn fallback), lifting `baseline_degraded=true` and delivering true `SignatureChanged`, `Deleted`, and `Renamed` detection, residual caller and contract consumer recall for deleted/renamed symbols, and zero false positives on comment/whitespace-only edits (identical across `Store` and `Resident`).
+- **Compact `format: "markdown"` across 11/12 MCP & CLI tools (R6 `55ce4fb`, R10 `15f6bbc`)**: Added backward-compatible `format: "markdown" | "json"` (default `json`) to 8 graph tools (`rustgraph_skeleton`, `rustgraph_search`, `rustgraph_callers`, `rustgraph_callees`, `rustgraph_impact`, `rustgraph_blast_siblings`, `rustgraph_cochange_peers`, `rustgraph_select_tests`, combined `-57.43%` / `2.35x` byte compression) and to `rustgraph_read_evidence` (`-82.0%` bytes). Together with `rustgraph_context_pack` and `rustgraph_review_brief` (default `markdown`), 11 of 12 MCP tools now support compact Markdown output.
+- **3-hop test selection with import affinity (R10 `15f6bbc`)**: Upgraded `select_minimal_tests` to 3-hop reverse call traversal (`direct_call > transitive_call > profile_coverage > test_import > module_or_stem`), test-file `imports` affinity (`test_imports_by_dst`), and preferential recognition of actual test functions.
+
 ### Changed
 
-- Batch R4 improves Rust call resolution across parent wildcards, path attributes, re-exports, separate impls, aliases and tuple or factory receivers. CommonJS destructuring, exports and object-literal factories now resolve across files. Extractor version 11 and edge resolver version 9 invalidate stale results.
-- Batch R4 rehashes current and previously dirty files even after a full-scan fallback. Census and co-change commands isolate Git repository overrides, and file discovery bypasses fsmonitor and the untracked cache.
-- Batch R5 builds resident token postings from borrowed fields with one shared 48-token limit. Base snapshots use a worktree range scan to count hidden terms for FTS ranking.
+- **Cross-file call resolution Waves 1 & 2 (R4 `d239c0f`, R7 `36c9d9c`)**:
+  - R4: Improved Rust call resolution across parent wildcards (`super::*`), `#[path]` attributes, multi-hop `pub use` re-exports, separate `impl` blocks, same-crate type aliases, and tuple/factory receivers, plus CommonJS destructuring, `module.exports`, and object-literal factories across files (self-repo `+644` resolved edges; mixed fixture `27.78% -> 83.78%`; extractor version `11`, edge resolver version `9`).
+  - R7: Shipped Wave 2 four-language call resolver precision across Rust (arbitrary workspace layouts, custom `[lib]` paths, crate/module aliases, sibling `pub use` re-exports, `as_ref` transparent unwrapping, multi-hop `#[path]`), TypeScript/JavaScript (`await`/`Promise<T>`, generic/nullable type annotations, namespace/barrel and `tsconfig` paths), Python (`await` and typed annotations), and Go (`:=` multi-value returns and same-package cross-file calls with cross-package isolation). Four-language 44-case fixture recall rose from `54.5% -> 100.0%` with false positives reduced from `6 -> 0` (extractor version `12`, edge resolver version `10`).
+- **Safe multi-language stdlib noise pruning (R8 `686db6a`)**: Safely pruned stdlib/builtin call noise across Rust (evidence-based `std`/`core`/`alloc` imports and stdlib methods while preserving local, crate, factory, wildcard, and workspace calls plus `HashMap::get`), Python, and Go (0 regression on resolved self-repo edges; `calls` resolution rate `47.51% -> 54.67%`; multi-language fixture total edges `-59.21%`, DB size `-13.76%`; extractor version `13`).
+- **Hardened Git dirty hashing & env isolation (R4 `d239c0f`)**: Rehashes current and previously dirty files even after a full-scan fallback; isolates Git repository override environment variables across census and co-change commands; disables `fsmonitor` and `untrackedCache` during discovery.
+
+### Fixed
+
+- **macOS `FlockGuard` lock leak across subprocess spawns (R6 `55ce4fb`)**: Explicitly unlocks `FlockGuard` with pure-safe `File::unlock()` in `Drop` (and constructs the guard before post-lock verification) to eliminate macOS OFD/BSD flock leaks across concurrent multi-threaded subprocess spawns.
+- **Zero-write WAL header guard in core readonly opener (R6 `55ce4fb`)**: Sunk the 20-byte SQLite WAL header guard into `t3_rustgraph::schema::open_readonly_offline` so all readonly consumers fail closed on WAL databases without creating sidecars.
+- **`WorkspaceStamp` `>2048`-file freshness blind spot (R6 `55ce4fb`)**: Eliminated the `>2048` file freshness blind spot in `rustgraph-mcp` via a bounded single-pass walk and Git porcelain v2 status digest.
+
+### Performance
+
+- **SQLite `WITHOUT ROWID` clustering & index slimming (R5 `d0bebab`)**: Clustered 12 `STRICT` auxiliary tables by primary key with `WITHOUT ROWID`, dropped low-selectivity `idx_cg_symbols_kind`, converted `idx_cg_symbols_body_hash` to a partial index (`WHERE body_hash <> ''`), deduplicated `cg_decl_facts.file_sha`, and built resident token postings from borrowed fields with a shared 48-token limit and worktree range scans (DB size `-6.9% ~ -8.0%`, Impact P95 `-20%`).
+- **Single-invocation Git diff for `review_brief` (R6 `55ce4fb`)**: Reduced default `diff::changes` from 2 `git` invocations to 1 when `HEAD` exists (hot `review_brief` `-54.2%` / `2.19x`).
+- **Sub-millisecond readonly Hook startup (R7 `36c9d9c`)**: Added macOS single-syscall `O_NOFOLLOW_ANY` readonly probing, lazy `edge_columns` checks, and deduplicated `PRAGMA schema_version` roundtrips (Release Hook readonly open `0.20–0.22 ms` P50 / `0.22–0.30 ms` P95 with zero writes).
+- **Flat CSR string arena & leaner path guard pipeline (R9 `a1aa23a`)**: Switched resident CSR storage to a pure-safe flat string arena (`Intern`), `u32` index tables, and `O(E)` linear edge scatter, and trimmed redundant syscalls in `SafePathGuard` and `cochange` (400-file fixture cold index `-11.0%`, CSR build `-12.2%`, resident memory `-5.0%`, five resident query classes P50 faster by `7.1%–21.1%`).
+- **Zero-allocation budget fitting (R10 `15f6bbc`)**: Replaced repeated serialization in `context_pack_v3` and `review_brief` with zero-allocation `ByteCounter` and `O(1)` prefix-sum budget trimming (`context_pack_v3` P50 `-20.9%`).
 
 ### SQLite Storage & Schema Notes (schema_version = 3)
 
-- Batch R5 clusters these STRICT tables by primary key with `WITHOUT ROWID`: `cg_meta`, `cg_worktrees`, `cg_files`, `cg_cochange`, `cg_pagerank`, `cg_module_deps`, `cg_type_facts`, `cg_symbol_keys`, `cg_arch_slice`, `cg_hook_summary`, `cg_memory_links` and `cg_decl_facts`. Direct readers should use their declared keys and resolve worktree slots through `cg_worktrees`. The first writable open migrates existing tables. Offline reads leave the previous layout intact.
+- Batch R5 clusters these `STRICT` tables by primary key with `WITHOUT ROWID`: `cg_meta`, `cg_worktrees`, `cg_files`, `cg_cochange`, `cg_pagerank`, `cg_module_deps`, `cg_type_facts`, `cg_symbol_keys`, `cg_arch_slice`, `cg_hook_summary`, `cg_memory_links` and `cg_decl_facts`. Direct readers should use their declared keys and resolve worktree slots through `cg_worktrees`. The first writable open migrates existing tables. Offline reads leave the previous layout intact.
 - `cg_contract_sites` retains rowids because its two secondary indexes grow with the composite key. `cg_edges` keeps its integer ID and FTS5 hits still join to `cg_symbols.rowid`.
 - Removed `idx_cg_symbols_kind`. The partial `idx_cg_symbols_body_hash` covers `WHERE body_hash <> ''`. Readers should avoid forcing index names.
 - New declarations store an empty `file_sha`. For both layouts, use `COALESCE(NULLIF(d.file_sha,''), f.content_sha, '')` with `cg_decl_facts d LEFT JOIN cg_files f USING (worktree_id, rel_path)`. Migration retains historical hashes that differ from the file record.
@@ -40,5 +66,6 @@ First open-source release of RustGraph: standalone single-binary `rustgraph` CLI
 4. Journal and readonly protocol: `DELETE` journal mode (normally no `-wal` / `-shm` sidecars), `PRAGMA auto_vacuum = INCREMENTAL`, and the `t3_strict_ro` zero-write readonly VFS (real SQLite `SHARED` locks; never `immutable=1`).
 5. Guidance for direct SQLite readers: resolve the logical `worktree_id` to its compact `slot` through `cg_worktrees` before querying worktree-scoped rows, e.g. `SELECT coalesce((SELECT slot FROM cg_worktrees WHERE worktree_id = ?1), ?1)`; join FTS5 hits back to `cg_symbols` by `rowid` - original columns cannot be read from the contentless `cg_symbols_fts_tokens` table.
 
-[Unreleased]: https://github.com/kingmaozi/rustgraph/compare/v0.1.0...HEAD
+[Unreleased]: https://github.com/kingmaozi/rustgraph/compare/v0.2.0...HEAD
+[0.2.0]: https://github.com/kingmaozi/rustgraph/compare/v0.1.0...v0.2.0
 [0.1.0]: https://github.com/kingmaozi/rustgraph/releases/tag/v0.1.0
