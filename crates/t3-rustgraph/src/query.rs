@@ -1398,8 +1398,12 @@ fn lexical_match(
     exported: bool,
 ) -> rusqlite::Result<bool> {
     let scope = row.get_ref(index)?.as_str().unwrap_or_default();
-    // An unresolved enum payload is never a lexical free call.
-    if scope.starts_with("@variant:") {
+    // Unresolved field and enum payload receivers are never lexical free calls.
+    if scope == "@pattern"
+        || scope.starts_with("@variant:")
+        || scope.starts_with("@field:")
+        || (source.ends_with(".rs") && scope.starts_with("@factory:"))
+    {
         return Ok(false);
     }
     Ok(method_compatible(

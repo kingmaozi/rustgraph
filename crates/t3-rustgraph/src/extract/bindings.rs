@@ -105,6 +105,12 @@ fn base_type(raw: &str) -> &str {
     s.split(['<', '[']).next().unwrap_or("").trim()
 }
 
+fn first_type_argument(node: Node<'_>) -> Option<Node<'_>> {
+    let args = node.child_by_field_name("type_arguments")?;
+    args.named_children(&mut args.walk())
+        .find(|n| !n.is_extra() && n.kind() != "lifetime")
+}
+
 fn last_child<'t>(n: Node<'t>) -> Option<Node<'t>> {
     n.named_child(n.named_child_count().checked_sub(1)?.try_into().ok()?)
 }
@@ -306,38 +312,78 @@ impl<'a> WalkCtx<'a> {
         ))
     }
 
-    fn rust_type(&self, mut n: Node<'_>, owner: Option<&str>, tuple: bool) -> Option<String> {
-        for _ in 0..12 {
+    fn rust_type(
+        &self,
+        mut n: Node<'_>,
+        owner: Option<&str>,
+        tuple: bool,
+        depth: usize,
+    ) -> Option<String> {
+        for level in depth..12 {
             if n.has_error() || n.is_missing() {
                 return None;
             }
             match n.kind() {
                 "generic_type" => {
-                    let ty = tail_ident(self.f(n, "type")?);
-                    if !ty.ends_with("Result")
-                        && !matches!(ty.as_str(), "Option" | "Box" | "Arc" | "Rc" | "Pin")
-                    {
-                        return is_ident(&ty).then(|| ty.to_owned());
+                    let path = self.f(n, "type")?;
+                    let ty = path.rsplit("::").next()?;
+                    if !path.split("::").all(is_ident) {
+                        return None;
                     }
-                    let args = n.child_by_field_name("type_arguments")?;
-                    n = args.named_child(0)?;
+                    if matches!(
+                        ty,
+                        "Vec"
+                            | "HashMap"
+                            | "HashSet"
+                            | "BTreeMap"
+                            | "BTreeSet"
+                            | "VecDeque"
+                            | "LinkedList"
+                            | "BinaryHeap"
+                            | "Cow"
+                            | "PhantomData"
+                            | "Cell"
+                            | "RefCell"
+                            | "Mutex"
+                            | "RwLock"
+                    ) {
+                        return Some(path.to_owned());
+                    }
+                    let transparent = matches!(
+                        path,
+                        "Result"
+                            | "Option"
+                            | "core::result::Result"
+                            | "std::result::Result"
+                            | "std::option::Option"
+                            | "core::option::Option"
+                    ) || matches!(ty, "Arc" | "Rc" | "Box" | "Pin");
+                    let inner = first_type_argument(n);
+                    if transparent {
+                        n = inner?;
+                        continue;
+                    }
+                    // Keep the outer owner even for lifetime-only or opaque arguments.
+                    return Some(
+                        match inner.and_then(|c| self.rust_type(c, owner, tuple, level + 1)) {
+                            Some(t) => format!("@wrap:{path}|{t}"),
+                            None => path.to_owned(),
+                        },
+                    );
                 }
                 "reference_type" | "pointer_type" => n = n.child_by_field_name("type")?,
                 "tuple_type" if tuple && n.named_child_count() <= 32 => {
                     let fields = n
                         .named_children(&mut n.walk())
                         .filter(|c| !c.is_extra())
-                        .map(|c| self.rust_type(c, owner, false))
+                        .map(|c| self.rust_type(c, owner, false, level + 1))
                         .collect::<Option<Vec<_>>>()?;
                     return Some(format!("({})", fields.join(",")));
                 }
                 "type_identifier" | "scoped_type_identifier" | "primitive_type" => {
-                    let name = tail_ident(self.txt(n));
-                    return if name == "Self" {
-                        owner.map(str::to_owned)
-                    } else {
-                        is_ident(&name).then(|| name.to_owned())
-                    };
+                    let name = self.txt(n);
+                    let name = if name == "Self" { owner? } else { name };
+                    return name.split("::").all(is_ident).then(|| name.to_owned());
                 }
                 _ => return None,
             }
@@ -360,12 +406,16 @@ impl<'a> WalkCtx<'a> {
             let left = d.child_by_field_name("left")?;
             return (left.kind() == "identifier" && self.txt(left) == name).then_some(None);
         }
-        let pat = d.child_by_field_name("pattern")?;
+        let mut pat = d.child_by_field_name("pattern")?;
         if pat.kind() == "tuple_struct_pattern" {
-            return (matches!(self.f(pat, "type")?, "Some" | "Ok")
-                && pat.named_child_count() == 2
-                && simple(pat.named_child(1)?))
-            .then_some(None);
+            if !matches!(
+                self.f(pat, "type")?,
+                "Some" | "Ok" | "Result::Ok" | "Option::Some"
+            ) || pat.named_child_count() != 2
+            {
+                return None;
+            }
+            pat = pat.named_child(1)?;
         }
         if pat.kind() == "tuple_pattern" {
             let mut idx = 0;
@@ -480,9 +530,36 @@ impl<'a> WalkCtx<'a> {
         }
     }
 
+    fn pair_slot(&self, d: Node<'_>, name: &str) -> Option<usize> {
+        let pat = match self.lang {
+            L::TypeScript | L::Tsx => d
+                .child_by_field_name("name")
+                .filter(|n| n.kind() == "array_pattern")?,
+            L::Python => d
+                .child_by_field_name("left")
+                .filter(|n| n.kind() == "pattern_list")?,
+            _ => return None,
+        };
+        let text = self.txt(pat);
+        let text = if self.lang == L::Python {
+            text
+        } else {
+            text.strip_prefix('[')?.strip_suffix(']')?
+        };
+        let (a, b) = text.split_once(',')?;
+        let (a, b) = (a.trim(), b.trim());
+        if !is_ident(a) || !is_ident(b) || a == b {
+            return None;
+        }
+        [a, b].iter().position(|x| *x == name)
+    }
+
     fn binds(&self, d: Node<'_>, raw: &str) -> bool {
         if self.lang == L::Rust {
             return self.rust_pattern(d, raw).is_some();
+        }
+        if self.pair_slot(d, raw).is_some() {
+            return true;
         }
         if d.kind() == "typed_parameter" {
             return d.named_child(0).is_some_and(|x| self.txt(x) == raw);
@@ -581,7 +658,27 @@ impl<'a> WalkCtx<'a> {
             && let Some(raw) = self.f(node, "return_type")
             && !raw.trim_start_matches([':', ' ']).starts_with('{')
         {
-            if let Some(ty) = annotated_type(raw, self.lang == L::Python, true)
+            let annotation = raw.trim_start_matches([':', ' ']);
+            let pair = if self.lang == L::Python {
+                annotation
+                    .strip_prefix("Optional[Tuple[")
+                    .and_then(|s| s.strip_suffix("]]"))
+            } else {
+                annotation
+                    .strip_prefix("Promise<[")
+                    .and_then(|s| s.strip_suffix("]>"))
+            };
+            if let Some((a, b)) = pair.and_then(|s| s.split_once(','))
+                && is_ident(a.trim())
+                && is_ident(b.trim())
+                && node.child_by_field_name("type_parameters").is_none()
+            {
+                self.facts.push(TypeFact {
+                    symbol_id: id.to_owned(),
+                    target: format!("({},{})", a.trim(), b.trim()),
+                    factory: false,
+                });
+            } else if let Some(ty) = annotated_type(raw, self.lang == L::Python, true)
                 && !node
                     .child_by_field_name("type_parameters")
                     .is_some_and(|params| {
@@ -601,7 +698,8 @@ impl<'a> WalkCtx<'a> {
         if self.lang == L::Rust
             && let Some(ty) = node.child_by_field_name("return_type")
         {
-            if let Some(target) = self.rust_type(ty, qualified.rsplit_once("::").map(|p| p.0), true)
+            if let Some(target) =
+                self.rust_type(ty, qualified.rsplit_once("::").map(|p| p.0), true, 0)
             {
                 self.facts.push(TypeFact {
                     symbol_id: id.to_owned(),
@@ -668,6 +766,186 @@ impl<'a> WalkCtx<'a> {
                 }
                 "type_identifier" | "scoped_type_identifier" | "primitive_type" => {
                     return Some(self.txt(ty));
+                }
+                _ => return None,
+            }
+        }
+        None
+    }
+
+    fn alias_fact(&self, node: Node<'_>) -> Option<String> {
+        let params = node.child_by_field_name("type_parameters")?;
+        let param = params
+            .named_children(&mut params.walk())
+            .find(|p| p.kind() == "type_parameter")?;
+        let ty = node.child_by_field_name("type")?;
+        if ty.kind() != "generic_type" || ty.has_error() {
+            return None;
+        }
+        let args = ty.child_by_field_name("type_arguments")?;
+        if self.txt(first_type_argument(ty)?) != self.f(param, "name")? {
+            return None;
+        }
+        let path = self.f(ty, "type")?;
+        match path {
+            "Result" | "std::result::Result" | "core::result::Result"
+                if args.named_child_count() == 2 =>
+            {
+                Some("@unwrap_alias:Result".into())
+            }
+            "Option" | "std::option::Option" | "core::option::Option"
+                if args.named_child_count() == 1 =>
+            {
+                Some("@unwrap_alias:Option".into())
+            }
+            _ if path.split("::").all(is_ident)
+                && !matches!(
+                    path.rsplit("::").next()?,
+                    "Vec" | "Box" | "Rc" | "Arc" | "Pin" | "Result" | "Option"
+                ) =>
+            {
+                Some(format!("@unwrap_alias_ref:{path}"))
+            }
+            _ => None,
+        }
+    }
+
+    fn field_type(&self, item: Node<'_>, mut ty: Node<'_>) -> Option<String> {
+        let mut layers = String::new();
+        for _ in 0..12 {
+            match ty.kind() {
+                "reference_type" => ty = ty.child_by_field_name("type")?,
+                "generic_type" => {
+                    let path = self.f(ty, "type")?;
+                    let name = path.rsplit("::").next()?;
+                    if !matches!(
+                        name,
+                        "Arc"
+                            | "Rc"
+                            | "Box"
+                            | "Pin"
+                            | "RefCell"
+                            | "Mutex"
+                            | "RwLock"
+                            | "Option"
+                            | "Result"
+                    ) || (path.contains("::")
+                        && !path.starts_with("std::")
+                        && !path.starts_with("core::")
+                        && !path.starts_with("alloc::"))
+                    {
+                        if matches!(
+                            name,
+                            "Vec"
+                                | "HashMap"
+                                | "HashSet"
+                                | "BTreeMap"
+                                | "BTreeSet"
+                                | "VecDeque"
+                                | "LinkedList"
+                                | "BinaryHeap"
+                                | "Cow"
+                                | "PhantomData"
+                                | "Cell"
+                        ) {
+                            return None;
+                        }
+                        ty = ty.child_by_field_name("type")?;
+                        continue;
+                    }
+                    layers.push_str(name);
+                    layers.push('|');
+                    ty = first_type_argument(ty)?;
+                }
+                "type_identifier" | "scoped_type_identifier" => {
+                    let path = self.txt(ty);
+                    if !path.split("::").all(is_ident)
+                        || item
+                            .child_by_field_name("type_parameters")
+                            .is_some_and(|p| {
+                                p.named_children(&mut p.walk())
+                                    .any(|x| self.f(x, "name") == Some(path))
+                            })
+                    {
+                        return None;
+                    }
+                    return Some(format!("{layers}{path}"));
+                }
+                _ => return None,
+            }
+        }
+        None
+    }
+
+    pub(super) fn rust_decl_fact(&mut self, node: Node<'_>, id: &str) {
+        let target = if node.kind() == "type_item" {
+            self.alias_fact(node)
+        } else if let Some(body) = node.child_by_field_name("body") {
+            let fields = body
+                .named_children(&mut body.walk())
+                .filter_map(|d| {
+                    let name = self.f(d, "name")?;
+                    let ty = self.field_type(node, d.child_by_field_name("type")?)?;
+                    Some(format!("{name}={ty}"))
+                })
+                .collect::<Vec<_>>();
+            (!fields.is_empty()).then(|| format!("@fields:{}", fields.join(",")))
+        } else {
+            None
+        };
+        if let Some(target) = target {
+            self.facts.push(TypeFact {
+                symbol_id: id.to_owned(),
+                target,
+                factory: false,
+            });
+        }
+    }
+
+    // Keep operations in receiver order so a guard or Option cannot be
+    // treated as its payload without the corresponding access operation.
+    fn field_scope(&self, mut v: Node<'_>) -> Option<String> {
+        let mut ops = Vec::new();
+        for _ in 0..12 {
+            match v.kind() {
+                "try_expression" => {
+                    ops.push("unwrap");
+                    v = v.named_child(0)?;
+                }
+                "parenthesized_expression" | "reference_expression" => v = last_child(v)?,
+                "call_expression" => {
+                    let f = v.child_by_field_name("function")?;
+                    let op = self.f(f, "field")?;
+                    if !matches!(
+                        op,
+                        "borrow"
+                            | "borrow_mut"
+                            | "lock"
+                            | "read"
+                            | "write"
+                            | "unwrap"
+                            | "expect"
+                            | "as_ref"
+                            | "as_deref"
+                            | "as_mut"
+                    ) {
+                        return None;
+                    }
+                    ops.push(op);
+                    v = f.child_by_field_name("value")?;
+                }
+                "field_expression" if self.f(v, "value") == Some("self") => {
+                    let owner = ancestors(v, |_, p| {
+                        (p.kind() == "impl_item").then(|| self.f(p, "type"))
+                    })
+                    .flatten()?;
+                    let owner = owner.split('<').next()?;
+                    if !owner.split("::").all(is_ident) {
+                        return None;
+                    }
+                    let field = self.f(v, "field")?;
+                    ops.reverse();
+                    return Some(format!("@field:{owner}::{field}|{}", ops.join("|")));
                 }
                 _ => return None,
             }
@@ -850,6 +1128,12 @@ impl<'a> WalkCtx<'a> {
                 return Some((inner, true));
             }
             return Some((path, factory));
+        }
+        if let Some(idx) = self.pair_slot(d, name) {
+            if self.lang != L::Python && v.kind() != "await_expression" {
+                return Some(("@pattern", false));
+            }
+            *slot = Some(idx);
         }
         self.expr_receiver(v, true)
     }
@@ -1396,6 +1680,13 @@ impl<'a> WalkCtx<'a> {
                 && let Some(path) = self.match_variant(n, prefix)
             {
                 scope = format!("@variant:{path}");
+            }
+            if self.lang == L::Rust
+                && !static_p
+                && inferred.is_none()
+                && let Some(field) = receiver.and_then(|r| self.field_scope(r))
+            {
+                scope = field;
             }
             if qual == "@pattern" {
                 scope = "@pattern".into();

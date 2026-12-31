@@ -986,20 +986,20 @@ fn base_needs_sync(conn: &Connection, base_root: &Path) -> T3Result<bool> {
 
 /// Bumped whenever cross-file edge resolution rules change so existing `graph.sqlite`
 /// databases re-resolve edges in place on the next sync without re-parsing unchanged files.
-pub(crate) const EDGE_RESOLVER_VERSION: &str = "11";
+pub(crate) const EDGE_RESOLVER_VERSION: &str = "12";
 // The same source hash can produce different symbols in different builds.
 // Preserve the historical marker for the complete grammar set.
 const fn extractor_version(systems: bool, apple: bool, jvm: bool) -> &'static str {
     match (systems, apple, jvm) {
-        (true, true, true) => "14",
-        (false, false, false) => "14:core",
+        (true, true, true) => "15",
+        (false, false, false) => "15:core",
         // Earlier builds without ObjC cached empty extractions for shared headers.
-        (true, false, false) => "14:systems",
-        (false, true, false) => "14:apple",
-        (false, false, true) => "14:jvm",
-        (true, true, false) => "14:systems+apple",
-        (true, false, true) => "14:systems+jvm",
-        (false, true, true) => "14:apple+jvm",
+        (true, false, false) => "15:systems",
+        (false, true, false) => "15:apple",
+        (false, false, true) => "15:jvm",
+        (true, true, false) => "15:systems+apple",
+        (true, false, true) => "15:systems+jvm",
+        (false, true, true) => "15:apple+jvm",
     }
 }
 
@@ -1015,7 +1015,7 @@ fn extractor_versions_distinguish_all_grammar_sets() {
         .map(|bits| extractor_version(bits & 1 != 0, bits & 2 != 0, bits & 4 != 0))
         .collect();
     assert_eq!(versions.len(), 8);
-    assert_eq!(extractor_version(true, true, true), "14");
+    assert_eq!(extractor_version(true, true, true), "15");
 }
 const PAGERANK_VERSION: &str = "2";
 pub(crate) mod scope;
@@ -1387,7 +1387,9 @@ fn sync_tree_scope(
             .edges
             .iter()
             .filter(|e| {
-                e.dst_scope_rel.starts_with("@factory:") || e.dst_scope_rel.starts_with("@variant:")
+                e.dst_scope_rel.starts_with("@factory:")
+                    || e.dst_scope_rel.starts_with("@variant:")
+                    || e.dst_scope_rel.starts_with("@field:")
             })
             .map(|e| e.src_symbol_id.clone())
             .collect();

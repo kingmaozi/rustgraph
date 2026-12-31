@@ -725,6 +725,9 @@ impl<'a> WalkCtx<'a> {
             Self::line_bounds(node),
             (0, String::new()),
         );
+        if matches!(kind, "struct_item" | "type_item") {
+            self.rust_decl_fact(node, &id);
+        }
         if kind == "enum_item" {
             self.variant_facts(node, &id);
         }

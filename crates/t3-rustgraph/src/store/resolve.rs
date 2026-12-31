@@ -759,6 +759,119 @@ impl Index {
         }
         self.pick(src, "calls", path, "")
     }
+    // Unlike ordinary type search, proving a wrapper requires a lexical
+    // witness even if only one crate contains a symbol of this name.
+    fn visible_type(&self, src: &str, path: &str) -> Option<&Symbol> {
+        if path.contains("::") {
+            return self.rust_type_target(src, path);
+        }
+        let suffix = format!("::{path}");
+        let local = self.named(path).filter(|s| {
+            s.file == src
+                && (s.qualified == path || s.qualified.ends_with(&suffix))
+                && accepts("type_ref", &s.kind)
+        });
+        let imports = self
+            .imports
+            .get(src)
+            .into_iter()
+            .flatten()
+            .filter(|b| b.local == path || (b.local.is_empty() && b.original == "*"));
+        let mut found = HashMap::new();
+        for ty in local {
+            found.insert(&ty.id, ty);
+        }
+        for b in imports {
+            let name = if b.original == "*" { path } else { &b.original };
+            for file in &b.files {
+                for ty in self.lookup(file, name, "type_ref", b.scope == "super::*") {
+                    found.insert(&ty.id, ty);
+                }
+            }
+        }
+        unique(found.into_values())
+    }
+
+    fn payload<'a>(&self, src: &str, mut target: &'a str) -> Option<&'a str> {
+        for _ in 0..12 {
+            let Some(wrapped) = target.strip_prefix("@wrap:") else {
+                return Some(target);
+            };
+            let (path, inner) = wrapped.split_once('|')?;
+            let mut alias = self.visible_type(src, path)?;
+            let mut seen = HashSet::new();
+            loop {
+                if alias.kind != "type_alias" {
+                    return Some(path);
+                }
+                if seen.len() >= 12 || !seen.insert(&alias.id) {
+                    return None;
+                }
+                let (fact, false) = alias.result.as_ref()? else {
+                    return None;
+                };
+                if matches!(
+                    fact.as_str(),
+                    "@unwrap_alias:Option" | "@unwrap_alias:Result"
+                ) {
+                    break;
+                }
+                alias = self.visible_type(&alias.file, fact.strip_prefix("@unwrap_alias_ref:")?)?;
+            }
+            target = inner;
+        }
+        None
+    }
+
+    fn field_method(&self, src: &str, scope: &str, tail: &str) -> Option<&Symbol> {
+        let (path, ops) = scope.split_once('|')?;
+        let (owner, field) = path.rsplit_once("::")?;
+        let item = self.underlying(self.visible_type(src, owner)?)?;
+        if item.kind != "struct" || self.crate_root_for(src) != self.crate_root_for(&item.file) {
+            return None;
+        }
+        let (facts, false) = item.result.as_ref()? else {
+            return None;
+        };
+        let (_, ty) = facts
+            .strip_prefix("@fields:")?
+            .split(',')
+            .filter_map(|pair| pair.split_once('='))
+            .find(|(key, _)| *key == field)?;
+        let mut steps = ops.split_terminator('|').peekable();
+        let mut layers = ty.split('|');
+        let target = layers.next_back()?;
+        for layer in layers {
+            match layer {
+                "Arc" | "Box" | "Rc" | "Pin" => {
+                    steps.next_if(|op| matches!(*op, "as_ref" | "as_mut"));
+                }
+                "RefCell" if matches!(steps.next()?, "borrow" | "borrow_mut") => {}
+                "Mutex" | "RwLock" => {
+                    if !matches!(
+                        (layer, steps.next()?),
+                        ("Mutex", "lock") | ("RwLock", "read" | "write")
+                    ) || !matches!(steps.next()?, "unwrap" | "expect")
+                    {
+                        return None;
+                    }
+                }
+                "Option" | "Result" => {
+                    steps.next_if(|op| matches!(*op, "as_ref" | "as_deref" | "as_mut"));
+                    if !matches!(steps.next()?, "unwrap" | "expect") {
+                        return None;
+                    }
+                }
+                _ => return None,
+            }
+        }
+        if steps.next().is_some() {
+            return None;
+        }
+        let ty = self.visible_type(&item.file, target)?;
+        self.method(ty, tail, ResolutionEvidence::TypeFactChain)
+    }
+
     fn factory_owner(&self, src: &str, name: &str, tail: &str) -> Option<&Symbol> {
         // A single member factory can consume a projected factory result.
         let (base, name) = name
@@ -800,6 +913,8 @@ impl Index {
                     s.file == current.file && s.qualified == value && accepts("calls", &s.kind)
                 }));
             }
+            let wrapped = target.contains("@wrap:");
+            let target = self.payload(&current.file, target)?;
             let ty = if let Some(idx) = slot {
                 target
                     .strip_prefix('(')?
@@ -811,6 +926,11 @@ impl Index {
             };
             if ty.is_empty() || ty.starts_with('(') {
                 return None;
+            }
+            let ty = self.payload(&current.file, ty)?;
+            if current.file.ends_with(".rs") && (wrapped || ty.contains("::")) {
+                let owner = self.visible_type(&current.file, ty)?;
+                return self.method(owner, tail, ResolutionEvidence::TypeFactChain);
             }
             let qual = ty.rsplit_once('.').map_or("", |p| p.0);
             let owner = self.pick(&current.file, "type_ref", ty, qual)?;
@@ -882,7 +1002,19 @@ impl Index {
             }
             // A failed explicit path must never fall back to the leaf spelling.
             let (file, item) = self.rust_target(src, target, false);
-            return unique(self.exported(&file?, &item, "type_ref").into_iter());
+            if let Some(file) = file {
+                return unique(self.exported(&file, &item, "type_ref").into_iter());
+            }
+            // Standalone Rust sources can be crate roots without a manifest.
+            if root == "crate" && self.crate_entry(src).is_none() && !rest.contains("::") {
+                return unique(self.named(rest).filter(|s| {
+                    s.file == src && s.qualified == rest && accepts("type_ref", &s.kind)
+                }));
+            }
+            // A public module alias has no physical child under the facade.
+            // Follow its exported path from the package entry, never its leaf.
+            let entry = self.rust_crates.get(&root.replace('-', "_"))?;
+            return unique(self.exported(entry, rest, "type_ref").into_iter());
         }
         let ty = self.pick(src, "type_ref", target, "")?;
         if self.crate_root_for(src) == self.crate_root_for(&ty.file) {
@@ -919,7 +1051,13 @@ impl Index {
             let (target, false) = ty.result.as_ref()? else {
                 return None;
             };
-            ty = self.rust_type_target(&ty.file, target)?;
+            if target.starts_with("@unwrap_alias:") {
+                return None;
+            }
+            ty = self.rust_type_target(
+                &ty.file,
+                target.strip_prefix("@unwrap_alias_ref:").unwrap_or(target),
+            )?;
         }
         (ty.kind != "type_alias").then_some(ty)
     }
@@ -995,6 +1133,9 @@ impl Index {
         scope: &str,
     ) -> Option<&Symbol> {
         let tail = member_name(name);
+        if let Some(path) = scope.strip_prefix("@field:") {
+            return self.field_method(src, path, tail);
+        }
         if let Some(path) = scope.strip_prefix("@variant:") {
             let (name, variant) = path.rsplit_once("::")?;
             let en = self.rust_type_target(src, name)?;
@@ -1135,6 +1276,12 @@ impl Index {
                     return unique(direct.into_iter());
                 }
                 let owner = unique(self.exported(&file, &ty, "type_ref").into_iter())?;
+                return self.method(owner, tail, ResolutionEvidence::ExplicitImport);
+            }
+            if kind == "calls"
+                && scope.contains("::")
+                && let Some(owner) = self.rust_type_target(src, scope)
+            {
                 return self.method(owner, tail, ResolutionEvidence::ExplicitImport);
             }
             // An empty or deleted module disappears from the census. Its
@@ -1562,7 +1709,7 @@ impl Index {
                 }
             };
             if sym.kind == "type_alias" {
-                depend_on(fact);
+                depend_on(fact.strip_prefix("@unwrap_alias_ref:").unwrap_or(fact));
             } else if sym.kind == "enum"
                 && let Some(list) = fact.strip_prefix("@variants:")
             {
@@ -2058,7 +2205,7 @@ pub(super) fn resolve_edges(
     let incremental=format!(
             "{select} AND id IN (
         SELECT id FROM cg_edges WHERE worktree_id=?1 AND src_rel_path IN (SELECT value FROM json_each(?2))
-        UNION SELECT id FROM cg_edges WHERE worktree_id=?1 AND src_symbol_id IN (SELECT symbol_id FROM cg_type_facts WHERE has_receiver=1 AND +worktree_id=?1) AND (dst_scope_rel GLOB '@factory:*' OR dst_scope_rel GLOB '@variant:*')
+        UNION SELECT id FROM cg_edges WHERE worktree_id=?1 AND src_symbol_id IN (SELECT symbol_id FROM cg_type_facts WHERE has_receiver=1 AND +worktree_id=?1) AND (dst_scope_rel GLOB '@factory:*' OR dst_scope_rel GLOB '@variant:*' OR dst_scope_rel GLOB '@field:*')
         UNION SELECT id FROM cg_edges WHERE worktree_id=?1 AND dst_rel_path IN (SELECT value FROM json_each(?3))
         UNION SELECT id FROM cg_edges WHERE worktree_id=?1 AND dst_name IN (SELECT value FROM json_each(?4)){receivers}{module_edges})");
     let local_sql = format!("{select} AND src_rel_path IN (SELECT value FROM json_each(?2))");

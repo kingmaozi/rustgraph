@@ -890,7 +890,13 @@ pub(super) fn load(
                 {
                     "@method" => METHOD_SCOPE,
                     "@method:generic" => METHOD_GENERIC_SCOPE,
-                    s if s.starts_with("@variant:") => VARIANT_SCOPE,
+                    "@pattern" => VARIANT_SCOPE,
+                    s if s.starts_with("@variant:")
+                        || s.starts_with("@field:")
+                        || (path.ends_with(".rs") && s.starts_with("@factory:")) =>
+                    {
+                        VARIANT_SCOPE
+                    }
                     _ => 0,
                 };
             }

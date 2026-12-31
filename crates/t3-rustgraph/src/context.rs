@@ -970,7 +970,8 @@ impl ContextAdapter for StoreContextSession<'_> {
         let sql=format!("SELECT e.src_rel_path,f.lang,s.qualified_name,e.line,e.edge_kind,e.dst_name,{qualifier},{marker},{imported}
             FROM cg_edges e JOIN cg_files f ON f.rel_path=e.src_rel_path AND {}
             LEFT JOIN cg_symbols s ON s.id=e.src_symbol_id
-            WHERE e.dst_symbol_id IS NULL AND e.dst_name=?2 AND {marker} NOT GLOB '@variant:*' AND {}
+            WHERE e.dst_symbol_id IS NULL AND e.dst_name=?2 AND {marker} <> '@pattern' AND {marker} NOT GLOB '@variant:*' AND {marker} NOT GLOB '@field:*'
+            AND (e.src_rel_path NOT GLOB '*.rs' OR {marker} NOT GLOB '@factory:*') AND {}
             AND e.edge_kind IN ('calls','call','implements','extends')",scope.file_visible("f",1,true),scope.edge_visible("e",1));
         let mut stmt = g.conn.prepare_cached(&sql).map_err(sqlite_err)?;
         stmt.query_map(params![wt, name], |r| {
