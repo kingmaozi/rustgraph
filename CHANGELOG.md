@@ -7,6 +7,29 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.3.0] - 2026-12-31
+
+Milestone release covering batches R11–R13 and open-source engineering infrastructure upgrades. The `t3-rustgraph` crate keeps version `0.1.0` and `schema_version = 3` for zero-drift host ABI compatibility (`extractor_version = 14`, `edge_resolver_version = 11`).
+
+### Added
+
+- **Diff-aware `rustgraph_context_pack` & obligation-aware `rustgraph_select_tests` (R11 `b2ea9ec`)**: Added `changes`, `base_ref`, and `include_diff` to `rustgraph_context_pack` (single call replaces a 3-tool chain; measured `-63.7%` bytes and `-52.4%` P50 latency) and upgraded `rustgraph_select_tests` to combine real diff contracts and cross-language obligations (`0% -> 100%` controlled fixture recall).
+- **5-language mirrored homepages, AGY & Muse Code MCP guides, transparent engineering boundaries, and 10-second self-test (`629dd4a`, `f8e9235`, `3c9e5f5`, `0166c63`)**: Added symmetrically maintained homepages (`README.md`, `README.zh-CN.md`, `README.ja.md`, `README.ko.md`, `README.es.md`), Google Antigravity (AGY) and Muse Code MCP configuration instructions, explicit Tree-sitter vs. LSP engineering boundaries with candid real-repo resolution rates, and copy-pasteable 10-second self-test commands.
+- **Zero-friction GitHub Issue Forms & 9-gate release automation (`3820a56`, `feb7b71`)**: Added structured GitHub Issue Form templates (`bug_report`, `precision_report`, `feature_request`, `config`) and the strict 9-gate release verification and publishing pipeline (`scripts/release-check.sh`, `.github/workflows/release.yml`, `docs/RELEASE_POLICY.md`) that automatically builds, verifies, and publishes prebuilt `macOS arm64` + `Linux x86_64` archives and `SHA256SUMS.txt` on `v*.*.*` tags.
+
+### Changed
+
+- **`base_files` `public_api_guard` & `git mv` whole-file rename coverage (R11 `b2ea9ec`)**: Aligned `base_files`-mode `public_api_guard` with zero redundant Tree-sitter reparsing (controlled fixture recall `0% -> 100%`, `0` FP) and added full-file rename coverage for both pure and header-edited `git mv` moves (`0% -> 100%` fixture recall).
+- **Evidence-based JS/TS/Python stdlib pruning & Rust workspace precision (R12 `91772e6`)**: Added evidence-based call-noise pruning for Node.js (`node:*` and built-in core modules, ESM + CJS) and Python stdlib imports while preserving all `Imports` edges and locally shadowed bindings; improved Rust multi-crate `type_alias` and `@variants:` enum payload receiver resolution with full `warm == cold` incremental invalidation (`RustGraph` 3-crate self-repo static `calls` resolution `54.86%` = `4,082 / 7,441`, `0` previously resolved edges lost; multi-language fixture total edges `-20.41%`, `calls` resolution `40.74% -> 88.24%`).
+
+### Performance
+
+- **Packed CSR inverted indexes, scan elimination & flat rank CSR (R13 `b9c29b3`)**: Replaced all 13 `Csr` inverted indexes with flat contiguous `PackedIndex` arrays, eliminated redundant SQLite scans and per-symbol correlated `cg_pagerank` subqueries in `build_resident_snapshot`, and flattened `store/rank.rs` adjacency lists into a zero-fragmentation CSR layout (400-file `synth_400` snapshot build P50 **`-41.8%`** / P95 **`-42.0%`**, `snapshot.managed_bytes()` **`-15.08%`**, resident `search` P50 `-11.5%` / P95 `-27.3%`; `RustGraph` self-repo snapshot build P50 **`-25.3%`** / P95 **`-27.7%`**, managed memory **`-11.55%`**, cold index P50 **`-8.8%`** / P95 **`-13.4%`**, single-file incremental P50 **`-5.7%`**; Hook RO `0.21–0.23 ms` P50 strict zero-write; `471/471` nextest across 3 consecutive runs with `0` flake).
+
+### SQLite Storage & Schema Notes (schema_version = 3)
+
+- `v0.3.0` keeps `schema_version = 3` with zero changes to SQLite table definitions or indexes. Only `extractor_version` advances to `14` and `edge_resolver_version` advances to `11`: the first writable open smoothly refreshes extraction and edge resolution in place, while readonly offline opens remain strictly zero-write and backward-compatible with existing `schema_version = 3` databases.
+
 ## [0.2.0] - 2026-12-31
 
 Milestone release covering batches R4–R10. The `t3-rustgraph` crate keeps version `0.1.0` and `schema_version = 3` for zero-drift host ABI compatibility (extractor version `13`, edge resolver version `10`).
@@ -66,6 +89,7 @@ First open-source release of RustGraph: standalone single-binary `rustgraph` CLI
 4. Journal and readonly protocol: `DELETE` journal mode (normally no `-wal` / `-shm` sidecars), `PRAGMA auto_vacuum = INCREMENTAL`, and the `t3_strict_ro` zero-write readonly VFS (real SQLite `SHARED` locks; never `immutable=1`).
 5. Guidance for direct SQLite readers: resolve the logical `worktree_id` to its compact `slot` through `cg_worktrees` before querying worktree-scoped rows, e.g. `SELECT coalesce((SELECT slot FROM cg_worktrees WHERE worktree_id = ?1), ?1)`; join FTS5 hits back to `cg_symbols` by `rowid` - original columns cannot be read from the contentless `cg_symbols_fts_tokens` table.
 
-[Unreleased]: https://github.com/kingmaozi/rustgraph/compare/v0.2.0...HEAD
+[Unreleased]: https://github.com/kingmaozi/rustgraph/compare/v0.3.0...HEAD
+[0.3.0]: https://github.com/kingmaozi/rustgraph/compare/v0.2.0...v0.3.0
 [0.2.0]: https://github.com/kingmaozi/rustgraph/compare/v0.1.0...v0.2.0
 [0.1.0]: https://github.com/kingmaozi/rustgraph/releases/tag/v0.1.0
