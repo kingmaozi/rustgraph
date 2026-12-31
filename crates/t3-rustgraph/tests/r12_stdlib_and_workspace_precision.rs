@@ -260,7 +260,7 @@ fn upgrade_and_readonly() -> Result {
     assert!(!resolved(&g)?.is_empty());
     let c = rusqlite::Connection::open(&path)?;
     for (key, want) in [
-        ("extractor_version", "15"),
+        ("extractor_version", "16"),
         ("edge_resolver_version", "12"),
         ("schema_version", "3"),
     ] {

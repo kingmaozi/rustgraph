@@ -1,6 +1,12 @@
 //! Resolve imports before calls. Keep ambiguity explicit and only update changed bindings.
 use super::*;
+use crate::census::crate_bucket_for_path;
 use crate::manifest::ManifestIndex;
+
+fn is_build_rs(path: &str) -> bool {
+    path == "build.rs" || path.ends_with("/build.rs")
+}
+
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum ResolutionEvidence {
     LocalFile,
@@ -60,6 +66,7 @@ struct Symbol {
     returns_self: bool,
     declaration: bool,
     objc_impl: bool,
+    macro_export: bool,
     result: Option<(String, bool)>,
 }
 fn prefer_definitions(candidates: &mut Vec<&Symbol>) {
@@ -173,7 +180,7 @@ impl Index {
             .collect::<rusqlite::Result<_>>()
             .map_err(sqlite_err)?;
         let mut stmt=tx.prepare(&format!(
-            "SELECT id,cg_symbols.rel_path,name,qualified_name,kind,is_exported,signature LIKE 'export default %',replace(signature,' ','') LIKE '%):this',visibility='declaration',CASE WHEN kind='class' THEN signature LIKE '@implementation %' ELSE 0 END,t.target,t.factory
+            "SELECT id,cg_symbols.rel_path,name,qualified_name,kind,is_exported,signature LIKE 'export default %',replace(signature,' ','') LIKE '%):this',visibility='declaration',CASE WHEN kind='class' THEN signature LIKE '@implementation %' ELSE 0 END,t.target,t.factory,signature GLOB '#[[]macro_export] macro_rules! *'
  FROM cg_symbols LEFT JOIN cg_type_facts t ON t.symbol_id=cg_symbols.id WHERE {}",scope.symbol_visible("cg_symbols",1))).map_err(sqlite_err)?;
         let rows = stmt
             .query_map([wt], |r| {
@@ -188,6 +195,7 @@ impl Index {
                     returns_self: r.get(7)?,
                     declaration: r.get(8)?,
                     objc_impl: r.get(9)?,
+                    macro_export: r.get(12)?,
                     result: r.get::<_, Option<String>>(10)?.zip(r.get(11)?),
                 })
             })
@@ -1123,6 +1131,175 @@ impl Index {
         }
         unique(candidates.into_iter())
     }
+    // Macro exports belong to the crate root, not their physical module.
+    // Feed qualified names and alias importers to the existing indexed probes.
+    fn dirty_macro_names(
+        &self,
+        dirty: &HashSet<String>,
+        removed: &HashSet<String>,
+        affected: &mut HashSet<String>,
+    ) -> HashSet<String> {
+        let mut names: HashSet<_> = self
+            .symbols
+            .values()
+            .flatten()
+            .filter(|s| s.macro_export && dirty.contains(&s.file))
+            .map(|s| s.name.as_str())
+            .collect();
+        names.extend(removed.iter().map(String::as_str));
+        if names.is_empty() {
+            return HashSet::new();
+        }
+        let mut entries = HashSet::new();
+        let mut buckets = HashSet::new();
+        for path in dirty.iter().filter(|p| p.ends_with(".rs")) {
+            if let Some(entry) = self.crate_entry(path) {
+                entries.insert(entry);
+            } else {
+                buckets.insert(crate_bucket_for_path(path));
+            }
+        }
+        if entries.is_empty() && buckets.is_empty() {
+            return HashSet::new();
+        }
+        let mut prefixes =
+            HashSet::from(["crate".to_owned(), "self".to_owned(), "super".to_owned()]);
+        for (pkg, entry) in &self.rust_crates {
+            if entries.contains(entry.as_str()) {
+                prefixes.insert(pkg.replace('-', "_"));
+            }
+        }
+        for bucket in &buckets {
+            if bucket != "root"
+                && let Some(pkg) = bucket.rsplit('/').next()
+            {
+                prefixes.insert(pkg.replace('-', "_"));
+            }
+        }
+        for (src, bindings) in &self.imports {
+            if src.ends_with(".rs")
+                && bindings
+                    .iter()
+                    .flat_map(|b| &b.files)
+                    .any(|path| match self.crate_entry(path) {
+                        Some(entry) => entries.contains(entry),
+                        None => buckets.contains(&crate_bucket_for_path(path)),
+                    })
+            {
+                affected.insert(src.clone());
+            }
+        }
+        let mut probes: HashSet<_> = names.iter().map(|name| format!("{name}!")).collect();
+        for prefix in prefixes {
+            for name in &names {
+                probes.insert(format!("{prefix}::{name}"));
+            }
+        }
+        probes
+    }
+
+    fn same_rust_macro_crate(&self, a: &str, b: &str) -> bool {
+        match (self.crate_entry(a), self.crate_entry(b)) {
+            (Some(x), Some(y)) => x == y,
+            (None, None) => {
+                is_test_rel_path(a) == is_test_rel_path(b)
+                    && is_build_rs(a) == is_build_rs(b)
+                    && crate_bucket_for_path(a) == crate_bucket_for_path(b)
+            }
+            _ => false,
+        }
+    }
+
+    // Resolve only the prefix. The last segment belongs to the macro
+    // namespace even when a module with the same name exists.
+    fn rust_macro_target(&self, src: &str, raw_path: &str) -> Option<(Vec<String>, String)> {
+        let (prefix, item) = raw_path.trim_start_matches("::").rsplit_once("::")?;
+        let entry = if prefix == "crate" {
+            self.crate_entry(src)
+        } else if !prefix.contains("::") {
+            self.rust_crates
+                .get(&prefix.replace('-', "_"))
+                .map(String::as_str)
+        } else {
+            None
+        };
+        if let Some(file) = entry {
+            return Some((vec![file.into()], item.into()));
+        }
+        if !prefix.contains("::") && prefix != "crate" {
+            let files: Vec<_> = self
+                .imports
+                .get(src)
+                .into_iter()
+                .flatten()
+                .filter(|b| b.local == prefix && b.original == "*")
+                .flat_map(|b| b.files.iter().cloned())
+                .collect();
+            if !files.is_empty() {
+                return Some((files, item.into()));
+            }
+        }
+        // Declaration lookup skips manifest-free crate roots. In that case
+        // accept only a module result, never a value in the enclosing module.
+        let file = self.rust_target(src, prefix, true).0.or_else(|| {
+            let (file, kind) = self.rust_target(src, prefix, false);
+            file.filter(|_| kind == "*")
+        })?;
+        Some((vec![file], item.into()))
+    }
+
+    fn rust_macro(&self, src: &str, name: &str, qual: &str) -> Option<&Symbol> {
+        let tail = member_name(name);
+        let in_crate = |s: &Symbol, file: &str| {
+            s.macro_export
+                && (s.file == file
+                    || self.crate_entry(&s.file) == Some(file)
+                    || (file.ends_with("/src/lib.rs")
+                        && self.crate_entry(&s.file).is_none()
+                        && self.crate_entry(file).is_none()
+                        && !is_test_rel_path(&s.file)
+                        && !is_build_rs(&s.file)
+                        && crate_bucket_for_path(&s.file) == crate_bucket_for_path(file)))
+        };
+        if !qual.is_empty() {
+            let (files, item) = self.rust_macro_target(src, name)?;
+            return unique(
+                self.named(&item)
+                    .filter(|s| files.iter().any(|f| in_crate(s, f))),
+            );
+        }
+        let mut found = HashMap::new();
+        for b in self.imports.get(src).into_iter().flatten() {
+            let target;
+            let (files, item) = if b.local == tail && b.original == "*" {
+                let Some(pair) = self.rust_macro_target(src, &b.scope) else {
+                    continue;
+                };
+                target = pair;
+                (&target.0, target.1.as_str())
+            } else if b.local == tail {
+                (&b.files, b.original.as_str())
+            } else if matches!(b.local.as_str(), "" | "@macro_use") && b.original == "*" {
+                (&b.files, tail)
+            } else {
+                continue;
+            };
+            for sym in self
+                .named(item)
+                .filter(|s| files.iter().any(|f| in_crate(s, f)))
+            {
+                found.insert(&sym.id, sym);
+            }
+        }
+        if !found.is_empty() {
+            return unique(found.into_values());
+        }
+        unique(
+            self.named(tail)
+                .filter(|s| s.macro_export && self.same_rust_macro_crate(&s.file, src)),
+        )
+    }
+
     fn resolve(
         &self,
         src: &str,
@@ -1133,6 +1310,9 @@ impl Index {
         scope: &str,
     ) -> Option<&Symbol> {
         let tail = member_name(name);
+        if scope == "@macro" && kind == "calls" {
+            return self.rust_macro(src, name.strip_suffix('!').unwrap_or(name), qual);
+        }
         if let Some(path) = scope.strip_prefix("@field:") {
             return self.field_method(src, path, tail);
         }
@@ -1853,6 +2033,7 @@ pub(super) fn classify_edit(
                 s.kind != crate::types::SymbolKind::Function
                     || s.name != s.qualified_name
                     || s.signature.starts_with("export default ")
+                    || s.signature.starts_with("#[macro_export] macro_rules!")
             })
         {
             return Ok(Edit::Global);
@@ -1949,7 +2130,16 @@ fn same_edges(
         .iter()
         .enumerate()
         {
-            if row.get_ref(i).map_err(sqlite_err)?.as_str() != Ok(*value) {
+            let stored = row.get_ref(i).map_err(sqlite_err)?.as_str();
+            if i == 1
+                && e.dst_scope_rel == "@macro"
+                && stored
+                    .as_ref()
+                    .is_ok_and(|name| name.strip_suffix('!') == Some(*value))
+            {
+                continue;
+            }
+            if stored != Ok(*value) {
                 return Ok(false);
             }
         }
@@ -2161,12 +2351,17 @@ pub(super) fn resolve_edges(
             .execute(params![symbol.map(|s| &s.id), file, id])
             .map_err(sqlite_err)
     };
-    let (affected, descendant_quals) = if local {
+    let (mut affected, descendant_quals) = if local {
         (dirty.clone(), HashSet::new())
     } else if full {
         Default::default()
     } else {
         index.affected(dirty, removed_names)
+    };
+    let macro_names = if !full && !local && dirty.iter().any(|p| p.ends_with(".rs")) {
+        index.dirty_macro_names(dirty, removed_names, &mut affected)
+    } else {
+        HashSet::new()
     };
     for (src, bindings) in &index.imports {
         if !full && !affected.contains(src) {
@@ -2224,6 +2419,7 @@ pub(super) fn resolve_edges(
         stmt.query(params![wt, json!(dirty).to_string()])
     } else {
         let mut changed_names = removed_names.clone();
+        changed_names.extend(macro_names);
         if !removed_names.is_empty() && dirty.iter().any(|p| lang_family(p) == LangFamily::CCpp) {
             for name in removed_names {
                 add_cpp_variants(&mut changed_names, name);
@@ -2293,6 +2489,22 @@ pub(super) fn resolve_edges(
             text(4)?,
             text(5)?,
         );
+        // Unresolved bare macro calls must not participate in lexical
+        // function lookup. Keep the invocation suffix until a binding exists.
+        if kind == "calls" && text(5)? == "@macro" && text(4)?.is_empty() {
+            let name = text(3)?;
+            if sym.is_none() != name.ends_with('!') {
+                let spelling = if sym.is_none() {
+                    format!("{name}!")
+                } else {
+                    name.trim_end_matches('!').to_owned()
+                };
+                tx.prepare_cached("UPDATE cg_edges SET dst_name=?1 WHERE id=?2")
+                    .map_err(sqlite_err)?
+                    .execute(params![spelling, r.get::<_, i64>(0).map_err(sqlite_err)?])
+                    .map_err(sqlite_err)?;
+            }
+        }
         if swift_base && let Some(base) = sym {
             let actual = if base.kind == "interface" {
                 "implements"

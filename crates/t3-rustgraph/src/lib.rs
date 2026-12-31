@@ -38,7 +38,8 @@ pub use context::{
 };
 pub use context::{
     ReviewBrief, ReviewBriefOmitted, ReviewBriefRequest, ReviewCallerHit, ReviewChangedSymbol,
-    ReviewObligationHit, ReviewSiblingHit, format_review_brief, review_brief,
+    ReviewCrossCrateCallee, ReviewObligationHit, ReviewSiblingHit, format_review_brief,
+    review_brief,
 };
 pub use context::{
     cochange_peers, contract_peers, hook_recall_readonly, multi_source_bfs, verify_anchors,

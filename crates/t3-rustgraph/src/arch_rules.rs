@@ -1,4 +1,5 @@
 use super::*;
+use crate::census::crate_bucket_for_path;
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ForbiddenDepRule {
@@ -36,6 +37,10 @@ pub struct ArchRuleSet {
     pub max_file_lines: Option<u32>,
     #[serde(default)]
     pub max_fn_lines: Option<u32>,
+    #[serde(default)]
+    pub max_cross_crate_fanout: Option<u32>,
+    #[serde(default)]
+    pub check_build_rs_rerun: bool,
     #[serde(default)]
     pub max_params: Option<u32>,
     #[serde(default)]
@@ -76,6 +81,8 @@ impl Default for ArchRuleSet {
             max_file_lines: None,
             max_fn_lines: None,
             max_params: None,
+            max_cross_crate_fanout: None,
+            check_build_rs_rerun: false,
             exclude_path_prefixes: vec![],
             public_api_baseline: None,
             advisory_mode: true,
@@ -134,6 +141,110 @@ fn bloat(
 fn excluded(r: &ArchRuleSet, path: &str) -> bool {
     r.exclude_path_prefixes.iter().any(|p| path.starts_with(p))
 }
+// Lifetime bounds contain only lifetimes. Once a type/const parameter starts,
+// nested bounds and commas cannot change the answer.
+fn generic(s: &SymbolHit) -> bool {
+    let keyword = match s.kind.as_str() {
+        "function" | "method" => "fn",
+        "type_alias" => "type",
+        "struct" | "enum" | "trait" => &s.kind,
+        _ => return false,
+    };
+    let Some((_, tail)) = s.signature.split_once(&format!("{keyword} ")) else {
+        return false;
+    };
+    let Some(params) = tail
+        .strip_prefix(&s.name)
+        .and_then(|rest| rest.trim_start().strip_prefix('<'))
+    else {
+        return false;
+    };
+    params.split('>').next().is_some_and(|list| {
+        list.split(',')
+            .map(str::trim)
+            .any(|p| !p.is_empty() && !p.starts_with('\''))
+    })
+}
+
+pub(super) fn fanout(
+    a: &dyn ContextAdapter,
+    s: &SymbolHit,
+    limit: u32,
+) -> T3Result<Option<ArchViolation>> {
+    if !s.is_exported || s.lang != "rust" {
+        return Ok(None);
+    }
+    let mut kinds = vec![];
+    if generic(s) {
+        kinds.push("generic");
+    }
+    if matches!(s.kind.as_str(), "function" | "method")
+        && (s.signature.starts_with("#[inline]") || s.signature.starts_with("#[inline(always)]"))
+    {
+        kinds.push("inline");
+    }
+    if s.signature.starts_with("#[macro_export] macro_rules!") {
+        kinds.push("macro_export");
+    }
+    if kinds.is_empty() {
+        return Ok(None);
+    }
+    let module = crate_bucket_for_path(&s.rel_path);
+    // The public callers traversal caps each step at 100. Use the incoming
+    // adjacency directly so repeated references cannot crowd out other crates.
+    let external: BTreeSet<_> = a
+        .batch_neighbors(std::slice::from_ref(&s.id), true, u32::MAX as usize)?
+        .into_values()
+        .flatten()
+        .filter(|e| e.dst_symbol_id.as_ref() == Some(&s.id))
+        .map(|e| crate_bucket_for_path(&e.src_rel_path))
+        .filter(|p| p != &module)
+        .collect();
+    if external.len() <= limit as usize {
+        return Ok(None);
+    }
+    let mut v = violation(
+        "cross_crate_fanout",
+        format!(
+            "{} fanout {} > limit {limit}: {}",
+            kinds.join("+"),
+            external.len(),
+            external.into_iter().collect::<Vec<_>>().join(", ")
+        ),
+    );
+    v.rel_path = Some(s.rel_path.clone());
+    v.module = Some(module);
+    v.symbol = Some(s.qualified_name.clone());
+    Ok(Some(v))
+}
+
+pub(super) fn build_alerts(
+    a: &dyn ContextAdapter,
+    r: &ArchRuleSet,
+    include: impl Fn(&str) -> bool,
+) -> T3Result<Vec<ArchViolation>> {
+    if !r.check_build_rs_rerun {
+        return Ok(vec![]);
+    }
+    let paths: BTreeSet<_> = a
+        .sites("build_rs:missing_rerun_if_changed", false)?
+        .into_iter()
+        .filter(|s| s.role == "build_audit" && !excluded(r, &s.rel_path) && include(&s.rel_path))
+        .map(|s| s.rel_path)
+        .collect();
+    Ok(paths
+        .into_iter()
+        .map(|path| {
+            let mut v = violation(
+                "build_rs_missing_rerun",
+                "Emit cargo::rerun-if-changed=... for each build script input".into(),
+            );
+            v.module = Some(crate_bucket_for_path(&path));
+            v.rel_path = Some(path);
+            v
+        })
+        .collect())
+}
 fn scan(
     view: ContextView<'_>,
     r: &ArchRuleSet,
@@ -142,6 +253,9 @@ fn scan(
 ) -> T3Result<Vec<ExportedApiEntry>> {
     with_adapter(view, |a| {
         let mut exports = vec![];
+        if let Some(p) = report.as_deref_mut() {
+            p.violations.extend(build_alerts(a, r, |_| true)?);
+        }
         for (path, lines) in file_lines(view)? {
             if excluded(r, &path) {
                 continue;
@@ -149,7 +263,11 @@ fn scan(
             if let Some(p) = report.as_deref_mut() {
                 bloat(p, &path, None, "max_file_lines", lines, r.max_file_lines);
             }
-            if !api && r.max_fn_lines.is_none() && r.max_params.is_none() {
+            if !api
+                && r.max_cross_crate_fanout.is_none()
+                && r.max_fn_lines.is_none()
+                && r.max_params.is_none()
+            {
                 continue;
             }
             let symbols = a.symbols_in_file(&path)?;
@@ -159,6 +277,9 @@ fn scan(
                 HashMap::new()
             };
             for s in symbols {
+                if let (Some(p), Some(limit)) = (report.as_deref_mut(), r.max_cross_crate_fanout) {
+                    p.violations.extend(fanout(a, &s, limit)?);
+                }
                 if let Some(p) = report.as_deref_mut()
                     && matches!(s.kind.as_str(), "function" | "method")
                 {

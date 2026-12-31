@@ -1,5 +1,6 @@
 //! Bounded review evidence derived from pinned generations, without a repository-wide audit.
 use super::*;
+use crate::census::crate_bucket_for_path;
 use crate::{AnchorProbe, CoChangeHit};
 use rusqlite::OptionalExtension;
 use std::cmp::Reverse;
@@ -59,6 +60,18 @@ impl Default for ReviewBriefRequest {
 }
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
+pub struct ReviewCrossCrateCallee {
+    pub rel_path: String,
+    pub qualified_name: String,
+    pub line: u32,
+    pub signature: String,
+    pub called_by: String,
+}
+fn is_zero(n: &usize) -> bool {
+    *n == 0
+}
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
 pub struct ReviewChangedSymbol {
     pub rel_path: String,
     pub qualified_name: String,
@@ -103,6 +116,8 @@ pub struct ReviewObligationHit {
 #[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ReviewBriefOmitted {
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub cross_crate_callees: usize,
     pub changed_symbols: usize,
     pub unmodified_callers: usize,
     pub blast_siblings: usize,
@@ -114,6 +129,8 @@ pub struct ReviewBriefOmitted {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ReviewBrief {
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub cross_crate_callees: Vec<ReviewCrossCrateCallee>,
     pub risk_level: String,
     pub baseline_degraded: bool,
     pub changed_symbols: Vec<ReviewChangedSymbol>,
@@ -274,6 +291,9 @@ pub fn review_brief(
     }
     let paths: Vec<_> = paths.into_iter().collect();
     let defaults = ArchRuleSet {
+        check_build_rs_rerun: paths
+            .iter()
+            .any(|p| p == "build.rs" || p.ends_with("/build.rs")),
         max_cycles: base.map(|_| 0),
         check_new_cycles_only: true,
         ..Default::default()
@@ -335,7 +355,7 @@ pub fn review_brief(
             is_exported: s.is_exported,
         })
         .collect();
-    let (alerts, siblings) = with_adapter(head, |a| {
+    let (alerts, siblings, cross_crate_callees) = with_adapter(head, |a| {
         let files = paths
             .iter()
             .map(|p| Ok((p.clone(), a.symbols_in_file(p)?)))
@@ -359,7 +379,11 @@ pub fn review_brief(
             }
             .into();
         }
-        Ok((alerts, siblings(a, &files, &modified_ids)?))
+        Ok((
+            alerts,
+            siblings(a, &files, &modified_ids)?,
+            cross_callees(a, &files, &modified_ids)?,
+        ))
     })?;
     let risk_level = if !alerts.is_empty() || report.risk_level == "high" {
         "high"
@@ -391,6 +415,7 @@ pub fn review_brief(
         }
     }
     let mut brief = ReviewBrief {
+        cross_crate_callees,
         risk_level: risk_level.into(),
         baseline_degraded: report.baseline_degraded,
         changed_symbols,
@@ -529,6 +554,67 @@ fn exports(
         })
         .collect())
 }
+fn cross_callees(
+    a: &dyn ContextAdapter,
+    files: &Files,
+    modified: &HashSet<&str>,
+) -> T3Result<Vec<ReviewCrossCrateCallee>> {
+    let sources: Vec<_> = files
+        .values()
+        .flatten()
+        .filter(|s| modified.contains(s.id.as_str()))
+        .collect();
+    let ids: Vec<_> = sources.iter().map(|s| s.id.clone()).collect();
+    let mut targets: BTreeMap<String, HashMap<String, &str>> = BTreeMap::new();
+    for (batch, seeds) in ids.chunks(64).zip(sources.chunks(64)) {
+        let mut edges = a.batch_neighbors(batch, false, 2049)?;
+        for src in seeds {
+            let origin = crate_bucket_for_path(&src.rel_path);
+            for edge in edges.remove(&src.id).unwrap_or_default() {
+                if let (Some(id), Some(path)) = (edge.dst_symbol_id, edge.dst_rel_path)
+                    && origin != crate_bucket_for_path(&path)
+                {
+                    let caller = src.qualified_name.as_str();
+                    targets
+                        .entry(path)
+                        .or_default()
+                        .entry(id)
+                        .and_modify(|old| *old = caller.min(*old))
+                        .or_insert(caller);
+                }
+            }
+        }
+    }
+    let mut rows = vec![];
+    for (path, ids) in targets {
+        for dst in a.symbols_in_file(&path)? {
+            if let Some(caller) = ids.get(&dst.id)
+                && !dst.signature.is_empty()
+            {
+                rows.push(ReviewCrossCrateCallee {
+                    rel_path: dst.rel_path,
+                    qualified_name: dst.qualified_name,
+                    line: dst.line_start,
+                    signature: dst.signature,
+                    called_by: (*caller).into(),
+                });
+            }
+        }
+    }
+    rows.sort_by(|a, b| {
+        (&a.rel_path, a.line, &a.qualified_name, &a.called_by).cmp(&(
+            &b.rel_path,
+            b.line,
+            &b.qualified_name,
+            &b.called_by,
+        ))
+    });
+    rows.dedup_by(|a, b| {
+        a.rel_path == b.rel_path && a.line == b.line && a.qualified_name == b.qualified_name
+    });
+    Ok(rows)
+}
+
 fn file_alerts(
     head: ContextView<'_>,
     a: &dyn ContextAdapter,
@@ -538,7 +624,7 @@ fn file_alerts(
     modified_ids: &HashSet<&str>,
     r: &ArchRuleSet,
 ) -> T3Result<Vec<ArchViolation>> {
-    let mut out = Vec::new();
+    let mut out = arch_rules::build_alerts(a, r, |p| files.contains_key(p) && included(r, p))?;
     let old = if let Some(api) = &r.public_api_baseline {
         api.exported_symbols
             .iter()
@@ -583,6 +669,11 @@ fn file_alerts(
                     .entry((s.rel_path, s.qualified_name, s.kind))
                     .or_insert_with(BTreeSet::new)
                     .insert(s.sig_fp);
+            }
+        }
+        if let Some(limit) = r.max_cross_crate_fanout {
+            for s in syms.iter().filter(|s| modified_ids.contains(s.id.as_str())) {
+                out.extend(arch_rules::fanout(a, s, limit)?);
             }
         }
         let mut check = |rule: &str, value: u32, limit: Option<u32>, name: Option<&str>| {
@@ -904,6 +995,25 @@ impl ReviewBrief {
             trim!(unmodified_callers, cap);
             trim!(blast_siblings, cap);
             trim!(missed_cochange_peers, cap);
+            // Both the array and its omission counter disappear at zero. Recompute
+            // the actual wire size at each prefix, bounded by the small byte budget.
+            if self.cross_crate_callees.len() > cap {
+                let rows = self.cross_crate_callees.split_off(cap);
+                self.omitted_counts.cross_crate_callees += rows.len();
+                if self.sync_bytes()? <= budget {
+                    for row in rows {
+                        self.cross_crate_callees.push(row);
+                        self.omitted_counts.cross_crate_callees -= 1;
+                        if self.sync_bytes()? > budget {
+                            self.cross_crate_callees.pop();
+                            self.omitted_counts.cross_crate_callees += 1;
+                            self.sync_bytes()?;
+                            break;
+                        }
+                    }
+                    return Ok(());
+                }
+            }
         }
         trim!(
             unresolved_obligations,
@@ -943,6 +1053,17 @@ pub fn format_review_brief(b: &ReviewBrief, max_bytes: usize) -> String {
             }
         };
     }
+    section!(
+        "Cross-Crate Signatures",
+        &b.cross_crate_callees,
+        c,
+        "- {}:{} {} (← {}) — {}",
+        c.rel_path,
+        c.line,
+        c.qualified_name,
+        c.called_by,
+        c.signature
+    );
     section!(
         "Which boundaries broke?",
         &b.incremental_arch_alerts,

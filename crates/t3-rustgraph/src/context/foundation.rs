@@ -328,7 +328,9 @@ pub(super) fn matching(a: &dyn ContextAdapter, key: &str) -> T3Result<Vec<Contra
         }
     }
     sites.retain(|s| {
-        s.evidence_kind != "dynamic_unknown" && contract_keys_match(&s.contract_key, key)
+        matches!(s.role.as_str(), "provider" | "consumer")
+            && s.evidence_kind != "dynamic_unknown"
+            && contract_keys_match(&s.contract_key, key)
     });
     Ok(sites)
 }
@@ -339,7 +341,8 @@ pub(super) fn peers(
     out: &mut BTreeSet<ContractSiteHit>,
 ) -> T3Result<()> {
     for site in a.sites(owner, true)? {
-        if site.evidence_kind == "dynamic_unknown"
+        if !matches!(site.role.as_str(), "provider" | "consumer")
+            || site.evidence_kind == "dynamic_unknown"
             || required_source_role.is_some_and(|role| site.role != role)
         {
             continue;

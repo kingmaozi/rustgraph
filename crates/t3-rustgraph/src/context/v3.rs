@@ -1,4 +1,5 @@
 use super::*;
+use crate::census::crate_bucket_for_path;
 use crate::{ContractSiteHit, MultiSeedRequest};
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -54,6 +55,8 @@ pub struct TieredSummaryItem {
     pub line_end: u32,
     pub signature: String,
     pub relation: String,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub cross_crate: bool,
 }
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -135,6 +138,7 @@ fn item(s: &SymbolHit, tier: u8, relation: &str) -> TieredSummaryItem {
         line_end: s.line_end,
         signature: s.signature.clone(),
         relation: relation.into(),
+        cross_crate: false,
     }
 }
 fn file_symbols<'a>(
@@ -353,18 +357,27 @@ pub fn context_pack_v3(view: ContextView<'_>, req: &ContextRequestV3) -> T3Resul
         let ids: Vec<_> = anchors.iter().map(|s| s.id.clone()).collect();
         let mut forward = a.batch_neighbors(&ids, false, 2049)?;
         let mut callees = vec![];
-        for id in &ids {
-            for edge in forward.remove(id).unwrap_or_default() {
+        let mut cross = HashSet::new();
+        for anchor in &anchors {
+            let origin = crate_bucket_for_path(&anchor.rel_path);
+            for edge in forward.remove(&anchor.id).unwrap_or_default() {
                 if callees.len() >= 2048 {
                     truncated = true;
                     break;
                 }
                 if let (Some(id), Some(path)) = (edge.dst_symbol_id, edge.dst_rel_path) {
+                    if crate_bucket_for_path(&path) != origin {
+                        cross.insert(id.clone());
+                    }
                     callees.push((id, path));
                 }
             }
         }
 
+        let summary = |s: &SymbolHit, tier, relation: &str| TieredSummaryItem {
+            cross_crate: relation == "callee" && cross.contains(&s.id),
+            ..item(s, tier, relation)
+        };
         for (id, path, tier, relation) in callees
             .iter()
             .map(|(id, path)| (id, path, 1, "callee"))
@@ -389,7 +402,7 @@ pub fn context_pack_v3(view: ContextView<'_>, req: &ContextRequestV3) -> T3Resul
                     || bfs.nodes.len() + callees.len() + peers.len() <= 8)
             {
                 if let Some(s) = a.resolve(id)?.iter().find(|s| s.id == *id) {
-                    tiered_items.push(item(s, tier, relation));
+                    tiered_items.push(summary(s, tier, relation));
                 }
                 continue;
             }
@@ -397,7 +410,7 @@ pub fn context_pack_v3(view: ContextView<'_>, req: &ContextRequestV3) -> T3Resul
                 .iter()
                 .find(|s| s.id == *id)
             {
-                tiered_items.push(item(s, tier, relation));
+                tiered_items.push(summary(s, tier, relation));
             }
         }
         let (unresolved_obligations, test_plan) = if req.changes.is_empty() {
@@ -573,7 +586,7 @@ fn fit(p: &mut ContextPackV3, budget: usize) -> T3Result<()> {
     trim!(p.affected_files, core_count);
     let mut shortened = false;
     for s in &mut p.tiered_items {
-        if s.signature.len() > 96 {
+        if !s.cross_crate && s.signature.len() > 96 {
             s.signature.truncate(s.signature.floor_char_boundary(96));
             shortened = true;
         }
@@ -813,9 +826,24 @@ pub fn format_context_pack_v3(pack: &ContextPackV3, max_bytes: usize) -> String 
     calls.sort_by(|a, b| {
         item_key(a, is_test_rel_path(&a.rel_path)).cmp(&item_key(b, is_test_rel_path(&b.rel_path)))
     });
+    let anchor_crates: BTreeSet<_> = pack
+        .anchors
+        .iter()
+        .map(|a| crate_bucket_for_path(&a.rel_path))
+        .collect();
+    let fallback = anchor_crates.len() == 1 && !pack.tiered_items.iter().any(|s| s.cross_crate);
     for s in calls {
+        let signature = if s.relation == "callee"
+            && !s.signature.is_empty()
+            && (s.cross_crate
+                || (fallback && !anchor_crates.contains(&crate_bucket_for_path(&s.rel_path))))
+        {
+            format!(" — {}", s.signature)
+        } else {
+            String::new()
+        };
         sections[2].push(format!(
-            "- T{} {} {} {}\n",
+            "- T{} {} {} {}{signature}\n",
             s.tier,
             s.relation,
             site(&s.rel_path, s.line_start, s.line_end),

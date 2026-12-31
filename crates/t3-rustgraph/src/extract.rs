@@ -2,7 +2,7 @@
 //! Python, Go) plus deterministic SQL DDL extractor.
 
 use crate::types::{EdgeKind, EdgeKind as E, Language, Language as L, SymbolKind, SymbolKind as K};
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use t3_core::{T3Error, T3Result, sha256_hex};
 use tree_sitter::{Node, Parser};
 
@@ -286,6 +286,7 @@ pub(crate) fn extract_with_facts(
         cjs_exports: Vec::new(),
         object_owners: HashMap::new(),
         import_names: HashSet::new(),
+        rust_generic_refs: BTreeMap::new(),
         call_bindings: HashMap::new(),
         seen_edges: HashSet::new(),
     };
@@ -300,6 +301,12 @@ pub(crate) fn extract_with_facts(
     }
     #[cfg(not(any(feature = "lang-systems", feature = "lang-apple", feature = "lang-jvm")))]
     ctx.walk(tree.root_node(), None, None, false, 0);
+    if lang == L::Rust && (rel == "build.rs" || rel.ends_with("/build.rs")) {
+        ctx.audit_build(tree.root_node());
+    }
+    if !ctx.rust_generic_refs.is_empty() {
+        ctx.finish_generic_refs();
+    }
     ctx.finish();
     Ok(FileExtraction {
         line_count,
@@ -323,6 +330,7 @@ struct WalkCtx<'a> {
     cjs_exports: Vec<(&'a str, &'a str, u32)>,
     object_owners: HashMap<usize, String>,
     import_names: HashSet<String>,
+    rust_generic_refs: BTreeMap<&'a str, (String, u32)>,
     // Transient lexical evidence, never serialized as a project qualifier.
     call_bindings: HashMap<usize, (String, bool)>,
     seen_edges: HashSet<(String, &'static str, String)>,
@@ -394,6 +402,70 @@ impl<'a> WalkCtx<'a> {
         id
     }
 
+    fn rust_attr(&self, node: Node<'_>, wanted: &[&str]) -> Option<String> {
+        let mut prev = node.prev_named_sibling();
+        while let Some(attr) = prev {
+            match attr.kind() {
+                "attribute_item" => {
+                    let text: String = self.txt(attr).split_whitespace().collect();
+                    if wanted.contains(&text.as_str()) {
+                        return Some(text);
+                    }
+                }
+                "line_comment" | "block_comment" => {}
+                _ => break,
+            }
+            prev = attr.prev_named_sibling();
+        }
+        None
+    }
+
+    // Function bodies are walked separately. Keep references in bounds,
+    // parameters and returns for generic workspace types as well.
+    fn rust_signature_types(&mut self, n: Node<'_>, id: &str, depth: usize) {
+        if depth >= MAX_AST_DEPTH || n.kind() == "block" {
+            return;
+        }
+        self.rust_generic_ref(n, id);
+        for child in n.named_children(&mut n.walk()) {
+            self.rust_signature_types(child, id, depth + 1);
+        }
+    }
+
+    fn rust_generic_ref(&mut self, n: Node<'_>, id: &str) {
+        if n.kind() == "generic_type"
+            && let Some(ty) = self.f(n, "type")
+        {
+            // Fanout counts crates. Retain one real use per file and spelling,
+            // including for frequently repeated return-type aliases.
+            self.rust_generic_refs
+                .entry(ty)
+                .or_insert_with(|| (id.into(), Self::line(n)));
+        }
+    }
+
+    fn finish_generic_refs(&mut self) {
+        // Rust imports can follow their uses. Wait for the entire file before
+        // deciding whether a type has an external binding.
+        let external = |path: &str| {
+            !matches!(
+                path.split("::").next(),
+                Some("std" | "core" | "alloc" | "crate" | "self" | "super")
+            )
+        };
+        let mut imports = HashSet::new();
+        for e in &self.edges {
+            if e.edge_kind == E::Imports && external(&e.dst_scope_rel) {
+                imports.insert(e.dst_qualifier.clone());
+            }
+        }
+        for (ty, (id, line)) in std::mem::take(&mut self.rust_generic_refs) {
+            if external(ty) && (ty.contains("::") || imports.contains(ty) || imports.contains("")) {
+                self.type_ref(&id, ty, line);
+            }
+        }
+    }
+
     fn push_fn(&mut self, ns: (Node<'_>, Node<'_>), m: SymMeta<'_>) -> String {
         let ((sig_n, fn_n), b) = (ns, Self::line_bounds(ns.0));
         let params = fn_n
@@ -401,7 +473,27 @@ impl<'a> WalkCtx<'a> {
             .map_or(0, count_params);
         let body = fn_n.child_by_field_name("body");
         let hash = body.map_or_else(String::new, |x| normalized_body_hash(self.txt(x), b.2));
-        let id = self.push_sym(m, (self.txt(sig_n), 180), b, (params, hash));
+        let attr = if self.lang == L::Rust {
+            self.rust_attr(sig_n, &["#[inline]", "#[inline(always)]"])
+        } else {
+            None
+        };
+        let limit = if m.3.1 { 320 } else { 180 };
+        let prefix = attr.map_or_else(String::new, |a| format!("{a} "));
+        let id = self.push_sym(
+            m,
+            (self.txt(sig_n), limit - prefix.len()),
+            b,
+            (params, hash),
+        );
+        if !prefix.is_empty()
+            && let Some(sym) = self.symbols.last_mut()
+        {
+            sym.signature.insert_str(0, &prefix);
+        }
+        if self.lang == L::Rust {
+            self.rust_signature_types(fn_n, &id, 0);
+        }
         self.record_decl(sig_n, body);
         self.return_fact(fn_n, &id, m.1);
         id
@@ -474,6 +566,9 @@ impl<'a> WalkCtx<'a> {
         if matches!(kind, "call_expression" | "call") {
             self.contract_call(node, src);
             return self.call(node, owner, src, depth);
+        }
+        if self.lang == L::Rust && kind == "generic_type" {
+            self.rust_generic_ref(node, src);
         }
         if has_word("struct_expression composite_literal new_expression", kind)
             && let Some(ty) = self.expression_type(node)
@@ -553,10 +648,40 @@ impl<'a> WalkCtx<'a> {
                 );
                 true
             }
+            (L::Rust, "macro_definition")
+                if self.rust_attr(node, &["#[macro_export]"]).is_some() =>
+            {
+                let name = named(node, s)?;
+                let sig = format!("#[macro_export] macro_rules! {name}");
+                self.push_sym(
+                    (name, name, K::Function, ("pub", true)),
+                    (&sig, 320),
+                    Self::line_bounds(node),
+                    (0, String::new()),
+                );
+                self.record_decl(node, None);
+                true
+            }
+            (L::Rust, "extern_crate_declaration")
+                if self.rust_attr(node, &["#[macro_use]"]).is_some() =>
+            {
+                let path = format!("{}::*", named(node, s)?);
+                self.import(src, (&path, "@macro_use", &path), line, false);
+                true
+            }
             (L::Rust, "macro_invocation") => {
-                let c = field(node, "macro", s).map(tail_ident);
-                if let Some(c) = c.filter(|c| !has_word_ci(SKIP_M, c)) {
-                    self.push_edge(src, E::Calls, c, line, 0.75);
+                if let Some(path) =
+                    field(node, "macro", s).map(|raw| raw.split_whitespace().collect::<String>())
+                    && !has_word_ci(SKIP_M, &tail_ident(&path))
+                {
+                    let scope = path.rsplit_once("::").map_or("", |(q, _)| q);
+                    self.push_scoped(
+                        src,
+                        E::Calls,
+                        (&path, scope, "@macro"),
+                        &format!("{path}!"),
+                        (line, 0.75),
+                    );
                 }
                 for c in node
                     .children(&mut node.walk())
@@ -721,7 +846,7 @@ impl<'a> WalkCtx<'a> {
         let m = (name, q.as_str(), sk, self.vis(node, name, exp));
         let id = self.push_sym(
             m,
-            (self.txt(node), 180),
+            (self.txt(node), if m.3.1 { 320 } else { 180 }),
             Self::line_bounds(node),
             (0, String::new()),
         );

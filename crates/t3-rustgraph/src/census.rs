@@ -517,6 +517,30 @@ fn walk_dir_safe(
     }
 }
 
+/// Workspace member identity for cross-crate evidence, independent of module depth.
+#[must_use]
+pub fn crate_bucket_for_path(rel_path: &str) -> String {
+    let mut parts = rel_path
+        .split('/')
+        .filter(|p| !p.is_empty())
+        .skip_while(|p| *p == ".");
+    match (parts.next(), parts.next(), parts.next()) {
+        (Some("rust"), Some("crates"), Some(name)) => format!("rust/crates/{name}"),
+        (Some(group @ ("crates" | "packages" | "apps")), Some(name), _) => {
+            format!("{group}/{name}")
+        }
+        (Some(member), Some("src" | "tests" | "benches" | "examples" | "build.rs"), _)
+            if !matches!(
+                member,
+                "src" | "tests" | "benches" | "examples" | "rust" | "apps" | "packages" | "crates"
+            ) =>
+        {
+            member.into()
+        }
+        _ => "root".into(),
+    }
+}
+
 /// Computes the coarse architectural module bucket for a relative file path.
 ///
 /// Examples:

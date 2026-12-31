@@ -991,15 +991,15 @@ pub(crate) const EDGE_RESOLVER_VERSION: &str = "12";
 // Preserve the historical marker for the complete grammar set.
 const fn extractor_version(systems: bool, apple: bool, jvm: bool) -> &'static str {
     match (systems, apple, jvm) {
-        (true, true, true) => "15",
-        (false, false, false) => "15:core",
+        (true, true, true) => "16",
+        (false, false, false) => "16:core",
         // Earlier builds without ObjC cached empty extractions for shared headers.
-        (true, false, false) => "15:systems",
-        (false, true, false) => "15:apple",
-        (false, false, true) => "15:jvm",
-        (true, true, false) => "15:systems+apple",
-        (true, false, true) => "15:systems+jvm",
-        (false, true, true) => "15:apple+jvm",
+        (true, false, false) => "16:systems",
+        (false, true, false) => "16:apple",
+        (false, false, true) => "16:jvm",
+        (true, true, false) => "16:systems+apple",
+        (true, false, true) => "16:systems+jvm",
+        (false, true, true) => "16:apple+jvm",
     }
 }
 
@@ -1015,7 +1015,7 @@ fn extractor_versions_distinguish_all_grammar_sets() {
         .map(|bits| extractor_version(bits & 1 != 0, bits & 2 != 0, bits & 4 != 0))
         .collect();
     assert_eq!(versions.len(), 8);
-    assert_eq!(extractor_version(true, true, true), "15");
+    assert_eq!(extractor_version(true, true, true), "16");
 }
 const PAGERANK_VERSION: &str = "2";
 pub(crate) mod scope;

@@ -259,6 +259,40 @@ fn literal<'a>(n: Node<'_>, s: &'a [u8]) -> Option<&'a str> {
     Some(raw.trim_matches(['\'', '"', '`']).trim())
 }
 impl WalkCtx<'_> {
+    pub(super) fn audit_build(&mut self, root: Node<'_>) {
+        let mut cursor = root.walk();
+        'scan: loop {
+            let n = cursor.node();
+            match n.kind() {
+                "line_comment" | "block_comment" => {}
+                "string_literal" | "raw_string_literal" => {
+                    let literal = self.txt(n).trim_matches(['r', '#', '"']);
+                    if literal.contains("cargo:rerun-if-changed=")
+                        || literal.contains("cargo::rerun-if-changed=")
+                    {
+                        return;
+                    }
+                }
+                _ if cursor.goto_first_child() => continue,
+                _ => {}
+            }
+            while !cursor.goto_next_sibling() {
+                if !cursor.goto_parent() {
+                    break 'scan;
+                }
+            }
+        }
+        self.side.sites.push(Site {
+            start: 0,
+            end: 0,
+            line: 1,
+            owner: self.file_sym_id.into(),
+            key: "build_rs:missing_rerun_if_changed".into(),
+            role: "build_audit",
+            evidence: "ast_scan",
+        });
+    }
+
     pub(super) fn record_decl(&mut self, n: Node<'_>, body: Option<Node<'_>>) {
         let Some(sym) = self.symbols.last() else {
             return;
