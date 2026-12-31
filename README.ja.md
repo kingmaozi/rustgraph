@@ -13,11 +13,30 @@
 
 ## 主な特長
 
-- **大幅なトークン削減（`-78%` ～ `-99.7%`）と AI クォータ保護**：ファイル全体や巨大 Diff の盲目的な読み込みを、グラフ順位付けされた有界コンテキストパック（`context_pack`、`blast_siblings`、`impact_diff`、`review_brief <= 4 KB`）と 12 個中 11 個の MCP ツール対応のコンパクト `format: "markdown"`（`rustgraph_read_evidence` `-82.0%` / `5.6×`、グラフ 8 ツール合計 `-57.43%` / `2.35×`）へ置き換えます。単一の Diff 認識 `context_pack(include_diff=true)` は 3 ツール連鎖と比べてバイト数をさらに `-63.7%`、P50 レイテンシを `-52.4%` 削減し、トークンスパイクとツール呼び出し急増を抑制します。
-- **極小のバイナリ・ディスク・メモリ占有量**：全 15 言語対応の単一 Rust バイナリがわずか `~30 MiB`（`t3-rustgraph` の feature 絞り込みで主要 6 言語なら `~10 MiB`）で、Node/Python/常駐デーモン型ツールより `7×–11×` 軽量。Node.js・Python・Docker・ローカル LLM/埋め込みランタイムは一切不要です。436–598 ファイル規模のリポジトリで SQLite インデックスは `31–50 MiB`（`3.5×–7.3×` 省容量）、常駐 CSR スナップショットは `11.0–12.6 MiB`、コールドインデックス時ピーク RSS は `74–114 MiB`（永続 MCP 定常 `~143–149 MiB`、`14×–27×` 省メモリ）、複数リポジトリ共通のハード `90 MiB` LRU プール上限を備えます。
-- **高速インデックス、サブミリ秒のホット検索、`< 5 ms` のゼロ書き込み Hook**：598 ファイルのマルチ言語モノレポを `0.93 s` でコールドインデックス（`colbymchenry/codegraph` 比 `16.5×` 高速、`CodeGraphContext` 比 `284×` 高速）、単一ファイル増分同期 `31–66 ms`、変更なし（No-op）同期 `5–13 ms`。プロセス内 CSR 検索 `4.63–36.2 µs`（永続 MCP P50 `0.26–0.30 ms`、MCP コールドスタート P50 `3.47 ms`）、ゼロ書き込み読み取り専用 Hook オープン P50 `0.20–0.24 ms`。
-- **15 言語高精度解析と Diff 認識バグ検出**：15 言語の Tree-sitter 抽出（Rust、TypeScript/TSX、JavaScript、Python、Go、SQL、Shell、Swift、C、C++、PowerShell、Java、Kotlin、Objective-C、Zig）＋決定的 SQL DDL（8 通りのオプション feature 組み合わせ、デフォルト `lang-all`）。6 言語 35 問ゴールドベンチマークで F1 `0.8837`（`--lang` 指定時 `0.9548`、再現率 `97.94%`）、Wave 2 の 4 言語 44 ケース・クロスファイル呼び出しフィクスチャで再現率 `100.0%`・誤検知 `0`。単一プロセス `git cat-file --batch` によるメモリ内ベースライン比較で `public_api_guard`（`0% -> 100%` 再現率）、`git mv` ファイル全体リネーム網羅（`0% -> 100%`）、コメントのみ変更の誤検知 `0`、および義務認識 3 ホップ `select_minimal_tests`（`0% -> 100%` 再現率）を実現します。
+- **高速インデックス＆厳格な 3 階層レイテンシ表記（完全同一条件 apples-to-apples）**：同一の 598 ファイル・マルチ言語モノレポでコールドインデックス `0.93 s` vs `15.31 s`（`colbymchenry/codegraph`）／`3.29 s`（`codebase-memory-mcp`）／`263.8 s`（`CodeGraphContext`）、単一ファイル増分同期 `31–66 ms` vs `726–3,532 ms`（`CodeGraphContext` は `242.4 s`）、変更なし（No-op）同期 `5–13 ms`。クエリ遅延は 3 階層を厳格に分離表記：**プロセス内常駐 CSR テーブル参照 `4.63–36.2 µs`（コールドプロセス CLI ではない）**、永続 stdio MCP P50 `0.26–0.30 ms`、新規 CLI サブプロセス P50 `9.5–22.0 ms`（外部 CLI と完全同条件）、MCP コールド起動 P50 `3.47 ms`、ゼロ書き込み読み取り専用 Hook オープン P50 `0.20–0.24 ms`。
+- **極小のバイナリ・ディスク・メモリ占有量（完全同一条件 apples-to-apples）**：全 15 言語対応の単一 Rust バイナリが `~30 MiB`（`t3-rustgraph` の feature 絞り込みで主要 6 言語なら `~10 MiB`）vs `209–336 MB`（Node/Python/常駐デーモン型ツールより `7×–11×` 軽量、Node.js・Python・Docker・ローカル LLM/埋め込みランタイム不要）。同一 598 ファイルリポジトリで SQLite インデックスは `35.4 MB`（436–598 ファイル規模で `31–50 MiB`）vs `124.5–256.9 MB`（`3.5×–7.3×` 省容量）、コールドインデックス時ピーク RSS は `112.3 MB`（`74–114 MiB` 帯、常駐 CSR スナップショット `11.0–12.6 MiB`、永続 MCP 定常 `~143–149 MiB`）vs `2,099–3,061 MB`（`14×–27×` 省メモリ）、さらに複数リポジトリ共通のハード `90 MiB` LRU プール上限を備えます。
+- **有界エージェントコンテキストとフォーマット圧縮（ファイル全体／全量 Diff の盲目読み込み比較）**：ファイル全体や全量 Diff の盲目的な読み込みを `-78%` ～ `-99.7%` 削減（例：`-99.71%` は**エージェントが 42 個の完全なソースファイルを盲目的に読み込む場合との比較**であり、手動 `ripgrep` との比較ではありません）。グラフ順位付けされた有界パック（`context_pack`、`blast_siblings`、`impact_diff`、`review_brief <= 4 KB`）と 12 個中 11 個の MCP ツール対応のコンパクト `format: "markdown"`（`rustgraph_read_evidence` `-82.0%` / `5.6×`、グラフ 8 ツール合計 `-57.43%` / `2.35×`）を提供。単一の Diff 認識 `context_pack(include_diff=true)` は 3 ツール連鎖と比べてバイト数をさらに `-63.7%`、P50 レイテンシを `-52.4%` 削減し、トークンスパイクとツール呼び出し急増を抑制します。
+- **15 言語静的解析、実リポジトリの率直な解決率、再現可能な回帰フィクスチャ**：15 言語の Tree-sitter 抽出（Rust、TypeScript/TSX、JavaScript、Python、Go、SQL、Shell、Swift、C、C++、PowerShell、Java、Kotlin、Objective-C、Zig）＋決定的 SQL DDL（8 通りのオプション feature 組み合わせ、デフォルト `lang-all`）。`RustGraph` 自身の 3-crate Rust リポジトリ（R12 `91772e6` 実測）における `calls` エッジの静的解決率は **`54.86%`**（`4,082 / 7,441`）で、安全な Rust/JS/TS/Python/Go 標準ライブラリ枝刈りを備えます。6 言語 35 問ゴールドベンチマークは F1 `0.8837`（`--lang` 指定時 `0.9548`、再現率 `97.94%`）。リポジトリ内の公開統制回帰フィクスチャでは、Wave 2 の 4 言語 44 ケース・クロスファイル呼び出しで再現率 `100.0%`・誤検知 `0`（[r7_hook_and_resolver_wave2.rs](crates/t3-rustgraph/tests/r7_hook_and_resolver_wave2.rs)）、`git cat-file --batch` メモリ内ベースラインによる `public_api_guard`（`0% -> 100%`）・`git mv` ファイル全体リネーム（`0% -> 100%`）・コメントのみ変更の誤検知 `0`（[r11_diff_context_and_api_guard.rs](crates/t3-rustgraph/tests/r11_diff_context_and_api_guard.rs)）、R12 の Node/Python 標準ライブラリ安全な枝刈り＆Rust workspace エイリアス／列挙バリアント精度（[r12_stdlib_and_workspace_precision.rs](crates/t3-rustgraph/tests/r12_stdlib_and_workspace_precision.rs)）、および義務認識 3 ホップ `select_minimal_tests`（フィクスチャ再現率 `0% -> 100%`）を検証しています。
 - **100% Safe Rust と厳格な Git Worktree 隔離**：`rustgraph-mcp` と `t3-core` で `#![forbid(unsafe_code)]` を強制。`STRICT` SQLite（`schema_version = 3`、12 の補助テーブルに `WITHOUT ROWID`、`DELETE` ジャーナルで `-wal`/`-shm` 残留ゼロ、`auto_vacuum = INCREMENTAL`）、ゼロ書き込み読み取り専用 VFS（`t3_strict_ro`）と fail-closed WAL ヘッダ保護により、linked worktree はベーススコープ上に厳格にオーバーレイされ相互汚染を防ぎます。
+
+## エンジニアリング上の境界：Tree-sitter vs LSP（解くこと／意図的に推測しないこと）
+
+**RustGraph は静的な Tree-sitter AST ＋インポート／レシーバ／型ファクトのヒューリスティック解決エンジンであり、完全なコンパイラや LSP（`rust-analyzer` / `tsc` / `gopls`）ではありません。** 私たちはこの境界を先頭に明示します：
+
+- **まず実リポジトリの静的解決率を提示（`54.86%`）**：`RustGraph` 自身の 3-crate Rust リポジトリ（R12 `91772e6` 実測）における `calls` エッジの静的解決率は **`54.86%`**（`4,082 / 7,441`）です。残りの約 `45%` は外部サードパーティ crate、動的ディスパッチ／trait オブジェクト、マクロ展開、または型注釈のないクロージャに由来します。**RustGraph の設計原則は「末尾名の当て推量で偽の呼び出し元を作るより、未解決のまま残す」ことです。** R12（`91772e6`）でも、Node（`node:*`／組み込みモジュール）および Python 標準ライブラリの安全なノイズ枝刈りはローカル束縛のシャドーイング・相対インポート・ワイルドカード名前空間を厳密に保持し、Rust workspace の型エイリアスや列挙タプルバリアントは型／インポート証拠が欠ける場合に語彙フォールバックを拒否します。
+- **「統制された回帰フィクスチャ」と「任意の実本番コードベース」の明確な区別**：本 README に記載された `100.0%` 再現率や誤検知 `0` の数値は、すべて**リポジトリ内で公開・再現可能な統制回帰フィクスチャ上の結果**であり、任意の本番コード全体に対する一律 `100%` 再現率や絶対 `0` 誤検知を保証するものではありません：
+  - Wave 2・4 言語 44 ケース・クロスファイル呼び出しフィクスチャ：[r7_hook_and_resolver_wave2.rs](crates/t3-rustgraph/tests/r7_hook_and_resolver_wave2.rs)
+  - R11 `git mv` ファイル全体リネーム＆`public_api_guard` フィクスチャ：[r11_diff_context_and_api_guard.rs](crates/t3-rustgraph/tests/r11_diff_context_and_api_guard.rs)
+  - R12 Node/Python 標準ライブラリ安全な枝刈り＆Rust workspace エイリアス／バリアント精度フィクスチャ：[r12_stdlib_and_workspace_precision.rs](crates/t3-rustgraph/tests/r12_stdlib_and_workspace_precision.rs)
+- **コンパイラ／LSP との補完関係**：
+
+| RustGraph が解決すること | RustGraph が意図的に推測しないこと（コンパイラ／LSP に委ねる） |
+|---|---|
+| ビルド不要・ウォームアップ不要の 15 言語ミリ秒級クロス言語インデックス | サードパーティ crate や外部パッケージを跨ぐ完全な型推論・複雑なジェネリクス／trait 制約解決 |
+| 厳格な Git linked-worktree オーバーレイ隔離と `< 5 ms` ゼロ書き込み読み取り専用 Hook | 手続きマクロ／宣言マクロ展開やコンパイル時コード生成 |
+| インポート／再エクスポート／エイリアス／レシーバに基づく呼び出し・影響グラフ、有界コンテキストパック、Diff 認識 `review_brief <= 4 KB`、最小テスト候補 | 動的ディスパッチ／実行時リフレクション先、無関係モジュール間の裸の末尾名推測、あるいは `cargo check` / `tsc` / `go vet` / LSP の代替としてのコンパイル時正当性検証 |
+
+ミリ秒級のクロス言語／Worktree グラフ、依存影響範囲、有界エージェントコンテキストには RustGraph を使い、完全なコンパイル時型検査・マクロ展開・厳密な意味リファクタリングは常に `cargo check` / `tsc` / `go vet` / LSP を正としてください。
 
 ## 開発ライフサイクル全体の実測効果
 
@@ -26,10 +45,10 @@
 ```mermaid
 flowchart LR
     RG["ローカル rustgraph バイナリ (ゼロ通信 · ゼロテレメトリ)"]
-    S1["1. 探索 · skeleton & context_pack (-99.71%)"]
-    S2["2. 抽出 · context_pack_v3 & read_evidence (-82.0%)"]
-    S3["3. 実装 · blast_siblings & クロスファイル呼び出し (100%)"]
-    S4["4. テスト＆ビルド · select_minimal_tests (0% → 100%)"]
+    S1["1. 探索 · skeleton & context_pack (-99.71% vs 42ファイル盲目読込)"]
+    S2["2. 抽出 · context_pack_v3 & read_evidence (-82.0% vs JSON)"]
+    S3["3. 実装 · blast_siblings & クロスファイル呼び出し (44ケース検証 100%)"]
+    S4["4. テスト＆ビルド · select_minimal_tests (R11検証 0% → 100%)"]
     S5["5. レビュー＆出荷 · review_brief ≤ 4 KB & API ガード"]
     RG --> S1
     S1 --> S2
@@ -45,19 +64,19 @@ flowchart LR
 
 RustGraph はこの**エンジニアリング上の根本原因**をローカル環境内で直接解消します（**100% ローカル動作・ネットワークゼロ・テレメトリゼロ**）：
 
-- ファイル全体・全量 Diff の盲目読み込みを **`-78%` ～ `-99.7%`** 圧縮し、各ターンをグラフ順位付けされた厳格なバイト予算内に収めます。
+- ファイル全体・全量 Diff の盲目読み込みを **`-78%` ～ `-99.7%`** 圧縮し（例：`-99.71%` はエージェントが 42 個の完全なソースファイルを盲目的に読み込む場合との比較であり、手動 `ripgrep` 比ではありません）、各ターンをグラフ順位付けされた厳格なバイト予算内に収めます。
 - 3 回以上の連鎖的なグラフ／Diff ツール呼び出しを、単一の Diff 認識 `context_pack(include_diff=true)` へ集約（3 ツール連鎖比でバイト数 **`-63.7%`**、P50 レイテンシ **`-52.4%`** 削減）。
 - トークンスパイクとツール呼び出しのバーストを発生源から平準化し、ヘビーな AI 開発ワークフローを健全・低消費・低リスクなクォータ帯域で安定稼働させます。
 
-### 5 段階開発ライフサイクル実測比較
+### 5 段階開発ライフサイクル実測比較（実測＋公開フィクスチャ）
 
-| 開発フェーズ | RustGraph プリミティブ | 実プロジェクトにおける実測効果 |
+| 開発フェーズ | RustGraph プリミティブ | 実ワークフローおよび公開統制フィクスチャの実測 |
 |---|---|---|
-| **1. 探索（Explore）** | `skeleton` + `context_pack` | 553 ファイルのリポジトリでコア機能の特定が **`2,051K → 6.0K` 文字**へ激減（**`-99.71%`**、1 回あたり `~511k–584k` トークン節約）。アーキテクチャ把握は **`-96.80%`** 削減。6 言語 35 問ゴールドベンチマーク F1 **`0.9548`**（`--lang`、再現率 **`97.94%`**、素の実行 **`0.8837`**）。バンドル／ミニファイ由来ノイズを **`100%`** 除去。 |
+| **1. 探索（Explore）** | `skeleton` + `context_pack` | 553 ファイルのリポジトリでコア機能の特定が **`2,051K → 6.0K` 文字**へ削減（**`-99.71%`**、エージェントによる 42 ファイル全文の盲目的読み込みとの比較であり手動 `ripgrep` 比ではない；1 回あたり `~511k–584k` トークン節約）。アーキテクチャ把握は **`-96.80%`** 削減。6 言語 35 問ゴールドベンチマーク F1 **`0.9548`**（`--lang`、再現率 **`97.94%`**、素の実行 **`0.8837`**）。バンドル／ミニファイ由来ノイズを **`100%`** 除去。 |
 | **2. 精密抽出（Extract）** | `context_pack_v3` + `read_evidence` | `context_pack_v3` は v2 / JSON 比でさらに **`-78.2%` ～ `-83.1%`** 削減。`read_evidence` のコンパクト Markdown は **`-82.0%`（`5.6×`）** 圧縮し、`read_evidence_fair` の複数ファイル公平スライスでカバレッジが **`9×`** 向上。グラフ 8 ツール合計の Markdown 圧縮率は **`-57.43%`（`2.35×`）**。単一 Diff 認識 `context_pack(include_diff=true)` は 3 ツール連鎖比でバイト数 **`-63.7%`**・P50 レイテンシ **`-52.4%`** 削減。 |
-| **3. 実装・漏れ防止（Code）** | `blast_siblings` + クロスファイル呼び出し＆リネームグラフ | 変更前の影響範囲・類似兄弟関数の洗い出しで **`-98.36%`** 文字削減。Wave 2 の 4 言語 44 ケース・クロスファイル呼び出し再現率が **`54.5% → 100.0%`**（誤検知 **`6 → 0`**）。複数行モジュールの `git mv` リネーム（単純移動＋先頭行編集付き移動）でファイル全体再現率 **`0% → 100%`** を達成し、編集前に呼び出し元と兄弟関数を漏れなく把握。 |
-| **4. 精密テスト＆ビルド（Test & Build）** | `select_minimal_tests` + R11 Diff 義務解析 | 3 ホップ逆呼び出し追跡＋テストのインポート親和性＋R11 の実 Diff `impact_between` 義務（削除呼び出し元、リネーム後の旧インポート元、言語横断 `routes.ts -> client.ts -> client.test.ts` 契約コンシューマ）を統合し、義務カバレッジと精密テスト再現率を **`0% → 100%`** へ引き上げ。編集サイクル中に該当テストのみ先行実行してリンク切れ・ビルド失敗を早期遮断し、最終確認で全量ビルドを実行。RustGraph 自身のゼロトラスト CI でも **`456/456`** nextest、**`461/461`** 3 回連続 `0` flake、`clippy -D warnings`、`cargo deny`、および GitHub Actions 3 ジョブ（`ubuntu-latest`、`macos-latest`、`cargo-deny`）全通過を継続検証。 |
-| **5. レビュー＆出荷（Review & Ship）** | `review_brief` + `public_api_guard` + 読み取り専用 Hook | `review_brief` を **`<= 4 KB`** に厳格上限化（**`-82.4%` / `5.7×`** 削減）。単一プロセス `git cat-file --batch` のメモリ内ベースラインにより、頻出見逃しバグ 3 類型で **`100%`** 再現率＋`base_files` モードの `public_api_guard` 公開 API 破壊検出 **`0% → 100%`**（内部呼び出し元が `0` 件でも検知）＋既存ノイズ漏洩 **`0%`**＋コメントのみ変更の誤検知 **`0`**。厳格な Git linked-worktree オーバーレイ隔離＋**`0.20–0.24 ms`** ゼロ書き込み読み取り専用 Hook。 |
+| **3. 実装・漏れ防止（Code）** | `blast_siblings` + クロスファイル呼び出し＆リネームグラフ | 変更前の影響範囲・類似兄弟関数の洗い出しで **`-98.36%`** 文字削減（15 ファイル全文の盲目読み込み比）。`RustGraph` 実リポジトリ自身の `calls` 静的解決率は **`54.86%`**（`4,082 / 7,441`、R12 `91772e6`、外部 crate／動的ディスパッチ／マクロは推測しない）。公開統制回帰フィクスチャでは、Wave 2 の 4 言語 44 ケース・クロスファイル呼び出し再現率 **`54.5% → 100.0%`**（誤検知 **`6 → 0`**、[r7_hook_and_resolver_wave2.rs](crates/t3-rustgraph/tests/r7_hook_and_resolver_wave2.rs)）、複数行モジュール `git mv` リネーム全体再現率 **`0% → 100%`**（[r11_diff_context_and_api_guard.rs](crates/t3-rustgraph/tests/r11_diff_context_and_api_guard.rs)）、および R12 の Node/Python 標準ライブラリ安全な枝刈り＆Rust エイリアス／バリアント精度（[r12_stdlib_and_workspace_precision.rs](crates/t3-rustgraph/tests/r12_stdlib_and_workspace_precision.rs)）を検証。 |
+| **4. 精密テスト＆ビルド（Test & Build）** | `select_minimal_tests` + R11 Diff 義務解析 | 3 ホップ逆呼び出し追跡＋テストのインポート親和性＋R11 の実 Diff `impact_between` 義務（削除呼び出し元、リネーム後の旧インポート元、言語横断 `routes.ts -> client.ts -> client.test.ts` 契約コンシューマ）を統合し、R11 統制 Diff 義務フィクスチャ上の義務カバレッジと精密テスト再現率を **`0% → 100%`** へ引き上げ。編集サイクル中に該当テストのみ先行実行してリンク切れ・ビルド失敗を早期遮断し、最終確認で全量ビルドを実行。RustGraph 自身のゼロトラスト CI でも **`456/456`** nextest、**`461/461`** 3 回連続 `0` flake、`clippy -D warnings`、`cargo deny`、および GitHub Actions 3 ジョブ（`ubuntu-latest`、`macos-latest`、`cargo-deny`）全通過を継続検証。 |
+| **5. レビュー＆出荷（Review & Ship）** | `review_brief` + `public_api_guard` + 読み取り専用 Hook | `review_brief` を **`<= 4 KB`** に厳格上限化（**`-82.4%` / `5.7×`** 削減）。単一プロセス `git cat-file --batch` のメモリ内ベースラインにより、公開回帰フィクスチャ上の頻出見逃しバグ 3 類型で **`100%`** 再現率＋`base_files` モードの `public_api_guard` 公開 API 破壊フィクスチャ検出 **`0% → 100%`**（内部呼び出し元が `0` 件でも検知）＋既存ノイズ漏洩 **`0%`**＋コメントのみ変更の誤検知 **`0`**（[r11_diff_context_and_api_guard.rs](crates/t3-rustgraph/tests/r11_diff_context_and_api_guard.rs)）。厳格な Git linked-worktree オーバーレイ隔離＋**`0.20–0.24 ms`** ゼロ書き込み読み取り専用 Hook。 |
 
 ## インストールとビルド
 
@@ -87,6 +106,20 @@ rustgraph --root /path/to/repo search handle_request --limit 10 --format markdow
 ```
 
 データディレクトリの解決優先順：`--data-dir` フラグ、`RUSTGRAPH_DATA_DIR` 環境変数、`$XDG_CACHE_HOME/rustgraph`、`$HOME/.cache/rustgraph`。MCP サーバーは `rustgraph mcp --root /path/to/repo` で起動します（`--readonly` を付けると同期を行わず読み取り専用で応答します）。
+
+## 自分のリポジトリで 10 秒実測する
+
+README の数値だけを鵜呑みにする必要はありません。ご自身のリポジトリで以下の 3 コマンドをそのまま実行すれば、10 秒以内に実測インデックス時間、ディスク上の SQLite サイズ、シンボル／エッジ数、および Diff 認識レビュー要約を直接確認できます：
+
+```bash
+time rustgraph --root /path/to/your-repo index
+rustgraph --root /path/to/your-repo status
+rustgraph --root /path/to/your-repo review-brief --base HEAD --format markdown
+```
+
+- **`index`**：ご自身のコードベースに対する実測コールドインデックス所要時間を確認します。
+- **`status`**：正確な `fileCount`・`symbolCount`・`edgeCount`・言語内訳・`dbPath` を出力します（`dbPath` に対して `ls -lh` を実行すれば `graph.sqlite` の実ディスク容量を即座に確認できます）。
+- **`review-brief --base HEAD`**：現在の作業ツリー変更に対する `<= 4 KB` の Diff 認識レビュー要約を生成します（ブランチ比較は `--base main` へ変更）。
 
 ## MCP クライアント設定
 
@@ -254,28 +287,29 @@ rustgraph --root /path/to/repo mcp --readonly
 
 ## 実測効果・ベンチマーク・リソース占有量
 
-以下の数値はすべて Apple Silicon（macOS）の隔離一時ディレクトリ上で Release ビルドにより実測したものです。手順と生データは [docs/BENCHMARK_VS_CODEGRAPH.md](docs/BENCHMARK_VS_CODEGRAPH.md) および [CHANGELOG.md](CHANGELOG.md) に記録されています。公平な比較のため、レイテンシは 3 階層（プロセス内常駐 CSR／永続 stdio MCP／新規 CLI サブプロセス）に分けて記載しています。
+以下の数値はすべて Apple Silicon（macOS）の隔離一時ディレクトリ上で Release ビルドにより実測したものです。手順と生データは [docs/BENCHMARK_VS_CODEGRAPH.md](docs/BENCHMARK_VS_CODEGRAPH.md) および [CHANGELOG.md](CHANGELOG.md) に記録されています。まず完全同一条件（apples-to-apples）の同リポジトリ比較を先頭に置き、レイテンシは 3 階層（プロセス内常駐 CSR 参照／永続 stdio MCP／新規 CLI サブプロセス）に分けて記載しています。
 
-### 1. トークン削減とコンテキスト圧縮（ファイル全体・全量 Diff の盲目読み込み比較）
+### 1. 主流オープンソース CodeGraph ツールとの同一リポジトリ比較（完全同一条件 apples-to-apples）
 
-実運用の **553 ファイル・マルチ言語モノレポ**（約 13.9k シンボル／約 89.9k エッジ）において、ディスク上の正確な文字数でファイル全体・全量 Diff 読み込みと RustGraph の有界出力を比較した結果です（トークン換算は `3.5–4.0` 文字/トークン）：
+Apple Silicon（macOS）の独立隔離ディレクトリで、同一の **598 ファイル・マルチ言語モノレポ**スナップショット（インデックス対象 521 ソースファイル／約 12.5k シンボル／約 78.7k エッジ）および **6 言語 35 問ゴールドベンチマーク**を計測した結果です。完全同一条件のインデックス時間・ディスク容量・RSS・配布サイズを最上段に配置しています：
 
-| ワークフローシナリオ | 従来の全文／全量 Diff ベースライン | RustGraph 有界出力 | 削減率 | 1 回あたりの推定節約トークン |
+| 指標 | **RustGraph** | `colbymchenry/codegraph 1.6.7` | `codebase-memory-mcp 0.13.0` | `CodeGraphContext 0.6.16` |
 |---|---:|---:|---:|---:|
-| コア機能の特定（`context_pack` vs 42 ファイル） | 2,051,520 文字 | **6,046 文字** | **-99.71%** | **~511k–584k** |
-| 編集前の影響範囲＆兄弟調査（`blast_siblings` vs 15 ファイル） | 477,208 文字 | **7,829 文字** | **-98.36%** | **~117k–134k** |
-| 47 ファイル大規模 PR の影響分析（`impact_diff` vs Diff + 47 ファイル） | 5,418,714 文字 | **41,798 文字** | **-99.23%** | **~1.34M–1.54M** |
-| リポジトリ構成オンボーディング（`architecture_slice`） | 184,256 文字 | **5,900 文字** | **-96.80%** | **~45k–51k** |
+| **コールドインデックス時間** | **`0.93 s`**（`16.5×` / `3.5×` / `284×` 高速） | `15.31 s` | `3.29 s` | `263.8 s` |
+| **単一ファイル増分同期** | **`31–66 ms`**¹ | `726 ms` | `3,532 ms` | `242.4 s` |
+| **No-op 同期** | **`5–13 ms`**（report / wall） | `371 ms` | `701 ms` | `235.1 s` |
+| **ディスクインデックス容量** | **`35.4 MB`** | `124.5 MB`（`3.5×`） | `208.5 MB`（`5.9×`） | `256.9 MB`（`7.3×`） |
+| **ピーク OS RSS** | **`112.3 MB`**（常駐 CSR `11.0 MiB`、永続 MCP `~143–149 MiB`） | `2,099 MB` | `5.8 MB`³ | `3,061 MB` |
+| **配布サイズ** | **`~30 MiB`**（15 言語） / **`~10 MiB`**（6 言語） | `297.9 MB` | `336.3 MB` | `209.3 MB` |
+| **`search` P50**（プロセス内 CSR / MCP / コールド CLI）² | **`4.63 µs`**（プロセス内常駐 CSR、コールド CLI ではない） / `0.30 ms` / **`9.5 ms`**（コールド CLI） | `141 ms` | `710 ms` | `615 ms` |
+| **`callers` P50**（プロセス内 CSR / MCP / コールド CLI）² | **`23.7 µs` / `0.26 ms` / `18.9 ms`** | `147 ms` | `1,415 ms` | `614 ms` |
+| **`impact` P50**（プロセス内 CSR / MCP / コールド CLI）² | **`36.2 µs` / `0.27 ms` / `22.0 ms`** | `155 ms` | `703 ms` | `1,843 ms` |
+| **Hook RO オープン / MCP コールド起動** | **`0.20–0.24 ms`** RO（ゼロ書き込み） / **`3.47 ms`** MCP P50 | — | — | — |
+| **6 言語 35 問ゴールド F1** | **`0.8837`** 素 / **`0.9548`**（`--lang`、再現率 `97.94%`） | `0.5281` | `0.4904` | `0.2987` |
 
-より小規模な **29 ファイルの Rust リポジトリ**（約 890 シンボル／約 6.5k エッジ）でも、同一プリミティブによりコンテキストを **`-99.42%`**（`context_pack`）、**`-99.18%`**（`blast_siblings`）、**`-91.53%`**（`impact_diff`）、**`-42.98%`**（`architecture_slice`）削減します。
-
-**プロトコル＆フォーマット圧縮（JSON／複数呼び出しベースライン比）：**
-
-- `review_brief`：**`<= 4 KB`** の厳格上限によりプロンプトトークンを **`-82.4%`（`5.7×`）** 削減。単一 Git diff 実行によりホット処理も `-54.2%`（`2.19×`）高速化。
-- `context_pack_v3`：シグナル順位付け＋ゼロアロケーション `ByteCounter` 予算適合により、非圧縮 v2 / JSON 比でプロンプトトークンを **`-78.2%` ～ `-83.1%`** 削減し、P50 レイテンシも `-20.9%` 短縮。
-- 単一 Diff 認識 `context_pack(include_diff=true)`：3 つのグラフ／Diff ツールを連鎖実行する場合と比べ、バイト数を **`-63.7%`**、P50 レイテンシを **`-52.4%`** 削減。
-- **11/12 の MCP ＆ CLI ツール**でコンパクト `format: "markdown"` をサポート：`rustgraph_read_evidence` は **`-82.0%`（`5.6×`）**、グラフ 8 ツール合計は **`-57.43%`（`2.35×`）** バイト削減。
-- `read_evidence_fair`：複数ファイル公平スライスにより、同一バイト予算内でスライスカバレッジを **`9×`** に拡大。
+1. 関数本体の局所編集は `31.1 ms`。15 言語 Phase 1.6 実測は `58 ms` report / `66.0 ms` wall（孤立関数の新規追加は `69.9 ms`）。400 ファイルフィクスチャでは R9 によりコールドインデックス `-11.0%`、CSR 構築 `-12.2%` も達成しています。
+2. 3 つのレイテンシ階層を混同せず併記しています：**プロセス内 CSR** = 598 ファイルスナップショット上のロード済みプロセス内常駐 CSR テーブル参照 P50（**コールドプロセス CLI 起動ではない**；`callees` depth 2 は `0.79 µs`、単体 `rustgraph-mcp` のホット CSR クエリは `0.07–0.23 ms`、フラットアリーナ＋`u32` CSR で `7.1%–21.1%` 高速化）、**MCP** = 553 ファイル・マルチ言語モノレポ上の永続 stdio MCP エンドツーエンド P50、**コールド CLI** = 598 ファイルスナップショット上の新規 OS サブプロセス起動ウォールタイム P50（外部 CLI ツールと完全同一条件）。
+3. `codebase-memory-mcp` はバックグラウンドデーモン構成を採用しており、`/usr/bin/time -l` は CLI ランチャープロセスのみを計測しデーモン本体の RSS は含みません。
 
 ### 2. ディスク容量・メモリ・バイナリ占有量
 
@@ -286,8 +320,8 @@ rustgraph --root /path/to/repo mcp --readonly
 | **ディスクインデックス（`graph.sqlite`、約 30 ファイル）** | **`1.5–3.5 MiB`**（`1.47–3.47 MiB`） | 29–33 ファイルのリポジトリで実測（423–892 シンボル／3.5k–6.5k エッジ） |
 | **ディスクインデックス（`graph.sqlite`、436–598 ファイル）** | **`31–50 MiB`**（約 `63 KB/ファイル`、`2.95 KB/シンボル`） | 598 ファイル同一リポジトリ：**`35.4 MB`** vs `colbym` `124.5 MB`（**`3.5×`**）、`codebase-memory-mcp` `208.5 MB`（**`5.9×`**）、`CodeGraphContext` `256.9 MB`（**`7.3×`**）。`DELETE` ジャーナルで **`-wal`/`-shm` 残留ゼロ** |
 | **常駐 CSR メモリ（`managed_bytes`）** | **`11.0–12.6 MiB`**（550–598 ファイル規模） | Safe なフラット文字列アリーナ（`Intern`）＋`u32` インデックス（ヒープ文字列比 `-5.0%`）。`90 MiB` 予算の `12%–14%` |
-| **複数リポジトリ LRU メモリガードレール** | **`77.9 MiB <= 90 MiB`** 上限 | 1,000 ファイル × 3 リポジトリ（計 3,000 ファイル／180,000 シンボル）をデフォルト `90 MiB` プールで自動 LRU 退避し、常駐 `search` P95 は `1.46 µs` を維持 |
-| **プロセス全体ピーク OS RSS** | コールドインデックス **`74–114 MiB`** · 永続 MCP **`~143–149 MiB`** | `colbym`（`2,099 MB`）比 **`14×–19×` 省メモリ**、`CodeGraphContext`（`3,061 MB`）比 **`21×–27×` 省メモリ** |
+| **複数リポジトリ LRU メモリガードレール** | **`77.9 MiB <= 90 MiB`** 上限 | 1,000 ファイル × 3 リポジトリ（計 3,000 ファイル／180,000 シンボル）をデフォルト `90 MiB` プールで自動 LRU 退避し、プロセス内常駐 CSR `search` P95 は `1.46 µs` を維持 |
+| **プロセス全体ピーク OS RSS** | コールドインデックス **`74–114 MiB`**（598 ファイル `112.3 MB`） · 永続 MCP **`~143–149 MiB`** | `colbym`（`2,099 MB`）比 **`14×–19×` 省メモリ**、`CodeGraphContext`（`3,061 MB`）比 **`21×–27×` 省メモリ** |
 
 **ディスクストレージ軽量化機構（`schema_version = 3`）：**
 
@@ -295,36 +329,36 @@ rustgraph --root /path/to/repo mcp --readonly
 - `PRAGMA auto_vacuum = INCREMENTAL`＋`prune` により、クリーンアップ後の DB 容量を **`-34.7%`** 回収。
 - コンパクトな worktree スロット（`cg_worktrees`: `w1`, `w2`, …）＋外部コンテンツ FTS5（`content='cg_symbols'`）＋コンテンツレス削除対応 FTS5（`content='', contentless_delete=1`）でスコープ間の文字列重複を回避。
 - 12 の補助 `STRICT` テーブルへの `WITHOUT ROWID` クラスタ化＋部分インデックス `idx_cg_symbols_body_hash`（`WHERE body_hash <> ''`）で DB 容量をさらに **`-6.9%` ～ `-8.0%`** 削減（`Impact` P95 も `-20%` 短縮）。
-- 安全な多言語標準ライブラリノイズ枝刈りにより、多言語フィクスチャの総エッジ数を **`-59.21%`**、DB 容量を **`-13.76%`** 削減しつつ、自リポジトリの `calls` 解決率を `47.51% -> 54.67%` へ向上（既存解決エッジのリグレッション `0`）。
+- 安全な多言語標準ライブラリノイズ枝刈り：R8（Rust / Python / Go）が多言語フィクスチャの総エッジ数を **`-59.21%`**、DB 容量を **`-13.76%`** 削減して自リポジトリの `calls` 解決率を `47.51% -> 54.67%` へ向上。R12（`91772e6`）は証拠ベースの枝刈りを JS/TS Node（`node:*`／組み込みモジュール）と Python 標準ライブラリへ拡張し、Rust workspace の型エイリアス／列挙バリアント解決を加えて `RustGraph` 自リポジトリの `calls` 解決率を **`54.86%`**（`4,082 / 7,441`、解決済みエッジのリグレッション `0`）へ引き上げました（[r12_stdlib_and_workspace_precision.rs](crates/t3-rustgraph/tests/r12_stdlib_and_workspace_precision.rs)）。
 
-### 3. 主流オープンソース CodeGraph ツールとの同一リポジトリ比較
+### 3. トークン削減とコンテキスト圧縮（エージェントによる全文・全量 Diff の盲目読み込み比較）
 
-Apple Silicon（macOS）の独立隔離ディレクトリで、同一の **598 ファイル・マルチ言語モノレポ**スナップショット（インデックス対象 521 ソースファイル／約 12.5k シンボル／約 78.7k エッジ）および **6 言語 35 問ゴールドベンチマーク**を計測した結果です：
+実運用の **553 ファイル・マルチ言語モノレポ**（約 13.9k シンボル／約 89.9k エッジ）において、エージェントがファイル全体や全量 Diff を盲目的に読み込む場合と RustGraph の有界出力をディスク上の正確な文字数で比較した結果です（トークン換算は `3.5–4.0` 文字/トークン）。**ベースライン注記**：`-99.71%` などの削減率は**エージェントが 42 個の完全なソースファイルを盲目的に読み込む場合との比較**であり、手動 `ripgrep` との比較ではありません。
 
-| 指標 | **RustGraph** | `colbymchenry/codegraph 1.6.7` | `codebase-memory-mcp 0.13.0` | `CodeGraphContext 0.6.16` |
+| ワークフローシナリオ | エージェント盲目読込ベースライン（全文／全量 Diff） | RustGraph 有界出力 | 削減率（盲目読込比） | 1 回あたりの推定節約トークン |
 |---|---:|---:|---:|---:|
-| **コールドインデックス時間** | **`0.93 s`**（`16.5×` / `3.5×` / `284×` 高速） | `15.31 s` | `3.29 s` | `263.8 s` |
-| **単一ファイル増分同期** | **`31–66 ms`**¹ | `726 ms` | `3,532 ms` | `242.4 s` |
-| **No-op 同期** | **`5–13 ms`**（report / wall） | `371 ms` | `701 ms` | `235.1 s` |
-| **`search` P50**（CSR / MCP / CLI）² | **`4.63 µs` / `0.30 ms` / `9.5 ms`** | `141 ms` | `710 ms` | `615 ms` |
-| **`callers` P50**（CSR / MCP / CLI）² | **`23.7 µs` / `0.26 ms` / `18.9 ms`** | `147 ms` | `1,415 ms` | `614 ms` |
-| **`impact` P50**（CSR / MCP / CLI）² | **`36.2 µs` / `0.27 ms` / `22.0 ms`** | `155 ms` | `703 ms` | `1,843 ms` |
-| **Hook RO オープン / MCP コールド起動** | **`0.20–0.24 ms`** RO（ゼロ書き込み） / **`3.47 ms`** MCP P50 | — | — | — |
-| **ディスクインデックス容量** | **`35.4 MB`** | `124.5 MB`（`3.5×`） | `208.5 MB`（`5.9×`） | `256.9 MB`（`7.3×`） |
-| **ピーク OS RSS** | **`112.3 MB`**（CSR `11.0 MiB`、永続 MCP `~143–149 MiB`） | `2,099 MB` | `5.8 MB`³ | `3,061 MB` |
-| **配布サイズ** | **`~30 MiB`**（15 言語） / **`~10 MiB`**（6 言語） | `297.9 MB` | `336.3 MB` | `209.3 MB` |
-| **6 言語 35 問ゴールド F1** | **`0.8837`** 素 / **`0.9548`**（`--lang`、再現率 `97.94%`） | `0.5281` | `0.4904` | `0.2987` |
+| コア機能の特定（`context_pack` vs 42 ファイル全文の盲目読込） | 2,051,520 文字 | **6,046 文字** | **-99.71%** | **~511k–584k** |
+| 編集前の影響範囲＆兄弟調査（`blast_siblings` vs 15 ファイル全文の盲目読込） | 477,208 文字 | **7,829 文字** | **-98.36%** | **~117k–134k** |
+| 47 ファイル大規模 PR の影響分析（`impact_diff` vs 全量 Diff + 47 ファイル全文） | 5,418,714 文字 | **41,798 文字** | **-99.23%** | **~1.34M–1.54M** |
+| リポジトリ構成オンボーディング（`architecture_slice` vs モジュール全文） | 184,256 文字 | **5,900 文字** | **-96.80%** | **~45k–51k** |
 
-1. 関数本体の局所編集は `31.1 ms`。15 言語 Phase 1.6 実測は `58 ms` report / `66.0 ms` wall（孤立関数の新規追加は `69.9 ms`）。400 ファイルフィクスチャでは R9 によりコールドインデックス `-11.0%`、CSR 構築 `-12.2%` も達成しています。
-2. 3 つのレイテンシ階層を混同せず併記しています：**CSR** = 598 ファイルスナップショット上のプロセス内常駐 CSR P50（`callees` depth 2 は `0.79 µs`。単体 `rustgraph-mcp` のホット CSR クエリは `0.07–0.23 ms`、フラットアリーナ＋`u32` CSR で `7.1%–21.1%` 高速化）、**MCP** = 553 ファイル・マルチ言語モノレポ上の永続 stdio MCP エンドツーエンド P50、**CLI** = 598 ファイルスナップショット上の新規 OS サブプロセス起動ウォールタイム P50（外部 CLI ツールと同一条件）。
-3. `codebase-memory-mcp` はバックグラウンドデーモン構成を採用しており、`/usr/bin/time -l` は CLI ランチャープロセスのみを計測しデーモン本体の RSS は含みません。
+より小規模な **29 ファイルの Rust リポジトリ**（約 890 シンボル／約 6.5k エッジ）でも、同一プリミティブにより全文・全量 Diff の盲目読み込みを **`-99.42%`**（`context_pack`）、**`-99.18%`**（`blast_siblings`）、**`-91.53%`**（`impact_diff`）、**`-42.98%`**（`architecture_slice`）削減します。
 
-### 4. 解析精度・バグ検出・Worktree 安全性
+**プロトコル＆フォーマット圧縮（JSON／複数呼び出しベースライン比）：**
 
+- `review_brief`：**`<= 4 KB`** の厳格上限によりプロンプトトークンを **`-82.4%`（`5.7×`）** 削減。単一 Git diff 実行によりホット処理も `-54.2%`（`2.19×`）高速化。
+- `context_pack_v3`：シグナル順位付け＋ゼロアロケーション `ByteCounter` 予算適合により、非圧縮 v2 / JSON 比でプロンプトトークンを **`-78.2%` ～ `-83.1%`** 削減し、P50 レイテンシも `-20.9%` 短縮。
+- 単一 Diff 認識 `context_pack(include_diff=true)`：3 つのグラフ／Diff ツールを連鎖実行する場合と比べ、バイト数を **`-63.7%`**、P50 レイテンシを **`-52.4%`** 削減。
+- **11/12 の MCP ＆ CLI ツール**でコンパクト `format: "markdown"` をサポート：`rustgraph_read_evidence` は **`-82.0%`（`5.6×`）**、グラフ 8 ツール合計は **`-57.43%`（`2.35×`）** バイト削減。
+- `read_evidence_fair`：複数ファイル公平スライスにより、同一バイト予算内でスライスカバレッジを **`9×`** に拡大。
+
+### 4. 解析精度・統制回帰フィクスチャ・Worktree 安全性
+
+- **実リポジトリ静的 `calls` 解決率と R12 安全な標準ライブラリ枝刈り**：`RustGraph` 自身の 3-crate Rust リポジトリ（R12 `91772e6`）における `calls` エッジの静的解決率は **`54.86%`**（`4,082 / 7,441`）であり、残りの約 `45%`（外部 crate、trait オブジェクト／動的ディスパッチ、マクロ展開、型注釈なしクロージャ）は末尾名推測をせず意図的に未解決のまま残します。R12 の公開再現フィクスチャ（[r12_stdlib_and_workspace_precision.rs](crates/t3-rustgraph/tests/r12_stdlib_and_workspace_precision.rs)）は、インポート証拠に基づく Node（`node:*`／組み込みモジュール）と Python 標準ライブラリの安全な枝刈り（ローカルシャドーイング・相対インポート・ワイルドカード名前空間を保持）および Rust workspace 型エイリアス／列挙タプルバリアント解決（証拠欠如時は語彙フォールバックなし）を検証しています。
 - **6 言語 35 問ゴールドベンチマーク（Go / TS / SQL / JS / Rust / Python）**：素の実行で **`F1 = 0.8837`**（`29/35` 満点）、`--lang` 指定で **`F1 = 0.9548`**（再現率 **`97.94%`**、**`30/35` 満点**、SQL を除く共通 32 問で **`0.9655`**）。`colbymchenry/codegraph`（`0.5281`）、`codebase-memory-mcp`（`0.4904`）、`CodeGraphContext`（`0.2987`）を **`+35.6` ～ `+58.5` ポイント**上回ります。
-- **Wave 2・4 言語クロスファイル呼び出し解決と `git mv` リネーム網羅**：Rust / TypeScript / Python / Go の高難度 44 ケース（任意ワークスペース構成、`pub use` 再エクスポート、`#[path]`、`await`/`Promise<T>`、`tsconfig` paths、Python 型／ユニオン注釈、Go 多値 `:=` および同一パッケージ内クロスファイル呼び出し＋異パッケージ隔離）において、再現率が **`54.5% -> 100.0%`**、誤検知が **`6 -> 0`** に改善。複数行モジュールの `git mv` リネーム（単純移動・先頭行編集付き移動）でもファイル全体のシンボル・旧インポート元再現率 **`0% -> 100%`** を達成。
-- **Diff 認識 `review_brief` と `public_api_guard`**：単一プロセス `git cat-file --batch` でメモリ内ベースラインを自動取得（最大 64 ファイル、非 Git／初回コミット前でも安全にフォールバック）し、正確な `SignatureChanged` / `Deleted` / `Renamed` 検出、残存呼び出し元・契約コンシューマ抽出、および `base_files` モードの `public_api_guard`（内部呼び出し元 `0` 件でも公開エクスポート削除・シグネチャ破壊を **`0% -> 100%`** 検知）を提供。頻出見逃しバグ 3 類型で **`100%` 再現率**、コメント／空白のみの変更で誤検知 **`0`**、既存ノイズ漏洩 **`0%`**。
-- **義務認識最小テスト選択（`select_minimal_tests`）**：3 ホップ逆呼び出し追跡（`direct_call > transitive_call > profile_coverage > test_import > module_or_stem`）、テストファイルのインポート親和性、R11 の実 Diff `impact_between` 義務（削除呼び出し元、リネーム後の旧インポート元、言語横断 `routes.ts -> client.ts -> client.test.ts` 契約コンシューマ）を統合し、義務カバレッジと精密テスト再現率を **`0% -> 100%`** へ向上。
+- **統制回帰フィクスチャ — Wave 2・4 言語クロスファイル呼び出し＆`git mv` リネーム**：公開 44 ケース高難度 Rust / TypeScript / Python / Go 回帰フィクスチャ（[r7_hook_and_resolver_wave2.rs](crates/t3-rustgraph/tests/r7_hook_and_resolver_wave2.rs)：任意ワークスペース構成、`pub use` 再エクスポート、`#[path]`、`await`/`Promise<T>`、`tsconfig` paths、Python 型／ユニオン注釈、Go 多値 `:=` および同一パッケージ内クロスファイル呼び出し＋異パッケージ隔離）において、再現率が **`54.5% -> 100.0%`**、誤検知が **`6 -> 0`** に改善。公開 R11 リネームフィクスチャ（[r11_diff_context_and_api_guard.rs](crates/t3-rustgraph/tests/r11_diff_context_and_api_guard.rs)）では、複数行モジュールの `git mv` リネーム（単純移動・先頭行編集付き移動）でファイル全体のシンボル・旧インポート元再現率 **`0% -> 100%`** を達成。
+- **統制回帰フィクスチャ — Diff 認識 `review_brief` と `public_api_guard`**：単一プロセス `git cat-file --batch` でメモリ内ベースラインを自動取得（最大 64 ファイル、非 Git／初回コミット前でも安全にフォールバック）し、`SignatureChanged` / `Deleted` / `Renamed` 検出、残存呼び出し元・契約コンシューマ抽出、および `base_files` モードの `public_api_guard` を提供——公開回帰スイート（[r11_diff_context_and_api_guard.rs](crates/t3-rustgraph/tests/r11_diff_context_and_api_guard.rs)）上で、内部呼び出し元 `0` 件でも公開エクスポート削除・シグネチャ破壊を **`0% -> 100%`** 検知、頻出見逃しバグ 3 類型で **`100%`** 再現率、コメント／空白のみの変更で誤検知 **`0`**、既存ノイズ漏洩 **`0%`**。
+- **統制回帰フィクスチャ — 義務認識最小テスト選択（`select_minimal_tests`）**：3 ホップ逆呼び出し追跡（`direct_call > transitive_call > profile_coverage > test_import > module_or_stem`）、テストファイルのインポート親和性、R11 の実 Diff `impact_between` 義務（削除呼び出し元、リネーム後の旧インポート元、言語横断 `routes.ts -> client.ts -> client.test.ts` 契約コンシューマ）を統合し、統制 Diff 義務フィクスチャ上の義務カバレッジと精密テスト再現率を **`0% -> 100%`** へ向上。
 - **厳格な Git worktree 隔離とゼロ書き込み保証**：linked worktree は `cg_worktrees` のコンパクトスロットでベーススコープ上にオーバーレイされ、削除トゥームストーンは当該 worktree のみに閉じ、別 worktree や別プロジェクトへ一切漏れません。読み取り専用 Hook は `t3_strict_ro`（本物の SQLite `SHARED` ロック、`immutable=1` 不使用）、macOS 単一システムコール `O_NOFOLLOW_ANY`、fail-closed 20 バイト WAL ヘッダガードを備え、`open_readonly_offline + project_skeleton` は `0.205 ms` P50 / `0.389 ms` P95 と `< 5 ms` 予算を大きく下回ります。
 - **明確な適用境界（構造検索 vs 概念的セマンティック検索）**：語彙・構造ベースの FTS5 はシンボル／識別子検索でファイル単位 Hit@5 **`100%`** に達する一方、純粋な概念的・言語横断クエリは設計上 FTS5 の範囲外です。オプションのセマンティックベクトル構成はデフォルト無効のオプトイン設計としています（詳細は [docs/VECTOR_HYBRID_ANALYSIS.md](docs/VECTOR_HYBRID_ANALYSIS.md) を参照）。
 

@@ -13,11 +13,30 @@ Single-binary, 100% safe Rust code graph engine and MCP server for fast symbol s
 
 ## Highlights
 
-- **Huge token savings (`-78%` to `-99.7%`) & quota protection**: Replaces blind full-file and full-diff reading with graph-ranked, bounded context packs (`context_pack`, `blast_siblings`, `impact_diff`, `review_brief <= 4 KB`) and compact `format: "markdown"` across 11 of 12 MCP tools (`rustgraph_read_evidence` `-82.0%` / `5.6×`, 8 graph tools combined `-57.43%` / `2.35×`). Single diff-aware `context_pack(include_diff=true)` cuts another `-63.7%` bytes and `-52.4%` P50 latency over 3-tool chains, smoothing token spikes and tool-call bursts.
-- **Minimal binary, disk, and RAM footprint**: Single `~30 MiB` Rust binary for all 15 languages (`~10 MiB` for core 6 languages via `t3-rustgraph` feature trimming) — `7×–11×` smaller than Node/Python/daemon alternatives with zero Node.js, Python, Docker, or local LLM/embedding runtime. `31–50 MiB` SQLite index on 436–598-file repos (`3.5×–7.3×` smaller), `11.0–12.6 MiB` resident CSR snapshot, `74–114 MiB` cold-index peak RSS (`~143–149 MiB` persistent MCP RSS — `14×–27×` less RAM), and a hard `90 MiB` multi-repo LRU pool guardrail.
-- **Fast indexing, sub-millisecond hot queries, `< 5 ms` hooks**: `0.93 s` cold index on a 598-file monorepo (`16.5×` faster than `colbymchenry/codegraph`, `284×` faster than `CodeGraphContext`), `31–66 ms` single-file incremental sync, `5–13 ms` no-op sync; `4.63–36.2 µs` in-process CSR queries (`0.26–0.30 ms` persistent MCP P50, `3.47 ms` P50 MCP cold start) and `0.20–0.24 ms` P50 zero-write readonly hook open.
-- **High-precision 15-language analysis & diff-aware bug catching**: Tree-sitter extraction for 15 languages (Rust, TypeScript/TSX, JavaScript, Python, Go, SQL, Shell, Swift, C, C++, PowerShell, Java, Kotlin, Objective-C, Zig) plus deterministic SQL DDL (8 optional feature combinations, default `lang-all`). `0.8837` raw / `0.9548` `--lang` F1 (`97.94%` recall) on the 35-task 6-language gold benchmark; `100.0%` recall / `0` false positives on the 44-case 4-language Wave 2 cross-file call fixture; automatic `git cat-file --batch` in-memory baselines with `public_api_guard` (`0% -> 100%` recall), `git mv` whole-file rename coverage (`0% -> 100%`), `0` comment-only false positives, and obligation-aware 3-hop `select_minimal_tests` (`0% -> 100%` recall).
+- **Fast indexing & strict latency tiers (apples-to-apples)**: `0.93 s` cold index on a 598-file monorepo vs. `15.31 s` (`colbymchenry/codegraph`), `3.29 s` (`codebase-memory-mcp`), and `263.8 s` (`CodeGraphContext`); `31–66 ms` single-file incremental sync vs. `726–3,532 ms` (`242.4 s` for `CodeGraphContext`); `5–13 ms` no-op sync. Latency is reported strictly by tier: **`4.63–36.2 µs` for in-process resident CSR lookups (not cold CLI processes)**, `0.26–0.30 ms` persistent stdio MCP P50, `9.5–22.0 ms` fresh CLI subprocess P50 (cold-process apples-to-apples), `3.47 ms` MCP cold start P50, and `0.20–0.24 ms` P50 zero-write readonly hook open.
+- **Minimal binary, disk, and RAM footprint (apples-to-apples)**: Single `~30 MiB` Rust binary for all 15 languages (`~10 MiB` for core 6 languages via `t3-rustgraph` feature trimming) vs. `209–336 MB` for Node/Python/daemon alternatives (`7×–11×` smaller, zero Node.js, Python, Docker, or local LLM/embedding runtime). On the same 598-file repo, the SQLite index is `35.4 MB` (`31–50 MiB` across 436–598-file repos) vs. `124.5–256.9 MB` (`3.5×–7.3×` smaller), and peak cold-index RSS is `112.3 MB` (`74–114 MiB` range; resident CSR snapshot `11.0–12.6 MiB`, persistent MCP `~143–149 MiB`) vs. `2,099–3,061 MB` (`14×–27×` less RAM), backed by a hard `90 MiB` multi-repo LRU pool guardrail.
+- **Bounded agent context & format compression (vs. blind full-file / full-diff reading)**: Compresses blind full-file and full-diff reads by `-78%` to `-99.7%` (e.g., `-99.71%` **vs. an agent blindly reading 42 full source files**, not compared against manual `ripgrep`), using graph-ranked bounded packs (`context_pack`, `blast_siblings`, `impact_diff`, `review_brief <= 4 KB`) and compact `format: "markdown"` across 11 of 12 MCP tools (`rustgraph_read_evidence` `-82.0%` / `5.6×`, 8 graph tools combined `-57.43%` / `2.35×`). Single diff-aware `context_pack(include_diff=true)` cuts another `-63.7%` bytes and `-52.4%` P50 latency over 3-tool chains, smoothing token spikes and tool-call bursts.
+- **15-language static analysis, candid self-repo resolution rate & reproducible fixtures**: Tree-sitter extraction for 15 languages (Rust, TypeScript/TSX, JavaScript, Python, Go, SQL, Shell, Swift, C, C++, PowerShell, Java, Kotlin, Objective-C, Zig) plus deterministic SQL DDL (8 optional feature combinations, default `lang-all`). On `RustGraph`'s own 3-crate Rust repository (R12 `91772e6`), static `calls` resolution is **`54.86%`** (`4,082 / 7,441`) with safe Rust/JS/TS/Python/Go stdlib pruning; `0.8837` raw / `0.9548` `--lang` F1 (`97.94%` recall) on the 35-task 6-language gold benchmark. On public in-repo controlled regression fixtures: `100.0%` recall / `0` FP on Wave 2 44-case cross-file calls ([r7_hook_and_resolver_wave2.rs](crates/t3-rustgraph/tests/r7_hook_and_resolver_wave2.rs)), `git cat-file --batch` in-memory baselines with `public_api_guard` (`0% -> 100%`) and `git mv` whole-file renames (`0% -> 100%`) plus `0` comment-only FP ([r11_diff_context_and_api_guard.rs](crates/t3-rustgraph/tests/r11_diff_context_and_api_guard.rs)), safe Node/Python stdlib pruning & Rust workspace alias/enum-variant precision ([r12_stdlib_and_workspace_precision.rs](crates/t3-rustgraph/tests/r12_stdlib_and_workspace_precision.rs)), and obligation-aware 3-hop `select_minimal_tests` (`0% -> 100%` fixture recall).
 - **100% safe Rust & strict Git worktree isolation**: `#![forbid(unsafe_code)]` in `rustgraph-mcp` and `t3-core`; `STRICT` SQLite (`schema_version = 3`, 12 `WITHOUT ROWID` auxiliary tables, `DELETE` journal with zero `-wal`/`-shm` residue, `auto_vacuum = INCREMENTAL`); zero-write readonly VFS (`t3_strict_ro`) with fail-closed WAL header protection; linked worktrees overlay the base scope without cross-worktree leakage.
+
+## Engineering Boundaries: Tree-sitter vs. LSP (What It Solves / What It Deliberately Does Not Guess)
+
+**RustGraph is a static Tree-sitter AST + import/receiver/type-fact heuristic resolver — not a full compiler or Language Server Protocol (LSP) engine (`rust-analyzer`, `tsc`, `gopls`).** Being explicit about this boundary is deliberate:
+
+- **Real-repository static resolution rate first (`54.86%`)**: On `RustGraph`'s own 3-crate Rust codebase (R12 `91772e6` measured), static resolution of `calls` edges is **`54.86%`** (`4,082 / 7,441`). The remaining `~45%` comes from external third-party crates, dynamic dispatch / trait objects, macro expansions, or unannotated closures. **Design principle: RustGraph would rather leave an edge unresolved than guess by bare tail name and fabricate false callers.** In R12 (`91772e6`), safe Node (`node:*` / built-ins) and Python stdlib call-noise pruning also strictly preserves shadowed local bindings, relative imports, and wildcard namespaces, while Rust workspace aliases and enum tuple variants refuse lexical fallback when type/import evidence is absent.
+- **Controlled regression fixtures vs. arbitrary production codebases**: Every `100.0%` recall or `0` false-positive figure in this README is measured on **public, in-repo reproducible controlled regression fixtures**, never a claim of universal `100%` recall or absolute `0` false positives across arbitrary real-world repositories:
+  - Wave 2 4-language 44-case cross-file call fixture: [r7_hook_and_resolver_wave2.rs](crates/t3-rustgraph/tests/r7_hook_and_resolver_wave2.rs)
+  - R11 `git mv` whole-file rename & `public_api_guard` fixture: [r11_diff_context_and_api_guard.rs](crates/t3-rustgraph/tests/r11_diff_context_and_api_guard.rs)
+  - R12 Node/Python stdlib safe pruning & Rust workspace alias/variant precision fixture: [r12_stdlib_and_workspace_precision.rs](crates/t3-rustgraph/tests/r12_stdlib_and_workspace_precision.rs)
+- **Complementary to compilers and LSPs**:
+
+| What RustGraph Solves | What RustGraph Deliberately Does Not Guess (Defer to Compiler / LSP) |
+|---|---|
+| Millisecond cross-language indexing across 15 languages with zero build step or workspace warm-up | Full type inference across third-party crates, external packages, or complex generic/trait solver bounds |
+| Strict Git linked-worktree overlay isolation & `< 5 ms` zero-write readonly hooks | Procedural/declarative macro expansion and compile-time code generation |
+| Import, re-export, alias, and receiver-guided call/impact graphs, bounded agent context packs, diff-aware `review_brief <= 4 KB`, and targeted test hints | Dynamic dispatch / runtime reflection targets, bare tail-name guessing across unrelated modules, or replacing `cargo check` / `tsc` / `go vet` / LSP for compile-time correctness |
+
+Use RustGraph for fast cross-language/worktree structural graphs, dependency impact, and bounded context; always rely on `cargo check` / `tsc` / `go vet` / your LSP as the authoritative compiler and type checker.
 
 ## End-to-End Project Lifecycle Impact
 
@@ -26,10 +45,10 @@ Real-world AI coding is not a single symbol search — it is a continuous 5-stag
 ```mermaid
 flowchart LR
     RG["Local rustgraph Binary (Zero Network · Zero Telemetry)"]
-    S1["1. Explore · skeleton & context_pack (-99.71%)"]
-    S2["2. Extract · context_pack_v3 & read_evidence (-82.0%)"]
-    S3["3. Code · blast_siblings & cross-file calls (100%)"]
-    S4["4. Test & Build · select_minimal_tests (0% → 100%)"]
+    S1["1. Explore · skeleton & context_pack (-99.71% vs. 42 files)"]
+    S2["2. Extract · context_pack_v3 & read_evidence (-82.0% vs. JSON)"]
+    S3["3. Code · blast_siblings & cross-file calls (44-case fixture 100%)"]
+    S4["4. Test & Build · select_minimal_tests (R11 fixture 0% → 100%)"]
     S5["5. Review & Ship · review_brief ≤ 4 KB & API guard"]
     RG --> S1
     S1 --> S2
@@ -45,19 +64,19 @@ On medium-to-large repositories, an AI coding agent without a structural code gr
 
 RustGraph addresses this **engineering root cause** cleanly on your own machine — **100% local, zero network, zero telemetry**:
 
-- Compresses blind full-file and full-diff reading by **`-78%` to `-99.7%`**, keeping each turn inside tight, graph-ranked byte budgets.
+- Compresses blind full-file and full-diff reading by **`-78%` to `-99.7%`** (e.g., `-99.71%` relative to an agent blindly reading 42 full source files, not relative to manual `ripgrep`), keeping each turn inside tight, graph-ranked byte budgets.
 - Collapses 3+ chained graph/diff tool calls into a single diff-aware `context_pack(include_diff=true)` (**`-63.7%`** fewer bytes and **`-52.4%`** lower P50 latency vs. a 3-tool chain).
 - Flattens token spikes and tool-call storms at the source so intensive AI coding workflows stay sustainably inside healthy, low-consumption, low-risk quota bands.
 
 ### 5-Stage Project Lifecycle Comparison (Measured)
 
-| Stage | RustGraph Primitives | Measured Improvement Across Real Workflows |
+| Stage | RustGraph Primitives | Measured Improvement Across Real Workflows & Public Fixtures |
 |---|---|---|
-| **1. Explore** | `skeleton` + `context_pack` | Core feature localization on a 553-file repo drops from **`2,051K → 6.0K` chars** (**`-99.71%`**, saving `~511k–584k` tokens/call); repo architecture onboarding drops **`-96.80%`**; 6-language 35-task gold benchmark F1 reaches **`0.9548`** (`--lang`, **`97.94%`** recall; raw **`0.8837`**); bundle/minified noise **`100%`** cleared. |
+| **1. Explore** | `skeleton` + `context_pack` | Core feature localization on a 553-file repo drops from **`2,051K → 6.0K` chars** (**`-99.71%`** vs. an agent blindly reading 42 full source files, not manual `ripgrep`, saving `~511k–584k` tokens/call); repo architecture onboarding drops **`-96.80%`**; 6-language 35-task gold benchmark F1 reaches **`0.9548`** (`--lang`, **`97.94%`** recall; raw **`0.8837`**); bundle/minified noise **`100%`** cleared. |
 | **2. Extract** | `context_pack_v3` + `read_evidence` | `context_pack_v3` cuts another **`-78.2%` to `-83.1%`** vs. v2/JSON; `read_evidence` compact Markdown saves **`-82.0%` (`5.6×`)** while `read_evidence_fair` boosts multi-file slice coverage **`9×`**; 8 graph tools in Markdown save **`-57.43%` (`2.35×`)** combined; single diff-aware `context_pack(include_diff=true)` cuts **`-63.7%`** bytes and **`-52.4%`** P50 latency vs. a 3-tool chain. |
-| **3. Code** | `blast_siblings` + cross-file call & rename graph | Pre-edit blast radius & isomorphic sibling discovery saves **`-98.36%`** chars; Wave 2 4-language 44-case cross-file call recall rises **`54.5% → 100.0%`** (false positives **`6 → 0`**); `git mv` multi-line module renames (pure move + header-edited move) reach **`0% → 100%`** whole-file recall so callers and sibling functions are found before editing. |
-| **4. Test & Build** | `select_minimal_tests` + R11 diff obligations | Combines 3-hop reverse call traversal + test import affinity + R11 real diff `impact_between` obligations (deleted callers, renamed importers, cross-language `routes.ts -> client.ts -> client.test.ts` contract consumers), lifting obligation coverage and targeted test recall from **`0% → 100%`**. Running hit tests during edits catches broken links and build regressions early before full-suite sign-off — continuously verified on RustGraph's zero-trust CI (**`456/456`** nextest, **`461/461`** across 3 consecutive runs with `0` flake, `clippy -D warnings`, `cargo deny`, and all 3 GitHub Actions CI jobs on `ubuntu-latest`, `macos-latest`, and `cargo-deny` green). |
-| **5. Review & Ship** | `review_brief` + `public_api_guard` + readonly hook | Hard-capped **`<= 4 KB`** (`-82.4%` / `5.7×`); single-process `git cat-file --batch` in-memory baseline delivers **`100%`** recall on 3 high-frequency escaped-bug classes + `base_files` `public_api_guard` public API breakage recall **`0% → 100%`** (even with `0` internal callers) + **`0%`** pre-existing noise leakage + **`0`** false positives on comment-only edits; strict Git linked-worktree overlay isolation + **`0.20–0.24 ms`** zero-write readonly hook. |
+| **3. Code** | `blast_siblings` + cross-file call & rename graph | Pre-edit blast radius & isomorphic sibling discovery saves **`-98.36%`** chars (vs. blindly reading 15 full files); on RustGraph's own 3-crate Rust repo, static `calls` resolution is **`54.86%`** (`4,082 / 7,441`, R12 `91772e6`) because unresolved external/dynamic/macro edges are never guessed. On public controlled regression fixtures, Wave 2 4-language 44-case cross-file call recall rises **`54.5% → 100.0%`** (FP **`6 → 0`**, [r7_hook_and_resolver_wave2.rs](crates/t3-rustgraph/tests/r7_hook_and_resolver_wave2.rs)), `git mv` multi-line module renames reach **`0% → 100%`** ([r11_diff_context_and_api_guard.rs](crates/t3-rustgraph/tests/r11_diff_context_and_api_guard.rs)), and R12 verifies safe Node/Python stdlib pruning plus Rust alias/variant precision ([r12_stdlib_and_workspace_precision.rs](crates/t3-rustgraph/tests/r12_stdlib_and_workspace_precision.rs)). |
+| **4. Test & Build** | `select_minimal_tests` + R11 diff obligations | Combines 3-hop reverse call traversal + test import affinity + R11 real diff `impact_between` obligations (deleted callers, renamed importers, cross-language `routes.ts -> client.ts -> client.test.ts` contract consumers), lifting controlled R11 diff-obligation fixture coverage and targeted test recall from **`0% → 100%`**. Running hit tests during edits catches broken links and build regressions early before full-suite sign-off — continuously verified on RustGraph's zero-trust CI (**`456/456`** nextest, **`461/461`** across 3 consecutive runs with `0` flake, `clippy -D warnings`, `cargo deny`, and all 3 GitHub Actions CI jobs on `ubuntu-latest`, `macos-latest`, and `cargo-deny` green). |
+| **5. Review & Ship** | `review_brief` + `public_api_guard` + readonly hook | Hard-capped **`<= 4 KB`** (`-82.4%` / `5.7×` vs. uncapped brief); single-process `git cat-file --batch` in-memory baseline delivers **`100%`** recall on 3 escaped-bug regression fixture classes + `base_files` `public_api_guard` breaking-export fixture recall **`0% → 100%`** (even with `0` internal callers) + **`0%`** pre-existing noise leakage + **`0`** false positives on comment-only edits ([r11_diff_context_and_api_guard.rs](crates/t3-rustgraph/tests/r11_diff_context_and_api_guard.rs)); strict Git linked-worktree overlay isolation + **`0.20–0.24 ms`** zero-write readonly hook. |
 
 ## Install and build
 
@@ -87,6 +106,20 @@ rustgraph --root /path/to/repo search handle_request --limit 10 --format markdow
 ```
 
 Data directory resolution, in order: `--data-dir` flag, then `RUSTGRAPH_DATA_DIR` env var, then `$XDG_CACHE_HOME/rustgraph`, then `$HOME/.cache/rustgraph`. Start the MCP server with `rustgraph mcp --root /path/to/repo` (add `--readonly` to serve queries without triggering sync).
+
+## Try It on Your Own Repo in 10 Seconds
+
+Don't take README benchmarks on faith — run these 3 commands on any repository you own to verify real wall-clock indexing speed, on-disk SQLite size, symbol/edge counts, and diff-aware output in under 10 seconds:
+
+```bash
+time rustgraph --root /path/to/your-repo index
+rustgraph --root /path/to/your-repo status
+rustgraph --root /path/to/your-repo review-brief --base HEAD --format markdown
+```
+
+- **`index`**: measures real cold-index wall time on your own files.
+- **`status`**: prints exact `fileCount`, `symbolCount`, `edgeCount`, language breakdown, and `dbPath` (inspect actual on-disk SQLite size directly with `ls -lh` on `dbPath`).
+- **`review-brief --base HEAD`**: produces a live `<= 4 KB` diff-aware review brief for your current working-tree edits (or pass `--base main` for branch diffs).
 
 ## MCP client configuration
 
@@ -254,28 +287,29 @@ rustgraph --root /path/to/repo mcp --readonly
 
 ## Measured Impact, Benchmarks & Footprint
 
-All measurements below come from Release builds on Apple Silicon (macOS) in isolated temporary directories, recorded in [docs/BENCHMARK_VS_CODEGRAPH.md](docs/BENCHMARK_VS_CODEGRAPH.md) and [CHANGELOG.md](CHANGELOG.md). Latency tiers (in-process CSR, persistent MCP stdio, and fresh CLI subprocess) are reported separately so comparisons stay apples-to-apples.
+All measurements below come from Release builds on Apple Silicon (macOS) in isolated temporary directories, recorded in [docs/BENCHMARK_VS_CODEGRAPH.md](docs/BENCHMARK_VS_CODEGRAPH.md) and [CHANGELOG.md](CHANGELOG.md). Strictly apples-to-apples same-repo benchmarks come first, and latency tiers (in-process resident CSR, persistent MCP stdio, and fresh CLI subprocess) are reported separately so cold-process wall time is never mixed with in-process microseconds.
 
-### 1. Token & Context Savings (vs. Blind File / Diff Reading)
+### 1. Head-to-Head vs. Mainstream CodeGraph Tools (Apples-to-Apples)
 
-Measured on a real **553-file multi-language monorepo** (~13.9k symbols / ~89.9k edges) comparing exact on-disk character counts of full files / full diffs against RustGraph's bounded responses (token savings estimated at `3.5–4.0` chars/token):
+Measured on the same **598-file multi-language monorepo** snapshot (521 indexed source files / ~12.5k symbols / ~78.7k edges) and the **35-task 6-language gold benchmark** in isolated directories on Apple Silicon (macOS). Strictly apples-to-apples indexing, disk, RSS, and distribution metrics are listed first:
 
-| Workflow Scenario | Traditional Full-File / Diff Baseline | RustGraph Bounded Output | Reduction | Est. Tokens Saved / Call |
+| Metric | **RustGraph** | `colbymchenry/codegraph 1.6.7` | `codebase-memory-mcp 0.13.0` | `CodeGraphContext 0.6.16` |
 |---|---:|---:|---:|---:|
-| Core feature localization (`context_pack` vs. 42 files) | 2,051,520 chars | **6,046 chars** | **-99.71%** | **~511k–584k** |
-| Pre-edit blast radius & siblings (`blast_siblings` vs. 15 files) | 477,208 chars | **7,829 chars** | **-98.36%** | **~117k–134k** |
-| Large 47-file PR impact (`impact_diff` vs. diff + 47 files) | 5,418,714 chars | **41,798 chars** | **-99.23%** | **~1.34M–1.54M** |
-| Repo architecture onboarding (`architecture_slice`) | 184,256 chars | **5,900 chars** | **-96.80%** | **~45k–51k** |
+| **Cold index time** | **`0.93 s`** (`16.5×` / `3.5×` / `284×` faster) | `15.31 s` | `3.29 s` | `263.8 s` |
+| **Single-file incremental** | **`31–66 ms`**¹ | `726 ms` | `3,532 ms` | `242.4 s` |
+| **No-op sync** | **`5–13 ms`** (report / wall) | `371 ms` | `701 ms` | `235.1 s` |
+| **Index size on disk** | **`35.4 MB`** | `124.5 MB` (`3.5×`) | `208.5 MB` (`5.9×`) | `256.9 MB` (`7.3×`) |
+| **Peak OS RSS** | **`112.3 MB`** (resident CSR `11.0 MiB`; persistent MCP `~143–149 MiB`) | `2,099 MB` | `5.8 MB`³ | `3,061 MB` |
+| **Distribution size** | **`~30 MiB`** (15 langs) / **`~10 MiB`** (6 langs) | `297.9 MB` | `336.3 MB` | `209.3 MB` |
+| **`search` P50** (in-process CSR / MCP / cold CLI)² | **`4.63 µs`** (in-process CSR, not cold CLI) / `0.30 ms` / **`9.5 ms`** (cold CLI) | `141 ms` | `710 ms` | `615 ms` |
+| **`callers` P50** (in-process CSR / MCP / cold CLI)² | **`23.7 µs` / `0.26 ms` / `18.9 ms`** | `147 ms` | `1,415 ms` | `614 ms` |
+| **`impact` P50** (in-process CSR / MCP / cold CLI)² | **`36.2 µs` / `0.27 ms` / `22.0 ms`** | `155 ms` | `703 ms` | `1,843 ms` |
+| **Hook RO open / MCP cold start** | **`0.20–0.24 ms`** RO (zero writes) / **`3.47 ms`** MCP P50 | — | — | — |
+| **35-task 6-lang gold F1** | **`0.8837`** raw / **`0.9548`** (`--lang`, `97.94%` R) | `0.5281` | `0.4904` | `0.2987` |
 
-On a smaller **29-file Rust repo** (~890 symbols / ~6.5k edges), the same primitives reduce context by **`-99.42%`** (`context_pack`), **`-99.18%`** (`blast_siblings`), **`-91.53%`** (`impact_diff`), and **`-42.98%`** (`architecture_slice`).
-
-**Protocol & format compression (over JSON / multi-call baselines):**
-
-- `review_brief`: hard-capped at **`<= 4 KB`**, cutting prompt tokens by **`-82.4%` (`5.7×`)** while speeding up hot runs by `-54.2%` (`2.19×`) via single-invocation Git diff.
-- `context_pack_v3`: signal ranking + zero-allocation `ByteCounter` tight budget fitting cuts prompt tokens by **`-78.2%` to `-83.1%`** (vs. uncompressed v2 / JSON) and lowers P50 latency by `-20.9%`.
-- Single diff-aware `context_pack(include_diff=true)`: cuts bytes by **`-63.7%`** and P50 latency by **`-52.4%`** compared with chaining 3 separate graph/diff calls.
-- Compact `format: "markdown"` across **11/12 MCP & CLI tools**: `rustgraph_read_evidence` shrinks bytes by **`-82.0%` (`5.6×`)**; the 8 graph tools combined shrink bytes by **`-57.43%` (`2.35×`)**.
-- `read_evidence_fair`: fair multi-file slicing increases slice coverage by **`9×`** within the same byte budget.
+1. `31.1 ms` on a local function-body edit; `58 ms` report / `66.0 ms` wall in the 15-language Phase 1.6 run (`69.9 ms` for adding a new isolated function). On the 400-file fixture, R9 also cut cold index time by `-11.0%` and CSR build time by `-12.2%`.
+2. Three latency tiers are listed separately without mixing: **in-process CSR** = resident CSR table lookup P50 inside an already-loaded process on the 598-file snapshot (**not** cold CLI process startup; `callees` depth 2 is `0.79 µs`; standalone `rustgraph-mcp` hot CSR queries run in `0.07–0.23 ms`, `7.1%–21.1%` faster with flat arena + `u32` CSR); **MCP** = persistent stdio MCP end-to-end P50 on the 553-file multi-language monorepo; **cold CLI** = fresh OS subprocess wall-time P50 on the 598-file snapshot (same cold-process invocation model as the external CLI tools).
+3. `codebase-memory-mcp` uses a background daemon; `/usr/bin/time -l` measures only the CLI launcher process and excludes the daemon's RSS.
 
 ### 2. Disk Space, RAM & Binary Footprint
 
@@ -286,8 +320,8 @@ On a smaller **29-file Rust repo** (~890 symbols / ~6.5k edges), the same primit
 | **Disk index (`graph.sqlite`, ~30-file repo)** | **`1.5–3.5 MiB`** (`1.47–3.47 MiB`) | Measured on 29–33 file repos (423–892 symbols / 3.5k–6.5k edges) |
 | **Disk index (`graph.sqlite`, 436–598 files)** | **`31–50 MiB`** (`~63 KB/file`, `~2.95 KB/symbol`) | 598-file repo: **`35.4 MB`** vs. `colbym` `124.5 MB` (**`3.5×`**), `codebase-memory-mcp` `208.5 MB` (**`5.9×`**), `CodeGraphContext` `256.9 MB` (**`7.3×`**); `DELETE` journal leaves **zero `-wal`/`-shm` files** |
 | **Resident CSR RAM (`managed_bytes`)** | **`11.0–12.6 MiB`** (550–598-file repos) | Pure-safe flat string arena (`Intern`) + `u32` indexes (`-5.0%` vs. boxed strings); `12%–14%` of the `90 MiB` budget |
-| **Multi-repo LRU memory guardrail** | **`77.9 MiB <= 90 MiB`** cap | 3 × 1,000-file repos (3,000 files / 180,000 symbols total) auto-evicted under the default `90 MiB` pool; resident `search` P95 stays `1.46 µs` |
-| **Whole-process peak OS RSS** | **`74–114 MiB`** cold index · **`~143–149 MiB`** persistent MCP | **`14×–19×` less RAM** than `colbym` (`2,099 MB`), **`21×–27×` less** than `CodeGraphContext` (`3,061 MB`) |
+| **Multi-repo LRU memory guardrail** | **`77.9 MiB <= 90 MiB`** cap | 3 × 1,000-file repos (3,000 files / 180,000 symbols total) auto-evicted under the default `90 MiB` pool; resident `search` P95 stays `1.46 µs` (in-process CSR) |
+| **Whole-process peak OS RSS** | **`74–114 MiB`** cold index (`112.3 MB` on 598-file repo) · **`~143–149 MiB`** persistent MCP | **`14×–19×` less RAM** than `colbym` (`2,099 MB`), **`21×–27×` less** than `CodeGraphContext` (`3,061 MB`) |
 
 **On-disk storage slimming mechanisms (`schema_version = 3`):**
 
@@ -295,36 +329,36 @@ On a smaller **29-file Rust repo** (~890 symbols / ~6.5k edges), the same primit
 - `PRAGMA auto_vacuum = INCREMENTAL` + `prune` reclaims **`-34.7%`** of database size after cleanup.
 - Compact worktree slots (`cg_worktrees`: `w1`, `w2`, …) + external-content FTS5 (`content='cg_symbols'`) + contentless-delete FTS5 (`content='', contentless_delete=1`) avoid duplicating symbol text across scopes.
 - 12 auxiliary `STRICT` tables clustered with `WITHOUT ROWID` + partial `idx_cg_symbols_body_hash` (`WHERE body_hash <> ''`) cut DB size by **`-6.9%` to `-8.0%`** (and `Impact` P95 by `-20%`).
-- Safe multi-language stdlib noise pruning cuts multi-language fixture total edges by **`-59.21%`** and DB size by **`-13.76%`**, while lifting self-repo `calls` resolution rate from `47.51% -> 54.67%` with `0` regressions on resolved edges.
+- Safe multi-language stdlib noise pruning: R8 (Rust / Python / Go) cut multi-language fixture total edges by **`-59.21%`** and DB size by **`-13.76%`**, lifting self-repo `calls` resolution from `47.51% -> 54.67%`; R12 (`91772e6`) extended safe evidence-based pruning to JS/TS Node (`node:*` / built-ins) and Python stdlib imports plus Rust workspace type-alias and enum-variant resolution, lifting `RustGraph` self-repo `calls` resolution to **`54.86%`** (`4,082 / 7,441`) with `0` regressions on resolved edges ([r12_stdlib_and_workspace_precision.rs](crates/t3-rustgraph/tests/r12_stdlib_and_workspace_precision.rs)).
 
-### 3. Head-to-Head vs. Mainstream CodeGraph Tools
+### 3. Token & Context Savings (vs. Blind Full-File / Full-Diff Reading)
 
-Measured on the same **598-file multi-language monorepo** snapshot (521 indexed source files / ~12.5k symbols / ~78.7k edges) and the **35-task 6-language gold benchmark** in isolated directories on Apple Silicon (macOS):
+Measured on a real **553-file multi-language monorepo** (~13.9k symbols / ~89.9k edges) comparing exact on-disk character counts when an agent blindly reads full files or full diffs against RustGraph's bounded responses (token savings estimated at `3.5–4.0` chars/token). **Baseline note:** percentages such as `-99.71%` are relative to **an agent blindly reading 42 full source files** — not relative to manual `ripgrep`.
 
-| Metric | **RustGraph** | `colbymchenry/codegraph 1.6.7` | `codebase-memory-mcp 0.13.0` | `CodeGraphContext 0.6.16` |
+| Workflow Scenario | Agent Blind Full-File / Diff Baseline | RustGraph Bounded Output | Reduction (vs. Blind Read) | Est. Tokens Saved / Call |
 |---|---:|---:|---:|---:|
-| **Cold index time** | **`0.93 s`** (`16.5×` / `3.5×` / `284×` faster) | `15.31 s` | `3.29 s` | `263.8 s` |
-| **Single-file incremental** | **`31–66 ms`**¹ | `726 ms` | `3,532 ms` | `242.4 s` |
-| **No-op sync** | **`5–13 ms`** (report / wall) | `371 ms` | `701 ms` | `235.1 s` |
-| **`search` P50** (CSR / MCP / CLI)² | **`4.63 µs` / `0.30 ms` / `9.5 ms`** | `141 ms` | `710 ms` | `615 ms` |
-| **`callers` P50** (CSR / MCP / CLI)² | **`23.7 µs` / `0.26 ms` / `18.9 ms`** | `147 ms` | `1,415 ms` | `614 ms` |
-| **`impact` P50** (CSR / MCP / CLI)² | **`36.2 µs` / `0.27 ms` / `22.0 ms`** | `155 ms` | `703 ms` | `1,843 ms` |
-| **Hook RO open / MCP cold start** | **`0.20–0.24 ms`** RO (zero writes) / **`3.47 ms`** MCP P50 | — | — | — |
-| **Index size on disk** | **`35.4 MB`** | `124.5 MB` (`3.5×`) | `208.5 MB` (`5.9×`) | `256.9 MB` (`7.3×`) |
-| **Peak OS RSS** | **`112.3 MB`** (CSR `11.0 MiB`; persistent MCP `~143–149 MiB`) | `2,099 MB` | `5.8 MB`³ | `3,061 MB` |
-| **Distribution size** | **`~30 MiB`** (15 langs) / **`~10 MiB`** (6 langs) | `297.9 MB` | `336.3 MB` | `209.3 MB` |
-| **35-task 6-lang gold F1** | **`0.8837`** raw / **`0.9548`** (`--lang`, `97.94%` R) | `0.5281` | `0.4904` | `0.2987` |
+| Core feature localization (`context_pack` vs. blindly reading 42 full files) | 2,051,520 chars | **6,046 chars** | **-99.71%** | **~511k–584k** |
+| Pre-edit blast radius & siblings (`blast_siblings` vs. blindly reading 15 full files) | 477,208 chars | **7,829 chars** | **-98.36%** | **~117k–134k** |
+| Large 47-file PR impact (`impact_diff` vs. full diff + 47 full files) | 5,418,714 chars | **41,798 chars** | **-99.23%** | **~1.34M–1.54M** |
+| Repo architecture onboarding (`architecture_slice` vs. full module files) | 184,256 chars | **5,900 chars** | **-96.80%** | **~45k–51k** |
 
-1. `31.1 ms` on a local function-body edit; `58 ms` report / `66.0 ms` wall in the 15-language Phase 1.6 run (`69.9 ms` for adding a new isolated function). On the 400-file fixture, R9 also cut cold index time by `-11.0%` and CSR build time by `-12.2%`.
-2. Three latency tiers are listed separately without mixing: **CSR** = in-process resident CSR P50 on the 598-file snapshot (`callees` depth 2 is `0.79 µs`; standalone `rustgraph-mcp` hot CSR queries run in `0.07–0.23 ms`, `7.1%–21.1%` faster with flat arena + `u32` CSR); **MCP** = persistent stdio MCP end-to-end P50 on the 553-file multi-language monorepo; **CLI** = fresh OS subprocess wall-time P50 on the 598-file snapshot (same cold-process invocation model as the external tools).
-3. `codebase-memory-mcp` uses a background daemon; `/usr/bin/time -l` measures only the CLI launcher process and excludes the daemon's RSS.
+On a smaller **29-file Rust repo** (~890 symbols / ~6.5k edges), the same primitives reduce blind full-file / full-diff context by **`-99.42%`** (`context_pack`), **`-99.18%`** (`blast_siblings`), **`-91.53%`** (`impact_diff`), and **`-42.98%`** (`architecture_slice`).
 
-### 4. Accuracy, Bug-Catching & Worktree Safety
+**Protocol & format compression (over JSON / multi-call baselines):**
 
+- `review_brief`: hard-capped at **`<= 4 KB`**, cutting prompt tokens by **`-82.4%` (`5.7×`)** while speeding up hot runs by `-54.2%` (`2.19×`) via single-invocation Git diff.
+- `context_pack_v3`: signal ranking + zero-allocation `ByteCounter` tight budget fitting cuts prompt tokens by **`-78.2%` to `-83.1%`** (vs. uncompressed v2 / JSON) and lowers P50 latency by `-20.9%`.
+- Single diff-aware `context_pack(include_diff=true)`: cuts bytes by **`-63.7%`** and P50 latency by **`-52.4%`** compared with chaining 3 separate graph/diff calls.
+- Compact `format: "markdown"` across **11/12 MCP & CLI tools**: `rustgraph_read_evidence` shrinks bytes by **`-82.0%` (`5.6×`)**; the 8 graph tools combined shrink bytes by **`-57.43%` (`2.35×`)**.
+- `read_evidence_fair`: fair multi-file slicing increases slice coverage by **`9×`** within the same byte budget.
+
+### 4. Accuracy, Controlled Regression Fixtures & Worktree Safety
+
+- **Real-repo static `calls` resolution & R12 safe stdlib pruning**: On `RustGraph`'s own 3-crate Rust codebase (R12 `91772e6`), static `calls` resolution is **`54.86%`** (`4,082 / 7,441`), with the remaining `~45%` intentionally left unresolved (external crates, trait objects/dynamic dispatch, macros, unannotated closures) rather than guessed by tail name. R12's reproducible fixture ([r12_stdlib_and_workspace_precision.rs](crates/t3-rustgraph/tests/r12_stdlib_and_workspace_precision.rs)) verifies evidence-backed Node (`node:*`/built-ins) and Python stdlib call-noise pruning (preserving locally shadowed bindings, relative imports, and wildcard namespaces) alongside Rust workspace type-alias and enum-variant payload resolution with zero lexical fallback.
 - **35-task 6-language gold benchmark (Go / TS / SQL / JS / Rust / Python)**: **`F1 = 0.8837`** raw (`29/35` perfect) and **`F1 = 0.9548`** with `--lang` (`97.94%` recall, **`30/35` perfect**, common 32 non-SQL tasks **`0.9655`**) — **`+35.6` to `+58.5` percentage points** ahead of `colbymchenry/codegraph` (`0.5281`), `codebase-memory-mcp` (`0.4904`), and `CodeGraphContext` (`0.2987`).
-- **Wave 2 4-language cross-file call resolution & `git mv` rename coverage**: On the 44-case high-difficulty Rust / TypeScript / Python / Go fixture (arbitrary workspaces, `pub use` re-exports, `#[path]`, `await`/`Promise<T>`, `tsconfig` paths, typed/union Python annotations, Go multi-value `:=` & same-package cross-file calls with cross-package isolation), recall rose from **`54.5% -> 100.0%`** and false positives dropped from **`6 -> 0`**. Multi-line `git mv` module renames (pure moves and header-edited moves) achieve **`0% -> 100%`** whole-file symbol & old-import recall.
-- **Diff-aware `review_brief` & `public_api_guard`**: Automatically loads in-memory baselines via single-process `git cat-file --batch` (up to 64 files, graceful non-git/unborn fallback) for true `SignatureChanged` / `Deleted` / `Renamed` detection, residual caller/contract-consumer recall, and `base_files`-mode `public_api_guard` (**`0% -> 100%`** recall on breaking export deletions/signature changes even with `0` internal callers) — **`100%` recall** on 3 high-frequency escaped-bug classes, **`0` false positives** on comment/whitespace-only edits, and **`0%` leakage** of pre-existing noise.
-- **Obligation-aware minimal test selection (`select_minimal_tests`)**: Combines 3-hop reverse call traversal (`direct_call > transitive_call > profile_coverage > test_import > module_or_stem`), test-file import affinity, and R11 real diff `impact_between` obligations (deleted callers, renamed importers, cross-language `routes.ts -> client.ts -> client.test.ts` contract consumers) to lift obligation coverage and targeted test recall from **`0% -> 100%`**.
+- **Controlled fixture — Wave 2 4-language cross-file calls & `git mv` renames**: On the public 44-case high-difficulty Rust / TypeScript / Python / Go regression fixture ([r7_hook_and_resolver_wave2.rs](crates/t3-rustgraph/tests/r7_hook_and_resolver_wave2.rs): arbitrary workspaces, `pub use` re-exports, `#[path]`, `await`/`Promise<T>`, `tsconfig` paths, typed/union Python annotations, Go multi-value `:=` & same-package cross-file calls with cross-package isolation), recall rose from **`54.5% -> 100.0%`** and false positives dropped from **`6 -> 0`**. On the public R11 rename fixture ([r11_diff_context_and_api_guard.rs](crates/t3-rustgraph/tests/r11_diff_context_and_api_guard.rs)), multi-line `git mv` module renames (pure moves and header-edited moves) achieve **`0% -> 100%`** whole-file symbol & old-import recall.
+- **Controlled fixture — diff-aware `review_brief` & `public_api_guard`**: Automatically loads in-memory baselines via single-process `git cat-file --batch` (up to 64 files, graceful non-git/unborn fallback) for `SignatureChanged` / `Deleted` / `Renamed` detection, residual caller/contract-consumer recall, and `base_files`-mode `public_api_guard` — achieving **`0% -> 100%`** recall on breaking export deletions/signature changes even with `0` internal callers, **`100%`** recall on 3 escaped-bug fixture classes, **`0`** false positives on comment/whitespace-only edits, and **`0%`** pre-existing noise leakage on the public regression suite ([r11_diff_context_and_api_guard.rs](crates/t3-rustgraph/tests/r11_diff_context_and_api_guard.rs)).
+- **Controlled fixture — obligation-aware minimal test selection (`select_minimal_tests`)**: Combines 3-hop reverse call traversal (`direct_call > transitive_call > profile_coverage > test_import > module_or_stem`), test-file import affinity, and R11 real diff `impact_between` obligations (deleted callers, renamed importers, cross-language `routes.ts -> client.ts -> client.test.ts` contract consumers) to lift controlled diff-obligation fixture coverage and targeted test recall from **`0% -> 100%`**.
 - **Strict Git worktree isolation & zero-write safety**: Linked worktrees overlay the base scope via compact slots (`cg_worktrees`) with strict per-worktree deletion tombstones and zero cross-worktree/cross-project leakage; readonly hooks use `t3_strict_ro` (real SQLite `SHARED` locks, never `immutable=1`), macOS single-syscall `O_NOFOLLOW_ANY`, and a fail-closed 20-byte WAL header guard (`0.205 ms` P50 / `0.389 ms` P95 for `open_readonly_offline + project_skeleton`, well under the `< 5 ms` budget).
 - **Honest scope boundary (structural vs. conceptual queries)**: Lexical/structural FTS5 achieves `100%` file-level Hit@5 on symbol/identifier queries, while purely conceptual cross-language queries are outside pure FTS5 by design; optional semantic-vector architecture remains strictly opt-in and off by default (see [docs/VECTOR_HYBRID_ANALYSIS.md](docs/VECTOR_HYBRID_ANALYSIS.md)).
 
