@@ -383,7 +383,7 @@ fn windows_and_fairness() -> Result {
     .remove(0);
     let prev = BTreeMap::from([(a.id.clone(), a.stamp.clone())]);
     let mut stale = b.clone();
-    stale.file_sha.clear();
+    stale.file_sha = "wrong-hash".into();
     let mut missing = b.clone();
     missing.rel_path = "../helper.rs".into();
     let mut link = b.clone();

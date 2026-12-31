@@ -4,7 +4,6 @@ use crate::census::crate_bucket_for_path;
 use crate::{AnchorProbe, CoChangeHit};
 use rusqlite::OptionalExtension;
 use std::cmp::Reverse;
-use std::fmt::Write;
 
 fn default_review_brief_bytes() -> usize {
     4096
@@ -219,8 +218,8 @@ fn obligation_key(o: &ReviewObligationHit) -> (u8, u8, bool, &str, u32, &Option<
         match o.kind {
             ContractConsumerUpdate => 0,
             ImplementorUpdate => 1,
-            MemoryAnchorReview => 2,
-            CallerUpdate => 3,
+            MemoryAnchorReview => 3,
+            CallerUpdate => 2,
         },
         is_test_rel_path(&o.target_path),
         &o.target_path,
@@ -229,10 +228,71 @@ fn obligation_key(o: &ReviewObligationHit) -> (u8, u8, bool, &str, u32, &Option<
         &o.source_symbol,
     )
 }
-fn caller_key(c: &ReviewCallerHit) -> (bool, u32, u8, &str, u32, &str, &str, &str) {
+// Keep the highest-priority witness for each consumer. A generated owner
+// can span several lines, and a single line can mention many contract keys.
+fn compact_consumers(rows: &mut Vec<ReviewObligationHit>) {
+    rows.sort_by(|a, b| obligation_key(a).cmp(&obligation_key(b)));
+    let mut owners = HashMap::new();
+    let mut locations = HashMap::new();
+    let mut groups = BTreeMap::new();
+    for (i, o) in rows.iter().enumerate() {
+        if o.kind != ObligationKind::ContractConsumerUpdate {
+            continue;
+        }
+        let path = o.target_path.as_str();
+        let owner = o
+            .target_symbol
+            .as_deref()
+            .filter(|s| !s.is_empty())
+            .or(o.contract_key.as_deref());
+        let index = owner
+            .and_then(|name| owners.get(&(path, name)).copied())
+            .or_else(|| locations.get(&(path, o.line)).copied())
+            .unwrap_or(i);
+        if let Some(name) = owner {
+            owners.insert((path, name), index);
+        }
+        if o.line > 0 {
+            locations.insert((path, o.line), index);
+        }
+        let (count, keys) = groups.entry(index).or_insert_with(|| (0, BTreeSet::new()));
+        *count += 1;
+        if let Some(key) = &o.contract_key {
+            keys.insert(key.clone());
+        }
+    }
+    let mut i = 0;
+    rows.retain_mut(|o| {
+        let index = i;
+        i += 1;
+        if o.kind != ObligationKind::ContractConsumerUpdate {
+            return true;
+        }
+        let Some((count, mut keys)) = groups.remove(&index) else {
+            return false;
+        };
+        if count > 1 {
+            if let Some(key) = &o.contract_key {
+                keys.remove(key);
+            }
+            let mut summary = format!("(×{count} refs)");
+            for key in keys {
+                if summary.len() + key.len() + 2 > 256 {
+                    summary.push_str(" …");
+                    break;
+                }
+                summary.push_str(", ");
+                summary.push_str(&key);
+            }
+            o.reason = format!("{summary} {}", o.reason);
+        }
+        true
+    });
+}
+fn caller_key(c: &ReviewCallerHit) -> (u32, bool, u8, &str, u32, &str, &str, &str) {
     (
-        is_test_rel_path(&c.rel_path),
         c.depth,
+        is_test_rel_path(&c.rel_path),
         match c.edge_kind.as_str() {
             "calls" | "call" => 0,
             "implements" | "extends" => 1,
@@ -342,7 +402,7 @@ pub fn review_brief(
             reason: o.reason,
         })
         .collect();
-    obs.sort_by(|a, b| obligation_key(a).cmp(&obligation_key(b)));
+    compact_consumers(&mut obs);
     let changed_symbols: Vec<_> = report
         .changed_symbols
         .into_iter()
@@ -944,12 +1004,25 @@ fn siblings(
     Ok(hits.into_iter().map(|(_, h)| h).collect())
 }
 
+fn breaking(c: &ReviewChangedSymbol) -> bool {
+    c.is_exported
+        && matches!(
+            c.change_type,
+            SymbolChangeKind::Deleted
+                | SymbolChangeKind::Renamed
+                | SymbolChangeKind::SignatureChanged
+        )
+}
+
 impl ReviewBrief {
     fn sync_bytes(&mut self) -> T3Result<usize> {
         self.estimated_bytes = fixed_size(json_len(self)? - digits(self.estimated_bytes));
         Ok(self.estimated_bytes)
     }
     fn fit(&mut self, budget: usize) -> T3Result<()> {
+        self.changed_symbols.sort_by_key(|c| !breaking(c));
+        self.incremental_arch_alerts
+            .sort_by_key(|v| v.rule != "public_api_guard");
         if self.sync_bytes()? <= budget {
             return Ok(());
         }
@@ -984,43 +1057,45 @@ impl ReviewBrief {
                 }
             }};
         }
-        trim!(suggested_tests, 0);
-        trim!(changed_symbols, 0);
+        trim!(
+            changed_symbols,
+            self.changed_symbols.partition_point(breaking)
+        );
         trim!(
             unresolved_obligations,
             self.unresolved_obligations
                 .partition_point(|o| priority(&o.priority) <= 1)
         );
-        for cap in [8, 4, 2, 1, 0] {
-            trim!(unmodified_callers, cap);
-            trim!(blast_siblings, cap);
-            trim!(missed_cochange_peers, cap);
-            // Both the array and its omission counter disappear at zero. Recompute
-            // the actual wire size at each prefix, bounded by the small byte budget.
-            if self.cross_crate_callees.len() > cap {
-                let rows = self.cross_crate_callees.split_off(cap);
-                self.omitted_counts.cross_crate_callees += rows.len();
-                if self.sync_bytes()? <= budget {
-                    for row in rows {
-                        self.cross_crate_callees.push(row);
-                        self.omitted_counts.cross_crate_callees -= 1;
-                        if self.sync_bytes()? > budget {
-                            self.cross_crate_callees.pop();
-                            self.omitted_counts.cross_crate_callees += 1;
-                            self.sync_bytes()?;
-                            break;
-                        }
+        trim!(blast_siblings, 0);
+        // Both the array and its omission counter disappear at zero. Recompute
+        // the actual wire size at each prefix, bounded by the small byte budget.
+        if !self.cross_crate_callees.is_empty() {
+            let rows = std::mem::take(&mut self.cross_crate_callees);
+            self.omitted_counts.cross_crate_callees += rows.len();
+            if self.sync_bytes()? <= budget {
+                for row in rows {
+                    self.cross_crate_callees.push(row);
+                    self.omitted_counts.cross_crate_callees -= 1;
+                    if self.sync_bytes()? > budget {
+                        self.cross_crate_callees.pop();
+                        self.omitted_counts.cross_crate_callees += 1;
+                        self.sync_bytes()?;
+                        break;
                     }
-                    return Ok(());
                 }
+                return Ok(());
             }
         }
+        trim!(suggested_tests, 0);
+        trim!(missed_cochange_peers, 0);
+        trim!(unmodified_callers, 0);
         trim!(
             unresolved_obligations,
             self.unresolved_obligations
                 .partition_point(|o| o.priority == "critical")
         );
         trim!(unresolved_obligations, 0);
+        trim!(changed_symbols, 0);
         trim!(incremental_arch_alerts, 0);
         Err(t3_core::T3Error::Other(
             "review brief framing exceeds budget".into(),
@@ -1030,6 +1105,68 @@ impl ReviewBrief {
         format_review_brief(self, max_bytes)
     }
 }
+// Render one section lazily. Never spend the remaining budget on a lower
+// priority section once a row has been omitted.
+fn append_section(
+    out: &mut String,
+    limit: usize,
+    title: &str,
+    rows: impl ExactSizeIterator<Item = String>,
+) -> bool {
+    let count = rows.len();
+    if count == 0 {
+        return true;
+    }
+    let heading = format!("## {title}\n");
+    if out.len() + heading.len() >= limit {
+        return false;
+    }
+    out.push_str(&heading);
+    let mut previous = out.len();
+    for (i, row) in rows.enumerate() {
+        if row.len() < limit - out.len() {
+            previous = out.len();
+            out.push_str(&row);
+            out.push('\n');
+            continue;
+        }
+        // A single pathological signature or reason must not consume the
+        // entire brief. Keep its identifying prefix and continue in order.
+        const PREFIX: usize = 256;
+        if limit - out.len() > PREFIX + 4 {
+            previous = out.len();
+            out.push_str(truncate_utf8(&row, PREFIX));
+            out.push_str("...\n");
+            continue;
+        }
+        let mut notice = format!("- ... (+{} more omitted)\n", count - i);
+        if i > 1 && notice.len() > limit - out.len() {
+            let longer = format!("- ... (+{} more omitted)\n", count - i + 1);
+            if longer.len() <= limit - previous {
+                out.truncate(previous);
+                notice = longer;
+            }
+        }
+        let space = limit - out.len();
+        if i == 0 {
+            let reserve = if space > notice.len() + 8 {
+                notice.len() + 1
+            } else {
+                0
+            };
+            out.push_str(truncate_utf8(&row, space - reserve));
+            if reserve > 0 {
+                out.push('\n');
+            }
+        }
+        if notice.len() <= limit - out.len() {
+            out.push_str(&notice);
+        }
+        return false;
+    }
+    true
+}
+
 /// Render evidence in review order and cut only at UTF-8 boundaries.
 pub fn format_review_brief(b: &ReviewBrief, max_bytes: usize) -> String {
     let mut s = format!(
@@ -1042,31 +1179,24 @@ pub fn format_review_brief(b: &ReviewBrief, max_bytes: usize) -> String {
         },
         if b.truncated { " · truncated" } else { "" }
     );
+    if s.len() >= max_bytes {
+        return truncate_utf8(&s, max_bytes).to_owned();
+    }
     macro_rules! section {
         ($title:expr, $rows:expr, $item:ident, $($arg:tt)*) => {
-            if !$rows.is_empty() && s.len() < max_bytes {
-                let _ = writeln!(s, "## {}", $title);
-                for $item in $rows {
-                    if s.len() >= max_bytes { break; }
-                    let _ = writeln!(s, $($arg)*);
-                }
+            if !append_section(&mut s,max_bytes,$title,($rows).iter().map(|$item|format!($($arg)*))){
+                return s;
             }
         };
     }
-    section!(
-        "Cross-Crate Signatures",
-        &b.cross_crate_callees,
-        c,
-        "- {}:{} {} (← {}) — {}",
-        c.rel_path,
-        c.line,
-        c.qualified_name,
-        c.called_by,
-        c.signature
-    );
+    // Public DTOs may also be supplied by callers in arbitrary order.
+    let (api, other_changes): (Vec<_>, Vec<_>) =
+        b.changed_symbols.iter().partition(|c| breaking(c));
+    let mut alerts: Vec<_> = b.incremental_arch_alerts.iter().collect();
+    alerts.sort_by_key(|v| v.rule != "public_api_guard");
     section!(
         "Which boundaries broke?",
-        &b.incremental_arch_alerts,
+        alerts,
         v,
         "- {} {} {} {}",
         v.rule,
@@ -1077,10 +1207,21 @@ pub fn format_review_brief(b: &ReviewBrief, max_bytes: usize) -> String {
         v.symbol.as_deref().unwrap_or(""),
         v.message
     );
-    let (urgent, other) = b.unresolved_obligations.split_at(
-        b.unresolved_obligations
-            .partition_point(|o| priority(&o.priority) <= 1),
+    section!(
+        "Breaking exports",
+        api,
+        c,
+        "- {}:{} {} {:?}",
+        c.rel_path,
+        c.line,
+        c.qualified_name,
+        c.change_type
     );
+    let mut obs = b.unresolved_obligations.clone();
+    compact_consumers(&mut obs);
+    let (urgent, other) = obs.split_at(obs.partition_point(|o| priority(&o.priority) <= 1));
+    let mut callers: Vec<_> = b.unmodified_callers.iter().collect();
+    callers.sort_by_key(|c| c.depth);
     macro_rules! obligations {
         ($title:expr,$items:expr) => {
             section!(
@@ -1102,7 +1243,7 @@ pub fn format_review_brief(b: &ReviewBrief, max_bytes: usize) -> String {
     obligations!("Which obligations remain?", urgent);
     section!(
         "Which callers need updates?",
-        &b.unmodified_callers,
+        callers,
         c,
         "- {}:{} {} → {} ({}, depth {})",
         c.rel_path,
@@ -1111,6 +1252,28 @@ pub fn format_review_brief(b: &ReviewBrief, max_bytes: usize) -> String {
         c.target_symbol,
         c.edge_kind,
         c.depth
+    );
+    section!(
+        "What usually changes together?",
+        &b.missed_cochange_peers,
+        p,
+        "- {} ↔ {} ({} commits, {:.2})",
+        p.rel_path,
+        p.peer_path,
+        p.co_commits,
+        p.weight
+    );
+    section!("Which tests should run?", &b.suggested_tests, t, "- {t}");
+    section!(
+        "Cross-Crate Signatures",
+        &b.cross_crate_callees,
+        c,
+        "- {}:{} {} (← {}) — {}",
+        c.rel_path,
+        c.line,
+        c.qualified_name,
+        c.called_by,
+        c.signature
     );
     section!(
         "Which siblings diverged?",
@@ -1123,20 +1286,10 @@ pub fn format_review_brief(b: &ReviewBrief, max_bytes: usize) -> String {
         h.peer_of,
         h.reason
     );
-    section!(
-        "What usually changes together?",
-        &b.missed_cochange_peers,
-        p,
-        "- {} ↔ {} ({} commits, {:.2})",
-        p.rel_path,
-        p.peer_path,
-        p.co_commits,
-        p.weight
-    );
     obligations!("What else needs review?", other);
     section!(
         "What changed?",
-        &b.changed_symbols,
+        other_changes,
         c,
         "- {}:{} {} {:?}",
         c.rel_path,
@@ -1144,6 +1297,5 @@ pub fn format_review_brief(b: &ReviewBrief, max_bytes: usize) -> String {
         c.qualified_name,
         c.change_type
     );
-    section!("Which tests should run?", &b.suggested_tests, t, "- {t}");
-    truncate_utf8(&s, max_bytes).to_owned()
+    s
 }

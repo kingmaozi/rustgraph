@@ -6,7 +6,7 @@ use t3_rustgraph::{RustGraph, context::ContextView, hook_recall_readonly};
 
 const HELP: &str = "rustgraph [--root DIR] [--data-dir DIR] COMMAND
   mcp [--readonly]
-  index | status | hook [--prompt TEXT]
+  index | status [--format json|markdown] | hook [--prompt TEXT]
   skeleton [--max-modules N] [--max-hubs N] [--format markdown|json]
   search QUERY [--lang LANG] [--kind KIND] [--limit N] [--format markdown|json]
   callers SYMBOL | callees SYMBOL [--depth N] [--limit N] [--format markdown|json]
@@ -16,6 +16,8 @@ const HELP: &str = "rustgraph [--root DIR] [--data-dir DIR] COMMAND
   context-pack [--diff] [--base REF] [--changes-json JSON] [--query Q] [--symbol S]... [--file F]... [--budget N] [--format markdown|json]
   review-brief [--base REF] [--changes-json JSON] [--budget N] [--format markdown|json]
   select-tests [--diff] [--base REF] [--changes-json JSON] [--file F]... [--max-tests N] [--format markdown|json]
+  read-evidence <REF>... [--ref REF]... [--max-bytes N] [--max-per-snippet N] [--format markdown|json]
+    REF: path:42 or path:L10-L40
   --version, -V | --help, -h";
 
 fn default_dir() -> PathBuf {
@@ -41,6 +43,7 @@ pub fn run() -> Result<()> {
     let mut paths = Vec::new();
     let mut files = Vec::new();
     let mut symbols = Vec::new();
+    let mut refs = Vec::new();
     let mut positional = None;
     while let Some(arg) = args.next() {
         let mut next = || {
@@ -63,14 +66,17 @@ pub fn run() -> Result<()> {
             "--symbol" => symbols.push(next()?),
             "--target" => targets.push(next()?),
             "--path" => paths.push(next()?),
+            "--ref" => refs.push(next()?),
             "--file" => files.push(next()?),
             "--diff" => params["include_diff"] = true.into(),
             "--base" => params["base_ref"] = next()?.into(),
             "--changes-json" => params["changes"] = serde_json::from_str(&next()?)?,
             "--query" | "--lang" | "--kind" | "--format" => params[&arg[2..]] = next()?.into(),
             "--depth" | "--limit" | "--budget" | "--max-tests" | "--max-modules" | "--max-hubs"
-            | "--max-siblings" => {
+            | "--max-siblings" | "--max-bytes" | "--max-per-snippet" => {
                 let key = match arg.as_str() {
+                    "--max-bytes" => "max_total_bytes",
+                    "--max-per-snippet" => "max_bytes_per_snippet",
                     "--budget" => "budget_bytes",
                     "--max-modules" => "max_modules",
                     "--max-hubs" => "max_hubs",
@@ -82,6 +88,7 @@ pub fn run() -> Result<()> {
             }
             _ if arg.starts_with('-') => return Err(format!("unknown option {arg}").into()),
             _ if command.is_empty() => command = arg.replace('-', "_"),
+            _ if command == "read_evidence" => refs.push(arg),
             _ if positional.is_none() => positional = Some(arg),
             _ => return Err("too many arguments".into()),
         }
@@ -91,6 +98,12 @@ pub fn run() -> Result<()> {
     }
     if readonly && command != "mcp" || prompt.is_some() && command != "hook" {
         return Err("invalid command options".into());
+    }
+    if !refs.is_empty() {
+        params["refs"] = json!(refs);
+    }
+    if command == "status" && params.get("format").is_none() {
+        params["format"] = "json".into();
     }
     if !targets.is_empty() {
         params["targets"] = json!(targets);

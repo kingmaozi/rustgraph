@@ -8,6 +8,8 @@
 pub mod census;
 pub mod context;
 pub mod extract;
+pub mod format;
+pub use format::*;
 pub mod manifest;
 pub mod query;
 pub mod resident;
@@ -34,7 +36,7 @@ pub use arch_rules::*;
 pub use context::{
     ContextPackV3, ContextRequestV3, EvidenceRef, EvidenceSnippet, ReadEvidenceReport,
     TieredSummaryItem, arch_rules, context_pack_v3, format_context_pack_v3, obligations,
-    read_evidence, read_evidence_fair, test_select,
+    parse_evidence_shorthand, read_evidence, read_evidence_fair, test_select,
 };
 pub use context::{
     ReviewBrief, ReviewBriefOmitted, ReviewBriefRequest, ReviewCallerHit, ReviewChangedSymbol,

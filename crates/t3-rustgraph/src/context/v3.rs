@@ -627,6 +627,73 @@ fn fit(p: &mut ContextPackV3, budget: usize) -> T3Result<()> {
     size(p)?;
     Ok(())
 }
+impl EvidenceRef {
+    /// Read a live range without requiring a prior context pack.
+    pub fn from_line_range(rel_path: impl Into<String>, line_start: u32, line_end: u32) -> Self {
+        let path = rel_path.into().replace('\\', "/");
+        let rel_path = path.trim_start_matches("./").to_owned();
+        Self {
+            id: format!("{rel_path}:{line_start}-{line_end}"),
+            rel_path,
+            line_start,
+            line_end,
+            file_sha: String::new(),
+            reason: "line range".into(),
+            obligation_ids: vec![],
+            stamp: String::new(),
+        }
+    }
+}
+
+/// Parse a one-based inclusive range. The reader enforces the project boundary.
+pub fn parse_evidence_shorthand(spec: &str) -> T3Result<EvidenceRef> {
+    let invalid = || {
+        t3_core::T3Error::Other(
+            "expected path:42 or path:L10-L40 with positive, ordered lines".into(),
+        )
+    };
+    let (path, range) = spec.trim().rsplit_once(':').ok_or_else(invalid)?;
+    let number = |s: &str| {
+        let s = s.strip_prefix('L').unwrap_or(s);
+        s.bytes()
+            .all(|b| b.is_ascii_digit())
+            .then(|| s.parse::<u32>().ok())
+            .flatten()
+            .filter(|n| *n > 0)
+            .ok_or_else(invalid)
+    };
+    let (start, end) = range.split_once('-').unwrap_or((range, range));
+    let r = EvidenceRef::from_line_range(path, number(start)?, number(end)?);
+    if r.rel_path.trim().is_empty() || r.line_end < r.line_start {
+        return Err(invalid());
+    }
+    Ok(r)
+}
+
+fn needs_content(
+    r: &EvidenceRef,
+    s: &mut EvidenceSnippet,
+    sha: &str,
+    prev: &BTreeMap<String, String>,
+) -> bool {
+    let stamp = format!("{sha}:{}-{}", r.line_start, r.line_end);
+    if r.file_sha.is_empty() {
+        s.current_file_sha = Some(sha.into());
+        if s.stamp.is_empty() {
+            s.stamp.clone_from(&stamp);
+        }
+    } else if r.file_sha != sha {
+        s.current_file_sha = Some(sha.into());
+        s.status = "stale".into();
+        return false;
+    }
+    if prev.get(&r.id) == Some(&stamp) && (r.file_sha.is_empty() || r.stamp == stamp) {
+        s.status = "unchanged".into();
+        return false;
+    }
+    true
+}
+
 /// Validate the live content hash before suppressing or returning a snippet.
 pub fn read_evidence(
     project_root: &Path,
@@ -657,14 +724,11 @@ pub fn read_evidence(
             && let Ok(bytes) = g.read_regular_limited(path, 512 * 1024)
         {
             let sha = sha256_hex(&bytes);
-            if sha != r.file_sha {
-                s.status = "stale".into();
-                s.current_file_sha = Some(sha);
-            } else if prev_stamps.get(&r.id) == Some(&r.stamp)
-                && r.stamp == format!("{sha}:{}-{}", r.line_start, r.line_end)
-            {
-                s.status = "unchanged".into();
-            } else if out.truncated || out.total_bytes >= max_total_bytes {
+            if !needs_content(r, &mut s, &sha, prev_stamps) {
+                out.snippets.push(s);
+                continue;
+            }
+            if out.truncated || out.total_bytes >= max_total_bytes {
                 out.truncated = true;
                 s.status = "truncated".into();
             } else if let Ok(text) = std::str::from_utf8(&bytes) {
@@ -729,25 +793,18 @@ pub fn read_evidence_fair(
                     Some((String::from_utf8(bytes).ok(), sha))
                 })
                 .as_ref()
+            && needs_content(r, &mut s, sha, prev_stamps)
+            && let Some(text) = text
         {
-            if sha != &r.file_sha {
-                s.status = "stale".into();
-                s.current_file_sha = Some(sha.clone());
-            } else if prev_stamps.get(&r.id) == Some(&r.stamp)
-                && r.stamp == format!("{sha}:{}-{}", r.line_start, r.line_end)
-            {
-                s.status = "unchanged".into();
-            } else if let Some(text) = text {
-                let mut lines = text
-                    .lines()
-                    .skip(r.line_start as usize - 1)
-                    .take((r.line_end - r.line_start + 1) as usize)
-                    .peekable();
-                if lines.peek().is_some() {
-                    s.status = "ok".into();
-                    s.content = Some(lines.collect::<Vec<_>>().join("\n"));
-                    remaining += 1;
-                }
+            let mut lines = text
+                .lines()
+                .skip(r.line_start as usize - 1)
+                .take((r.line_end - r.line_start + 1) as usize)
+                .peekable();
+            if lines.peek().is_some() {
+                s.status = "ok".into();
+                s.content = Some(lines.collect::<Vec<_>>().join("\n"));
+                remaining += 1;
             }
         }
         out.snippets.push(s);

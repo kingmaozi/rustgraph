@@ -304,7 +304,7 @@ fn live_edits() -> Result {
         json!({"format":"json","symbols":["updated_leaf"]}),
     )?)?;
     let snippets = c.call("read_evidence", json!({"refs":pack["evidenceRefs"]}))?;
-    assert!(snippets.contains("\"status\":\"ok\"") && snippets.contains("pub fn updated_leaf"));
+    assert!(snippets.contains("[ok]") && snippets.contains("pub fn updated_leaf"));
     assert!(
         c.call("search", json!({"query":"added_symbol"}))?
             .contains("added_symbol")
@@ -360,7 +360,7 @@ fn staged_only() -> Result {
     let f = Fixture::new("staged")?;
     fs::write(f.root.join("lib.rs"), "pub fn leaf() {}\n")?;
     assert!(f.cli(&["review-brief"])?.contains("lib.rs"));
-    let plan: Value = serde_json::from_str(&f.cli(&["select-tests"])?)?;
+    let plan: Value = serde_json::from_str(&f.cli(&["select-tests", "--format", "json"])?)?;
     assert_eq!(plan["modules"], json!(["root"]));
     let mut c = Client::new(&f, false)?;
     assert!(c.call("review_brief", json!({}))?.contains("lib.rs"));
@@ -498,11 +498,13 @@ fn compact_formats_and_cli() -> Result {
             json!(["markdown", "json"])
         );
         let default = client.call(name, args.clone())?;
-        let _: Value = serde_json::from_str(&default)?;
+        assert!(default.contains(marker));
         args["format"] = json!("json");
-        assert_eq!(client.call(name, args.clone())?, default);
+        let _: Value = serde_json::from_str(&client.call(name, args.clone())?)?;
         args["format"] = json!("markdown");
         let md = client.call(name, args.clone())?;
+        assert_eq!(default, md);
+        assert!(f.cli(cli)?.contains(marker));
         assert!(md.contains(marker), "{name}: {md}");
         args["format"] = json!("html");
         assert_eq!(client.tool(name, args)?["error"]["code"], -32602);
@@ -635,11 +637,13 @@ fn compact_evidence() -> Result {
     let stamp = format!("{sha}:1-1");
     let reference = |id: &str, path: &str, hash: &str| json!({"id":id,"relPath":path,"fileSha":hash,"lineStart":1,"lineEnd":1,"reason":"anchor","obligationIds":[],"stamp":stamp});
     let mut args = json!({"refs":[reference("a","sample.rs",&sha),reference("b","sample.rs",&sha),reference("c","sample.rs","old"),reference("d","absent.rs",&sha),reference("e","sample.rs",&sha)],"prev_stamps":{"b":stamp},"max_total_bytes":src.len()});
-    let raw = c.call("read_evidence", args.clone())?;
+    let default = c.call("read_evidence", args.clone())?;
     args["format"] = json!("json");
-    assert_eq!(raw, c.call("read_evidence", args.clone())?);
+    let raw = c.call("read_evidence", args.clone())?;
+    let _: Value = serde_json::from_str(&raw)?;
     args["format"] = json!("markdown");
     let md = c.call("read_evidence", args.clone())?;
+    assert_eq!(md, default);
     assert_eq!(
         md,
         format!(
@@ -669,8 +673,10 @@ fn diff_inputs_and_validation() -> Result {
     ] {
         assert_eq!(c.tool("select_tests", bad)?["error"]["code"], -32602);
     }
-    let legacy: Value =
-        serde_json::from_str(&c.call("select_tests", json!({"changed_files":["lib.rs"]}))?)?;
+    let legacy: Value = serde_json::from_str(&c.call(
+        "select_tests",
+        json!({"changed_files":["lib.rs"],"format":"json"}),
+    )?)?;
     assert_eq!(legacy["coveredObligationIds"], json!([]));
     let ranges = json!([{"relPath":"lib.rs","oldLineStart":1,"oldLineEnd":0,"newLineStart":2,"newLineEnd":2,"kind":"added"}]);
     for args in [
@@ -754,8 +760,16 @@ fn diff_obligation_tests_and_pack() -> Result {
                 moved.replacen("header", "updated", 1),
             )?;
         }
-        let cli: Value = serde_json::from_str(&f.cli(&["select-tests", "--base", &base])?)?;
-        let plan: Value = serde_json::from_str(&c.call("select_tests", json!({"base_ref":base}))?)?;
+        let cli: Value = serde_json::from_str(&f.cli(&[
+            "select-tests",
+            "--base",
+            &base,
+            "--format",
+            "json",
+        ])?)?;
+        let plan: Value = serde_json::from_str(
+            &c.call("select_tests", json!({"base_ref":base,"format":"json"}))?,
+        )?;
         assert_eq!(plan, cli);
         assert_eq!(
             plan["coveredObligationIds"]
@@ -794,8 +808,10 @@ fn diff_obligation_tests_and_pack() -> Result {
         );
         assert_eq!(f.cli(&["context-pack", "--base", &base])?.trim(), md.trim());
     }
-    let limited: Value =
-        serde_json::from_str(&c.call("select_tests", json!({"base_ref":base,"max_tests":1}))?)?;
+    let limited: Value = serde_json::from_str(&c.call(
+        "select_tests",
+        json!({"base_ref":base,"max_tests":1,"format":"json"}),
+    )?)?;
     assert_eq!(
         limited["coveredObligationIds"]
             .as_array()
@@ -813,6 +829,8 @@ fn diff_obligation_tests_and_pack() -> Result {
     let changes = json!([{"relPath":"dead.rs","oldLineStart":1,"oldLineEnd":1,"newLineStart":1,"newLineEnd":0,"kind":"deleted"}]);
     let plan: Value = serde_json::from_str(&f.cli(&[
         "select-tests",
+        "--format",
+        "json",
         "--base",
         &base,
         "--changes-json",
@@ -832,5 +850,53 @@ fn diff_obligation_tests_and_pack() -> Result {
         )?
         .contains("caller.rs")
     );
+    c.finish()
+}
+#[test]
+fn r19_live_and_root() -> Result {
+    let f = Fixture::new("r19")?;
+    let _: Value = serde_json::from_str(&f.cli(&["status"])?)?;
+    assert!(
+        f.cli(&["status", "--format", "markdown"])?
+            .contains("# Status")
+    );
+    let md = f.cli(&[
+        "read-evidence",
+        "lib.rs:1",
+        "lib.rs:L2",
+        "--ref",
+        "lib.rs:L1-2",
+        "--max-bytes",
+        "150",
+        "--max-per-snippet",
+        "48",
+    ])?;
+    assert_eq!(md.matches("[ok]").count(), 3);
+    let cli: Value =
+        serde_json::from_str(&f.cli(&["read-evidence", "lib.rs:1", "--format", "json"])?)?;
+    assert_eq!(cli["snippets"][0]["status"], "ok");
+    let mut c = Client::new(&f, false)?;
+    assert!(
+        c.call("status", json!({"projectRoot":f.root}))?
+            .contains("# Status")
+    );
+    let _: Value =
+        serde_json::from_str(&c.call("status", json!({"format":"json","project_root":f.root}))?)?;
+    for path in [f.dir.clone(), f.root.join("absent")] {
+        assert_eq!(
+            c.tool("status", json!({"projectRoot":path}))?["result"]["isError"],
+            true
+        );
+    }
+    for r in [
+        json!("lib.rs:L1-L2"),
+        json!({"path":"lib.rs","line":1}),
+        json!({"rel_path":"lib.rs","start_line":1,"end_line":2}),
+    ] {
+        assert!(
+            c.call("read_evidence", json!({"refs":r}))?
+                .contains("fn leaf")
+        );
+    }
     c.finish()
 }
