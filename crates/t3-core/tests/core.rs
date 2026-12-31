@@ -200,3 +200,199 @@ fn symlink_common_marker_and_standalone_gitdir() -> Result {
     assert_eq!(id.canonical_root(), id.canonical_project_path());
     Ok(())
 }
+
+#[cfg(unix)]
+#[test]
+fn regular_metadata_checks_leaf_parents_and_anchor() -> Result {
+    use std::os::unix::fs::{PermissionsExt, symlink};
+    let temp = Temp::new("regular-meta")?;
+    let dir = temp.0.join("root");
+    fs::create_dir_all(dir.join("sub"))?;
+    let g = SafePathGuard::open_existing_dir_no_follow(&dir)?;
+    let path = dir.join("sub/data");
+    fs::write(&path, b"abc")?;
+    assert_eq!(g.metadata_regular_nofollow("sub/data")?.len(), 3);
+    g.verify_regular_nofollow("sub/data")?;
+    symlink("sub", dir.join("parent"))?;
+    symlink("sub/data", dir.join("leaf"))?;
+    for p in ["parent/data", "parent/missing", "leaf"] {
+        assert!(matches!(
+            g.metadata_regular_nofollow(p),
+            Err(T3Error::SymlinkEscape { .. })
+        ));
+    }
+    assert!(
+        matches!(g.verify_regular_nofollow("missing"),Err(T3Error::Io(e)) if e.kind()==std::io::ErrorKind::NotFound)
+    );
+    assert!(
+        std::process::Command::new("mkfifo")
+            .arg(dir.join("fifo"))
+            .status()?
+            .success()
+    );
+    for p in ["sub", "fifo", "../data", "sub/data/child"] {
+        assert!(matches!(
+            g.verify_regular_nofollow(p),
+            Err(T3Error::PathOutsideRoot { .. })
+        ));
+    }
+    fs::set_permissions(&path, fs::Permissions::from_mode(0o000))?;
+    if fs::File::open(&path).is_err() {
+        assert!(
+            matches!(g.verify_regular_nofollow("sub/data"),Err(T3Error::Io(e)) if e.kind()==std::io::ErrorKind::PermissionDenied)
+        );
+    }
+    fs::rename(&dir, temp.0.join("old"))?;
+    assert!(matches!(
+        g.verify_regular_nofollow("missing"),
+        Err(T3Error::PathOutsideRoot { .. })
+    ));
+    fs::create_dir(&dir)?;
+    fs::write(dir.join("data"), b"replacement")?;
+    for p in ["data", "missing", "leaf"] {
+        assert!(matches!(
+            g.open_regular_nofollow(p),
+            Err(T3Error::PathOutsideRoot { .. })
+        ));
+    }
+    Ok(())
+}
+
+#[cfg(unix)]
+mod r9_guard {
+    use super::*;
+    use std::{
+        os::unix::{
+            fs::{OpenOptionsExt, PermissionsExt, symlink},
+            net::UnixListener,
+        },
+        sync::mpsc,
+        thread,
+        time::Duration,
+    };
+
+    fn reject(g: &SafePathGuard, p: &str) {
+        for result in [
+            g.verify_regular_nofollow(p),
+            g.open_regular_nofollow(p).map(drop),
+            g.metadata_regular_nofollow(p).map(drop),
+        ] {
+            assert!(
+                matches!(result, Err(T3Error::PathOutsideRoot { .. })),
+                "{p}: {result:?}"
+            );
+        }
+    }
+    #[test]
+    fn socket() -> Result {
+        let t = Temp::new("sock")?;
+        let _listener = UnixListener::bind(t.0.join("app.sock"))?;
+        reject(
+            &SafePathGuard::open_existing_dir_no_follow(&t.0)?,
+            "app.sock",
+        );
+        Ok(())
+    }
+    #[test]
+    fn search_only_directory() -> Result {
+        let t = Temp::new("search-only")?;
+        let dir = t.0.join("dir");
+        fs::create_dir(&dir)?;
+        fs::set_permissions(&dir, fs::Permissions::from_mode(0o111))?;
+        reject(&SafePathGuard::open_existing_dir_no_follow(&t.0)?, "dir");
+        Ok(())
+    }
+    struct Writer {
+        fifo: PathBuf,
+        handle: Option<thread::JoinHandle<std::io::Result<fs::File>>>,
+    }
+    impl Writer {
+        fn release(&mut self) -> Result {
+            if let Some(handle) = self.handle.take() {
+                let _reader = fs::OpenOptions::new()
+                    .read(true)
+                    .custom_flags(libc::O_NONBLOCK)
+                    .open(&self.fifo)?;
+                handle.join().map_err(|_| "writer panicked")??;
+            }
+            Ok(())
+        }
+    }
+    impl Drop for Writer {
+        fn drop(&mut self) {
+            let _ = self.release();
+        }
+    }
+    #[test]
+    fn blocked_fifo_writer() -> Result {
+        let t = Temp::new("active-fifo")?;
+        let g = SafePathGuard::open_existing_dir_no_follow(&t.0)?;
+        fs::create_dir(t.0.join("real"))?;
+        fs::create_dir(t.0.join("real/sub"))?;
+        symlink("real", t.0.join("parent_link"))?;
+        let fifo = t.0.join("real/fifo");
+        assert!(Command::new("mkfifo").arg(&fifo).status()?.success());
+        let path = fifo.clone();
+        let (tx, rx) = mpsc::channel();
+        let mut writer = Writer {
+            fifo,
+            handle: Some(thread::spawn(move || {
+                let _ = tx.send(false);
+                let result = fs::OpenOptions::new().write(true).open(path);
+                let _ = tx.send(true);
+                result
+            })),
+        };
+        assert!(!rx.recv_timeout(Duration::from_secs(2))?);
+        assert_eq!(
+            rx.recv_timeout(Duration::from_millis(40)),
+            Err(mpsc::RecvTimeoutError::Timeout)
+        );
+        for p in ["parent_link/fifo", "parent_link/sub"] {
+            assert!(matches!(
+                g.verify_regular_nofollow(p),
+                Err(T3Error::SymlinkEscape { .. })
+            ));
+        }
+        reject(&g, "real/fifo");
+        assert_eq!(
+            rx.recv_timeout(Duration::from_millis(60)),
+            Err(mpsc::RecvTimeoutError::Timeout),
+            "guard woke blocked FIFO writer"
+        );
+        writer.release()?;
+        assert!(rx.recv_timeout(Duration::from_secs(1))?);
+        Ok(())
+    }
+    use std::process::Command;
+    #[test]
+    fn directories_only() -> Result {
+        let t = Temp::new("verify-dir")?;
+        let g = SafePathGuard::open_existing_dir_no_follow(&t.0)?;
+        fs::create_dir_all(t.0.join("real/sub"))?;
+        fs::write(t.0.join("file"), "data")?;
+        symlink("real", t.0.join("link"))?;
+        assert!(
+            Command::new("mkfifo")
+                .arg(t.0.join("fifo"))
+                .status()?
+                .success()
+        );
+        g.verify_dir_nofollow("real/sub")?;
+        for p in ["link", "link/sub"] {
+            assert!(matches!(
+                g.verify_dir_nofollow(p),
+                Err(T3Error::SymlinkEscape { .. })
+            ));
+        }
+        for p in ["file", "fifo"] {
+            assert!(matches!(
+                g.verify_dir_nofollow(p),
+                Err(T3Error::PathOutsideRoot { .. })
+            ));
+        }
+        fs::set_permissions(t.0.join("real/sub"), fs::Permissions::from_mode(0o111))?;
+        g.verify_dir_nofollow("real/sub")?;
+        Ok(())
+    }
+}

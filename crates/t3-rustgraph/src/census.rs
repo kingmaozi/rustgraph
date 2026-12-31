@@ -357,30 +357,18 @@ impl Census {
         if classify_source_path(rel).is_none() || self.ignore.excludes(rel) {
             return;
         }
-        if let Some(meta) = self.stat(&guard.anchor().join(rel), true) {
-            self.record(rel, &meta, Some(guard));
+        match guard.metadata_regular_nofollow(Path::new(rel)) {
+            Ok(meta) => self.record(rel, &meta),
+            Err(t3_core::T3Error::Io(e)) if e.kind() == std::io::ErrorKind::NotFound => {}
+            // A Git link or replacement directory can have a source suffix.
+            Err(t3_core::T3Error::PathOutsideRoot { .. })
+                if guard.verify_dir_nofollow(Path::new(rel)).is_ok() => {}
+            Err(_) => self.truncated = true,
         }
     }
-    fn stat(&mut self, path: &Path, allow_missing: bool) -> Option<fs::Metadata> {
-        match fs::symlink_metadata(path) {
-            Ok(meta) => Some(meta),
-            Err(e) => {
-                self.truncated |= !allow_missing || e.kind() != std::io::ErrorKind::NotFound;
-                None
-            }
-        }
-    }
-    fn record(&mut self, rel: &str, meta: &fs::Metadata, git_guard: Option<&SafePathGuard>) {
-        if meta.is_file()
-            && let Some(item) = from_regular_metadata(rel, meta)
-        {
-            // Git paths can cross untrusted parent components. The walker
-            // has already checked every parent before descending.
-            if git_guard.is_some_and(|guard| guard.open_regular_nofollow(Path::new(rel)).is_err()) {
-                self.truncated = true;
-            } else {
-                self.files.insert(rel.to_owned(), item);
-            }
+    fn record(&mut self, rel: &str, meta: &fs::Metadata) {
+        if let Some(item) = from_regular_metadata(rel, meta) {
+            self.files.insert(rel.to_owned(), item);
         }
     }
 }
@@ -505,7 +493,8 @@ fn walk_dir_safe(
         if out.files.len() > limit {
             break;
         }
-        let Some(meta) = out.stat(&child, false) else {
+        let Ok(meta) = fs::symlink_metadata(&child) else {
+            out.truncated = true;
             continue;
         };
         let Some(name) = child_name(&child, out) else {
@@ -522,7 +511,7 @@ fn walk_dir_safe(
         } else if meta.is_file() {
             let rel = next_rel.to_string_lossy().replace('\\', "/");
             if !out.ignore.excludes(&rel) {
-                out.record(&rel, &meta, None);
+                out.record(&rel, &meta);
             }
         }
     }

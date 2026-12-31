@@ -224,7 +224,7 @@ impl SafePathGuard {
         }
         Ok(())
     }
-    fn check_relative(&self, rel: &Path) -> T3Result<()> {
+    fn check_relative_syntax(rel: &Path) -> T3Result<()> {
         if rel.file_name().is_none()
             || rel
                 .components()
@@ -232,6 +232,10 @@ impl SafePathGuard {
         {
             return Err(outside(rel));
         }
+        Ok(())
+    }
+    fn check_relative(&self, rel: &Path) -> T3Result<()> {
+        Self::check_relative_syntax(rel)?;
         if let Some(parent) = rel.parent().filter(|p| !p.as_os_str().is_empty()) {
             let mut dir = self.anchor.clone();
             for part in parent.components() {
@@ -243,38 +247,98 @@ impl SafePathGuard {
         }
         Ok(())
     }
-    fn check_file(&self, path: &Path, file: &File) -> T3Result<()> {
+    fn check_file(&self, path: &Path, file: &File) -> T3Result<Metadata> {
         let rel = path.strip_prefix(&self.anchor).map_err(|_| outside(path))?;
         self.check_relative(rel)?;
         let m = file.metadata()?;
         if !m.is_file() || !same(&m, &metadata(path)?) {
             return Err(outside(path));
         }
-        self.verify()
+        self.verify()?;
+        Ok(m)
     }
-    pub fn open_regular_nofollow(&self, rel: impl AsRef<Path>) -> T3Result<File> {
-        let rel = rel.as_ref();
-        let path = self.anchor.join(rel);
-        let open = || -> T3Result<File> {
-            self.check_relative(rel)?;
-            if !metadata(&path)?.is_file() {
+    fn open_regular_nofollow_with_meta(&self, rel: &Path) -> T3Result<(File, Metadata)> {
+        let open = || {
+            #[cfg(target_os = "macos")]
+            Self::check_relative_syntax(rel)?;
+            #[cfg(not(target_os = "macos"))]
+            {
+                self.verify()?;
+                self.check_relative(rel)?;
+            }
+            let path = self.anchor.join(rel);
+            // Even a nonblocking read-open can wake a FIFO writer.
+            let before = metadata(&path)?;
+            if !before.is_file() {
                 return Err(outside(&path));
             }
-            let mut opts = options();
-            #[cfg(target_os = "macos")]
-            opts.custom_flags(libc::O_NOFOLLOW_ANY | libc::O_NONBLOCK);
-            Ok(opts.read(true).open(&path)?)
-        };
-        // Verify ancestors once on success, and prioritize a replaced anchor on failure.
-        let file = open().or_else(|err| {
+            #[cfg(unix)]
+            let file = {
+                #[cfg(target_os = "macos")]
+                let mut opts = OpenOptions::new();
+                #[cfg(target_os = "macos")]
+                opts.custom_flags(libc::O_NOFOLLOW_ANY | libc::O_NONBLOCK);
+                #[cfg(not(target_os = "macos"))]
+                let mut opts = options();
+                opts.read(true).open(&path).map_err(|e| {
+                    if e.raw_os_error() == Some(libc::ELOOP) {
+                        T3Error::SymlinkEscape { path: path.clone() }
+                    } else {
+                        T3Error::Io(e)
+                    }
+                })?
+            };
+            #[cfg(not(unix))]
+            let file = File::open(&path)?;
+            let meta = file.metadata()?;
+            if !meta.is_file() || !same(&before, &meta) {
+                return Err(outside(&path));
+            }
             self.verify()?;
+            Ok((file, meta))
+        };
+        open().or_else(|err| {
+            // A vanished anchor is not a missing leaf (important to Git census).
+            self.verify().map_err(|e| match e {
+                T3Error::Io(ref source) if source.kind() == io::ErrorKind::NotFound => {
+                    outside(&self.anchor)
+                }
+                other => other,
+            })?;
+            // A failed leaf stat can mask a symlink or non-directory parent.
+            #[cfg(target_os = "macos")]
+            if !matches!(err, T3Error::SymlinkEscape { .. })
+                && Self::check_relative_syntax(rel).is_ok()
+            {
+                self.check_relative(rel)?;
+            }
             Err(err)
-        })?;
-        self.check_file(&path, &file)?;
-        Ok(file)
+        })
+    }
+    /// Validate a directory beneath this anchor without following symlinks.
+    pub fn verify_dir_nofollow(&self, rel: impl AsRef<Path>) -> T3Result<()> {
+        let rel = rel.as_ref();
+        self.verify()?;
+        self.check_relative(rel)?;
+        let path = self.anchor.join(rel);
+        if !metadata(&path)?.is_dir() {
+            return Err(outside(&path));
+        }
+        Ok(())
+    }
+    pub fn open_regular_nofollow(&self, rel: impl AsRef<Path>) -> T3Result<File> {
+        self.open_regular_nofollow_with_meta(rel.as_ref())
+            .map(|(file, _)| file)
+    }
+    pub fn verify_regular_nofollow(&self, rel: impl AsRef<Path>) -> T3Result<()> {
+        self.open_regular_nofollow_with_meta(rel.as_ref()).map(drop)
+    }
+    pub fn metadata_regular_nofollow(&self, rel: impl AsRef<Path>) -> T3Result<Metadata> {
+        self.open_regular_nofollow_with_meta(rel.as_ref())
+            .map(|(_, meta)| meta)
     }
     pub fn read_regular_limited(&self, rel: &Path, max: u64) -> T3Result<Vec<u8>> {
-        let file = self.open_regular_nofollow(rel)?;
+        let (file, meta) = self.open_regular_nofollow_with_meta(rel)?;
         let check = |size| {
             if size > max {
                 Err(T3Error::FileTooLarge {
@@ -286,8 +350,8 @@ impl SafePathGuard {
                 Ok(())
             }
         };
-        check(file.metadata()?.len())?;
-        let mut out = Vec::new();
+        check(meta.len())?;
+        let mut out = Vec::with_capacity(meta.len().min(1024 * 1024) as usize);
         file.take(max.saturating_add(1)).read_to_end(&mut out)?;
         check(out.len() as u64)?;
         Ok(out)

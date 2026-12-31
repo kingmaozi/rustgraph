@@ -30,34 +30,94 @@ const KINDS: [&str; 10] = [
     "sql_table",
 ];
 
-#[derive(Default)]
 struct Intern {
-    map: HashMap<Box<str>, u32>,
-    bytes: usize,
+    data: String,
+    offsets: Vec<u32>,
+    slots: Vec<u32>,
+    seed: u64,
+}
+impl Default for Intern {
+    fn default() -> Self {
+        use std::hash::{BuildHasher, RandomState};
+        Self {
+            data: String::new(),
+            offsets: vec![0],
+            slots: Vec::new(),
+            seed: RandomState::new().hash_one(0u64),
+        }
+    }
 }
 impl Intern {
-    fn put(&mut self, s: &str) -> u32 {
-        if let Some(id) = self.map.get(s) {
-            return *id;
+    const EMPTY: u32 = u32::MAX;
+    fn len(&self) -> usize {
+        self.offsets.len() - 1
+    }
+    fn mem_bytes(&self) -> usize {
+        self.data.capacity() + (self.offsets.capacity() + self.slots.capacity()) * size_of::<u32>()
+    }
+    fn str_of(&self, id: u32) -> &str {
+        let i = id as usize;
+        &self.data[self.offsets[i] as usize..self.offsets[i + 1] as usize]
+    }
+    fn hash(&self, s: &str) -> usize {
+        const K: u64 = 0x517c_c1b7_2722_0a95;
+        let mut h = self.seed ^ s.len() as u64;
+        let (words, tail) = s.as_bytes().as_chunks::<8>();
+        for word in words {
+            h = (h.rotate_left(5) ^ u64::from_le_bytes(*word)).wrapping_mul(K);
         }
-        let id = self.map.len() as u32;
-        self.map.insert(s.into(), id);
-        self.bytes += s.len();
+        if !tail.is_empty() {
+            let mut last = [0; 8];
+            last[..tail.len()].copy_from_slice(tail);
+            h = (h.rotate_left(5) ^ u64::from_le_bytes(last)).wrapping_mul(K);
+        }
+        h = (h ^ (h >> 32)).wrapping_mul(0xd6e8_feb8_6659_fd93);
+        (h ^ (h >> 32)) as usize
+    }
+    // No removals. At most 70% occupancy guarantees a terminating empty slot.
+    fn probe(&self, s: &str, hash: usize) -> usize {
+        let mask = self.slots.len() - 1;
+        let mut i = hash & mask;
+        while self.slots[i] != Self::EMPTY && self.str_of(self.slots[i]) != s {
+            i = (i + 1) & mask;
+        }
+        i
+    }
+    fn get(&self, s: &str) -> Option<u32> {
+        if self.slots.is_empty() {
+            return None;
+        }
+        let id = self.slots[self.probe(s, self.hash(s))];
+        (id != Self::EMPTY).then_some(id)
+    }
+    fn put(&mut self, s: &str) -> u32 {
+        let hash = self.hash(s);
+        let mut slot = 0;
+        if !self.slots.is_empty() {
+            slot = self.probe(s, hash);
+            if self.slots[slot] != Self::EMPTY {
+                return self.slots[slot];
+            }
+        }
+        if (self.len() + 1) * 10 > self.slots.len() * 7 {
+            self.slots = vec![Self::EMPTY; (self.slots.len() * 2).max(16)];
+            for id in 0..self.len() as u32 {
+                let value = self.str_of(id);
+                let i = self.probe(value, self.hash(value));
+                self.slots[i] = id;
+            }
+            slot = self.probe(s, hash);
+        }
+        let id = self.len() as u32;
+        self.data.push_str(s);
+        self.offsets.push(self.data.len() as u32);
+        self.slots[slot] = id;
         id
     }
     fn finish(self) -> StringPool {
-        let mut ordered: Vec<_> = self.map.into_iter().collect();
-        // Restore global row order before assigning adjacency positions and tie breaks.
-        ordered.sort_unstable_by_key(|p| p.1);
-        let mut data = String::with_capacity(self.bytes);
-        let mut offsets = vec![0];
-        for (s, _) in ordered {
-            data.push_str(&s);
-            offsets.push(data.len() as u32);
-        }
         StringPool {
-            data: data.into_boxed_str(),
-            offsets: offsets.into_boxed_slice(),
+            data: self.data.into_boxed_str(),
+            offsets: self.offsets.into_boxed_slice(),
         }
     }
 }
@@ -104,6 +164,7 @@ pub(super) struct SymbolRecord {
     pub flags: u32,
 }
 #[repr(C)]
+#[derive(Clone, Copy)]
 pub(super) struct EdgeRecord {
     pub src_node: u32,
     pub dst_node_or_none: u32,
@@ -122,6 +183,18 @@ const _: () = {
     assert!(size_of::<EdgeRecord>() == 36);
 };
 impl EdgeRecord {
+    const ZERO: Self = Self {
+        src_node: 0,
+        dst_node_or_none: 0,
+        src_file: 0,
+        dst_name_str: 0,
+        dst_qname_str: 0,
+        dst_rel_str: 0,
+        dst_qual_str: 0,
+        line: 0,
+        kind_bits: 0,
+        conf_x1000: 0,
+    };
     pub fn kind(&self) -> &'static str {
         KINDS
             .get((self.kind_bits & 255) as usize)
@@ -176,9 +249,9 @@ pub(super) struct Csr {
     pub unresolved_by_dst_name: Index<u32>,
     pub by_destination: Index<u32>,
     pub heritage_children: Index<u32>,
-    pub by_name_lower: Index<Box<str>>,
-    pub by_qname_lower: Index<Box<str>>,
-    pub by_token: Index<Box<str>>,
+    pub by_name_lower: Index<u32>,
+    pub by_qname_lower: Index<u32>,
+    pub by_token: Index<u32>,
     pub by_file: Index<u32>,
     pub by_id: Box<[u32]>,
     pub hidden: Box<[u32]>,
@@ -235,11 +308,11 @@ impl Csr {
             &self.heritage_children,
             &self.by_file,
             &self.postings,
+            &self.by_name_lower,
+            &self.by_qname_lower,
+            &self.by_token,
         ] {
             n += index_bytes(m);
-        }
-        for m in [&self.by_name_lower, &self.by_qname_lower, &self.by_token] {
-            n += index_bytes(m) + m.keys().map(|s| s.len()).sum::<usize>();
         }
         n + self.reexport_edges.capacity() * size_of::<u32>()
             + if self.reexport_files.is_empty() {
@@ -318,25 +391,21 @@ fn optional_text<'a>(r: &'a rusqlite::Row<'_>, i: usize) -> T3Result<Option<&'a 
         .as_str_or_null()
         .map_err(|e| T3Error::Other(e.to_string()))
 }
-fn append(map: &mut HashMap<Box<str>, Vec<u32>>, key: &str, node: u32) {
-    if let Some(list) = map.get_mut(key) {
-        list.push(node)
-    } else {
-        map.insert(key.into(), vec![node]);
-    }
-}
-
-pub(super) fn load(g: &RustGraph, grow: &mut impl FnMut(usize) -> bool) -> T3Result<Option<Csr>> {
+pub(super) fn load(
+    g: &RustGraph,
+    (file_count, symbol_count, edge_count): (usize, usize, usize),
+    grow: &mut impl FnMut(usize) -> bool,
+) -> T3Result<Option<Csr>> {
     let c = &g.conn;
     let scope_id = g.storage_wt();
     let wt = scope_id.as_str();
     let scope = VisibleScope::new(wt);
     let (tokens, rank, _) = crate::store::side_table_capabilities(c, wt)?;
     let mut pool = Intern::default();
-    let mut files = Vec::new();
-    let mut file_is_overlay = Vec::new();
-    let mut paths = HashMap::new();
-    let mut file_shas = HashMap::new();
+    let mut files = Vec::with_capacity(file_count);
+    let mut file_is_overlay = Vec::with_capacity(file_count);
+    let mut paths = HashMap::with_capacity(file_count);
+    let mut file_shas = HashMap::with_capacity(file_count);
     let mut stmt = c
         .prepare(&format!(
             "SELECT rel_path,lang,line_count,content_sha,worktree_id FROM cg_files WHERE {}",
@@ -359,7 +428,7 @@ pub(super) fn load(g: &RustGraph, grow: &mut impl FnMut(usize) -> bool) -> T3Res
         paths.insert(path, files.len() as u32);
         files.push(file);
         file_is_overlay.push(!text(r, 4)?.is_empty());
-        if !grow(pool.bytes + files.len() * 24 + map_bytes(&file_shas)) {
+        if !grow(pool.mem_bytes() + files.len() * 24 + map_bytes(&file_shas)) {
             return Ok(None);
         }
     }
@@ -376,7 +445,7 @@ pub(super) fn load(g: &RustGraph, grow: &mut impl FnMut(usize) -> bool) -> T3Res
         while let Some(r) = rows.next().map_err(sqlite_err)? {
             for i in 0..3 {
                 hidden.push(pool.put(text(r, i)?));
-                if !grow(pool.bytes + hidden.len() * 4 + pool.map.len() * 8) {
+                if !grow(pool.mem_bytes() + hidden.len() * 4) {
                     return Ok(None);
                 }
             }
@@ -397,14 +466,14 @@ pub(super) fn load(g: &RustGraph, grow: &mut impl FnMut(usize) -> bool) -> T3Res
         ))
         .map_err(sqlite_err)?;
     let mut rows = stmt.query([wt]).map_err(sqlite_err)?;
-    let mut nodes = HashMap::new();
-    let mut symbols = Vec::new();
-    let mut names = HashMap::<Box<str>, Vec<u32>>::new();
-    let mut qnames = HashMap::<Box<str>, Vec<u32>>::new();
-    let mut by_token = HashMap::<Box<str>, Vec<u32>>::new();
+    let mut nodes = HashMap::with_capacity(symbol_count);
+    let mut symbols = Vec::with_capacity(symbol_count);
+    let mut names = HashMap::<u32, Vec<u32>>::new();
+    let mut qnames = HashMap::<u32, Vec<u32>>::new();
+    let mut by_token = HashMap::<u32, Vec<u32>>::new();
     let mut by_file = HashMap::<u32, Vec<u32>>::new();
     let mut postings = HashMap::<u32, Vec<u32>>::new();
-    let mut doc_lengths = Vec::new();
+    let mut doc_lengths = Vec::with_capacity(symbol_count);
     let mut total = 0usize;
     let mut posting_count = 0usize;
     let mut lower = String::new();
@@ -429,15 +498,14 @@ pub(super) fn load(g: &RustGraph, grow: &mut impl FnMut(usize) -> bool) -> T3Res
             lower.clear();
             lower.push_str(key);
             lower.make_ascii_lowercase();
-            append(map, &lower, node);
+            map.entry(pool.put(&lower)).or_default().push(node);
         }
-        pool.put(&lower);
         if tokens {
             for t in IdentifierTokens::new(&[name, qname, path]).parts() {
                 lower.clear();
                 lower.push_str(t);
                 lower.make_ascii_lowercase();
-                append(&mut by_token, &lower, node);
+                by_token.entry(pool.put(&lower)).or_default().push(node);
                 posting_count += 1;
             }
         }
@@ -480,10 +548,9 @@ pub(super) fn load(g: &RustGraph, grow: &mut impl FnMut(usize) -> bool) -> T3Res
         });
         nodes.insert(id.to_owned(), node);
         if !grow(
-            pool.bytes
+            pool.mem_bytes()
                 + symbols.len() * 68
                 + posting_count * 4
-                + pool.map.len() * 8
                 + map_bytes(&names)
                 + map_bytes(&qnames)
                 + map_bytes(&by_token)
@@ -511,7 +578,7 @@ pub(super) fn load(g: &RustGraph, grow: &mut impl FnMut(usize) -> bool) -> T3Res
         FROM cg_edges e WHERE e.worktree_id=?1"
     );
     let mut stmt = c.prepare(&sql).map_err(sqlite_err)?;
-    let mut ordered = Vec::new();
+    let mut ordered = Vec::with_capacity(edge_count);
     let mut anchors = HashMap::new();
     let mut imports = HashMap::new();
     let mut reexport_files = std::collections::HashSet::new();
@@ -586,9 +653,10 @@ pub(super) fn load(g: &RustGraph, grow: &mut impl FnMut(usize) -> bool) -> T3Res
                     })
                     .or_insert(dst_rel_str);
                 let external_lang = files.get(src_file as usize).is_some_and(|f| {
-                    ["go", "python", "typescript", "tsx", "javascript"]
-                        .iter()
-                        .any(|&lang| pool.map.get(lang) == Some(&f.lang_str))
+                    matches!(
+                        pool.str_of(f.lang_str),
+                        "go" | "python" | "typescript" | "tsx" | "javascript"
+                    )
                 });
                 if external_lang
                     && rel.is_none()
@@ -622,10 +690,9 @@ pub(super) fn load(g: &RustGraph, grow: &mut impl FnMut(usize) -> bool) -> T3Res
                 },
             ));
             if !grow(
-                pool.bytes
+                pool.mem_bytes()
                     + symbols.len() * 68
                     + posting_count * 4
-                    + pool.map.len() * 8
                     + size_of_val(ordered.as_slice())
                     + map_bytes(&names)
                     + map_bytes(&qnames)
@@ -638,14 +705,15 @@ pub(super) fn load(g: &RustGraph, grow: &mut impl FnMut(usize) -> bool) -> T3Res
         }
     }
     // Restore global row order before assigning adjacency positions and tie breaks.
-    ordered.sort_unstable_by_key(|x| x.0);
-    let mut raw: Vec<_> = ordered.into_iter().map(|(_, e)| e).collect();
+    if !ordered.is_sorted_by_key(|x| x.0) {
+        ordered.sort_unstable_by_key(|x| x.0);
+    }
     drop(nodes);
     drop(paths);
     drop(rebindings);
     let base_bytes = files.len() * size_of::<FileRecord>()
         + symbols.len() * 68
-        + raw.len() * 40
+        + ordered.len() * 40
         + posting_count * 4
         + map_bytes(&file_shas)
         + map_bytes(&names)
@@ -671,36 +739,73 @@ pub(super) fn load(g: &RustGraph, grow: &mut impl FnMut(usize) -> bool) -> T3Res
     let empty = pool.put("");
     // Assign CSR positions while the original SQLite edge order is still available
     // for equal-destination incoming probes. File anchors follow real nodes.
-    let outgoing_offsets = offsets(symbols.len(), raw.iter().map(|e| e.src_node));
+    let outgoing_offsets = offsets(symbols.len(), ordered.iter().map(|(_, e)| e.src_node));
     let mut cursor = outgoing_offsets.to_vec();
     let mut by_destination = HashMap::<u32, Vec<u32>>::new();
     let mut unresolved = HashMap::<u32, Vec<u32>>::new();
     let mut heritage = HashMap::<u32, Vec<u32>>::new();
-    let mut incoming = Vec::new();
-    for e in &mut raw {
-        let Some(next) = cursor.get_mut((e.src_node as usize).min(symbols.len())) else {
+    // Count only traversable edges. Split each destination bucket into
+    // ordinary and inherited rebound ranges before scattering in row order.
+    let skip_import = |e: &EdgeRecord, symbols: &[SymbolRecord]| {
+        e.kind() == "imports"
+            && symbols
+                .get(e.src_node as usize)
+                .is_none_or(|s| pool.str_of(s.kind_str) == "constant")
+    };
+    let mut normal_cur = vec![0u32; symbols.len()];
+    let mut rebound_cur = vec![0u32; symbols.len()];
+    for (_, e) in &ordered {
+        if e.dst_node_or_none != NONE && !skip_import(e, &symbols) {
+            let counts = if e.kind_bits & REBOUND == 0 {
+                &mut normal_cur
+            } else {
+                &mut rebound_cur
+            };
+            counts[e.dst_node_or_none as usize] += 1;
+        }
+    }
+    let mut incoming_offsets = Vec::with_capacity(symbols.len() + 1);
+    let mut total_in = 0;
+    for (normal, rebound) in normal_cur.iter_mut().zip(&mut rebound_cur) {
+        incoming_offsets.push(total_in);
+        let start = total_in;
+        let split = start + *normal;
+        total_in = split + *rebound;
+        *normal = start;
+        *rebound = split;
+    }
+    incoming_offsets.push(total_in);
+    let mut incoming_edge_ids = vec![0; total_in as usize];
+    let mut edges = vec![EdgeRecord::ZERO; ordered.len()];
+    for (_, record) in ordered {
+        let Some(next) = cursor.get_mut((record.src_node as usize).min(symbols.len())) else {
             return Ok(None);
         };
         let id = *next;
         *next += 1;
+        edges[id as usize] = record;
+        let e = &mut edges[id as usize];
         if e.kind() == "imports" && export_names.contains(&e.dst_name_str) {
             reexport_edges.push(id);
         }
         if let Some(src) = symbols.get_mut(e.src_node as usize) {
             src.callee_count = src.callee_count.saturating_add(1);
         }
-        if e.kind() == "imports"
-            && symbols
-                .get(e.src_node as usize)
-                .is_none_or(|s| pool.map.get("constant") == Some(&s.kind_str))
-        {
+        if skip_import(e, &symbols) {
             continue;
         }
         by_destination.entry(e.dst_name_str).or_default().push(id);
         if e.dst_node_or_none != NONE {
             let dst = &mut symbols[e.dst_node_or_none as usize];
             dst.caller_count = dst.caller_count.saturating_add(1);
-            incoming.push((e.dst_node_or_none, e.kind_bits & REBOUND, id));
+            let cursors = if e.kind_bits & REBOUND == 0 {
+                &mut normal_cur
+            } else {
+                &mut rebound_cur
+            };
+            let pos = &mut cursors[e.dst_node_or_none as usize];
+            incoming_edge_ids[*pos as usize] = id;
+            *pos += 1;
             if matches!(e.kind(), "extends" | "implements") && e.src_node != NONE {
                 heritage
                     .entry(e.dst_node_or_none)
@@ -724,11 +829,8 @@ pub(super) fn load(g: &RustGraph, grow: &mut impl FnMut(usize) -> bool) -> T3Res
             unresolved.entry(e.dst_name_str).or_default().push(id);
         }
     }
-    raw.sort_by_key(|e| e.src_node);
-    incoming.sort_by_key(|&(dst, rebound, _)| (dst, rebound));
-
-    let incoming_offsets = offsets(symbols.len(), incoming.iter().map(|t| t.0));
-    let mut dictionary: Vec<_> = pool.map.values().copied().collect();
+    drop((cursor, normal_cur, rebound_cur));
+    let mut dictionary: Vec<_> = (0..pool.len() as u32).collect();
     let pool = pool.finish();
     dictionary.sort_unstable_by_key(|&id| pool.get(id));
     // FTS5 computes BM25 over the complete corpus before applying overlay visibility.
@@ -796,10 +898,10 @@ pub(super) fn load(g: &RustGraph, grow: &mut impl FnMut(usize) -> bool) -> T3Res
         pool,
         files: files.into(),
         symbols: symbols.into(),
-        edges: raw.into(),
+        edges: edges.into(),
         outgoing_offsets,
-        incoming_offsets,
-        incoming_edge_ids: incoming.into_iter().map(|t| t.2).collect(),
+        incoming_offsets: incoming_offsets.into(),
+        incoming_edge_ids: incoming_edge_ids.into(),
         unresolved_by_dst_name: freeze(unresolved),
         by_destination: freeze(by_destination),
         heritage_children: freeze(heritage),
@@ -838,4 +940,29 @@ pub(super) fn load(g: &RustGraph, grow: &mut impl FnMut(usize) -> bool) -> T3Res
         }
     }
     Ok(Some(csr))
+}
+
+#[test]
+fn arena_preserves_first_ids_across_collisions_and_growth() {
+    let mut pool = Intern::default();
+    assert_eq!(pool.get(""), None);
+    assert_eq!(pool.put(""), 0);
+    let mut keys = vec![String::new()];
+    for n in 0..4096 {
+        let key = format!("名-{n:04}-🦀");
+        let id = pool.put(&key);
+        assert_eq!(id as usize, keys.len());
+        assert_eq!(pool.put(&key), id);
+        assert!(pool.len() * 10 <= pool.slots.len() * 7);
+        keys.push(key);
+    }
+    assert_eq!(pool.get("absent"), None);
+    for (id, key) in keys.iter().enumerate() {
+        assert_eq!(pool.get(key), Some(id as u32));
+        assert_eq!(pool.str_of(id as u32), key);
+    }
+    let frozen = pool.finish();
+    for (id, key) in keys.iter().enumerate() {
+        assert_eq!(frozen.get(id as u32), key);
+    }
 }

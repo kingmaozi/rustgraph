@@ -55,7 +55,6 @@ pub(super) fn load(
     let mut sites = Vec::new();
     let mut keys = HashMap::<u32, Vec<u32>>::new();
     let mut owners = HashMap::<u32, Vec<u32>>::new();
-    let used = |p: &Intern| p.bytes + p.map.len() * 8;
     if has_decls {
         // A chain per key preserves every join match, including same-line overloads.
         let mut heads = HashMap::new();
@@ -69,7 +68,7 @@ pub(super) fn load(
                 s.line_start,
             );
             next.push(heads.insert(key, node as u32).unwrap_or(NONE));
-            if !grow(used(pool) + map_bytes(&heads) + next.capacity() * 4) {
+            if !grow(pool.mem_bytes() + map_bytes(&heads) + next.capacity() * 4) {
                 return Ok(None);
             }
         }
@@ -82,13 +81,13 @@ pub(super) fn load(
         let mut rows = stmt.query([wt]).map_err(sqlite_err)?;
         while let Some(r) = rows.next().map_err(sqlite_err)? {
             let path = text(r, 1)?;
-            let Some(&(file, _)) = pool.map.get(path).and_then(|id| file_shas.get(id)) else {
+            let Some(&(file, _)) = pool.get(path).and_then(|id| file_shas.get(&id)) else {
                 continue;
             };
-            let Some(&qname_str) = pool.map.get(text(r, 2)?) else {
+            let Some(qname_str) = pool.get(text(r, 2)?) else {
                 continue;
             };
-            let Some(&kind) = pool.map.get(text(r, 3)?) else {
+            let Some(kind) = pool.get(text(r, 3)?) else {
                 continue;
             };
             let overlay = !wt.is_empty() && text(r, 0)? == wt;
@@ -109,7 +108,8 @@ pub(super) fn load(
                     sig,
                     body,
                 });
-                if !grow(used(pool) + temporary + decls.capacity() * size_of::<DeclFpEntry>()) {
+                if !grow(pool.mem_bytes() + temporary + decls.capacity() * size_of::<DeclFpEntry>())
+                {
                     return Ok(None);
                 }
                 node = next[node as usize];
@@ -122,7 +122,9 @@ pub(super) fn load(
         if d.body != NONE {
             bodies.entry(d.body).or_default().push(i as u32);
             count += 1;
-            if !grow(used(pool) + size_of_val(decls.as_slice()) + map_bytes(&bodies) + count * 4) {
+            if !grow(
+                pool.mem_bytes() + size_of_val(decls.as_slice()) + map_bytes(&bodies) + count * 4,
+            ) {
                 return Ok(None);
             }
         }
@@ -147,7 +149,7 @@ pub(super) fn load(
             evidence: pool.put(&s.evidence_kind),
         });
         grow(
-            base + used(pool)
+            base + pool.mem_bytes()
                 + size_of_val(sites.as_slice())
                 + sites.len() * 8
                 + map_bytes(&keys)
@@ -173,7 +175,7 @@ pub(super) fn load(
             weight_x10000,
         });
         grow(
-            base + used(pool)
+            base + pool.mem_bytes()
                 + size_of_val(cochange.as_slice())
                 + map_bytes(&by_file)
                 + cochange.len() * 8,
@@ -182,7 +184,8 @@ pub(super) fn load(
         return Ok(None);
     }
     let co_by_file = freeze(by_file);
-    if !grow(base + used(pool) + size_of_val(cochange.as_slice()) + index_bytes(&co_by_file)) {
+    if !grow(base + pool.mem_bytes() + size_of_val(cochange.as_slice()) + index_bytes(&co_by_file))
+    {
         return Ok(None);
     }
     Ok(Some(Loaded {
@@ -264,7 +267,13 @@ impl SideRead for GraphSnapshot {
             return Ok(Vec::new());
         };
         let mut qnames = vec![id];
-        if let Some(nodes) = c.by_name_lower.get(name.to_ascii_lowercase().as_str()) {
+        let lower = name.to_ascii_lowercase();
+        let lower_id = if lower == name {
+            Some(id)
+        } else {
+            c.find(&lower)
+        };
+        if let Some(nodes) = lower_id.and_then(|i| c.by_name_lower.get(&i)) {
             for &node in nodes {
                 let s = &c.symbols[node as usize];
                 if s.file == file && s.name_str == id {

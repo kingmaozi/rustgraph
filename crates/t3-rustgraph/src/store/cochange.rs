@@ -127,7 +127,7 @@ pub(crate) fn weight(value: u16) -> f64 {
     f64::from(value) / 10_000.0
 }
 
-fn compute(root: &Path) -> Option<Vec<Pair>> {
+fn compute(root: &Path, live_files: &HashSet<String>) -> Option<Vec<Pair>> {
     let deadline = Instant::now() + Duration::from_millis(GIT_LOG_TIMEOUT_MS);
     let prefix = if root.join(".git").exists() {
         String::new()
@@ -135,7 +135,7 @@ fn compute(root: &Path) -> Option<Vec<Pair>> {
         let s = String::from_utf8(git(root, &["rev-parse", "--show-prefix"], deadline)?).ok()?;
         s.strip_suffix('\n')?.to_owned()
     };
-    let bytes = git(
+    let mut bytes = git(
         root,
         &[
             "log",
@@ -153,6 +153,12 @@ fn compute(root: &Path) -> Option<Vec<Pair>> {
         deadline,
     )?;
     let guard = SafePathGuard::open_existing_dir_no_follow(root).ok()?;
+    // Normalize in place so paths and cache keys can borrow the log buffer.
+    for byte in &mut bytes {
+        if *byte == b'\\' {
+            *byte = b'/';
+        }
+    }
     let mut cache = HashMap::new();
     let mut singles = HashMap::new();
     let mut pairs = HashMap::<_, u32>::new();
@@ -165,26 +171,30 @@ fn compute(root: &Path) -> Option<Vec<Pair>> {
             let Ok(name) = std::str::from_utf8(name) else {
                 continue;
             };
-            let normalized = name.replace('\\', "/");
-            let Some(rel) = normalized.strip_prefix(&prefix) else {
+            let Some(rel) = name.strip_prefix(&prefix) else {
                 continue;
             };
             let p = rel.strip_prefix("./").unwrap_or(rel);
-            if *cache.entry(p.to_owned()).or_insert_with(|| {
-                !is_ignored_rel_path(p) && guard.open_regular_nofollow(p).is_ok()
-            }) {
-                files.push(Rc::<str>::from(p));
+            if !is_ignored_rel_path(p)
+                && (live_files.contains(p)
+                    || *cache
+                        .entry(p)
+                        .or_insert_with(|| guard.verify_regular_nofollow(p).is_ok()))
+            {
+                files.push(p);
             }
         }
         files.sort_unstable();
         files.dedup();
-        for (i, a) in files.iter().enumerate() {
-            *singles.entry(a.clone()).or_insert(0u32) += 1;
-            for b in &files[i + 1..] {
-                *pairs.entry((a.clone(), b.clone())).or_default() += 1;
+        for (i, &a) in files.iter().enumerate() {
+            *singles.entry(a).or_insert(0u32) += 1;
+            for &b in &files[i + 1..] {
+                *pairs.entry((a, b)).or_default() += 1;
             }
         }
     });
+    // Share long paths across retained pairs after the log buffer is dropped.
+    let mut paths = HashMap::<&str, Rc<str>>::new();
     let mut rows: Vec<_> = pairs
         .into_iter()
         .filter_map(|((a, b), count)| {
@@ -193,8 +203,8 @@ fn compute(root: &Path) -> Option<Vec<Pair>> {
             }
             let w = f64::from(count) / f64::from(singles[&a] + singles[&b] - count);
             (w >= MIN_COCHANGE_JACCARD).then(|| Pair {
-                a,
-                b,
+                a: paths.entry(a).or_insert_with(|| a.into()).clone(),
+                b: paths.entry(b).or_insert_with(|| b.into()).clone(),
                 count,
                 weight_x10000: quantize(w),
             })
@@ -238,7 +248,22 @@ pub(super) fn refresh(conn: &mut Connection, root: &Path, wt: &str, head: &str) 
     let rows = if head.is_empty() {
         Some(vec![])
     } else {
-        compute(root)
+        // A truncated scan may retain stale rows. Only trust complete scopes.
+        let mut live_files = HashSet::new();
+        if version_matches(conn, &scope_key("extractor_version", wt), EXTRACTOR_VERSION)? {
+            let sql = format!(
+                "SELECT rel_path FROM cg_files WHERE {}",
+                VisibleScope::new(wt).file_visible("cg_files", 1, true)
+            );
+            live_files = conn
+                .prepare(&sql)
+                .map_err(sqlite_err)?
+                .query_map([wt], |r| r.get::<_, String>(0))
+                .map_err(sqlite_err)?
+                .collect::<rusqlite::Result<_>>()
+                .map_err(sqlite_err)?;
+        }
+        compute(root, &live_files)
     };
     let tx = conn
         .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)

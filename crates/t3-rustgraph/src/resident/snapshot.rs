@@ -184,7 +184,16 @@ pub(crate) fn build(
     let mut grow = |n: usize| {
         n <= max - base && (n + base <= permit.bytes || permit.resize(n + base, &reserve))
     };
-    let Some(csr) = csr::load(g, &mut grow)? else {
+    let Some(csr) = csr::load(
+        g,
+        (
+            status.file_count as usize,
+            status.symbol_count as usize,
+            status.edge_count as usize,
+        ),
+        &mut grow,
+    )?
+    else {
         return Ok(None);
     };
     let mut bytes = base
@@ -635,9 +644,14 @@ impl Csr {
         {
             out.push(self.by_id[i]);
         }
+        let lower_id = if lower == target {
+            Some(id)
+        } else {
+            self.find(&lower)
+        };
         for list in [
-            self.by_name_lower.get(lower.as_str()),
-            self.by_qname_lower.get(lower.as_str()),
+            lower_id.and_then(|i| self.by_name_lower.get(&i)),
+            lower_id.and_then(|i| self.by_qname_lower.get(&i)),
             self.by_file.get(&id),
         ]
         .into_iter()
@@ -916,8 +930,9 @@ impl GraphSnapshot {
         };
         let lower = q.to_ascii_lowercase();
         let mut scores = HashMap::<u32, f64>::new();
+        let exact = c.find(&lower);
         for map in [&c.by_name_lower, &c.by_qname_lower] {
-            if let Some(ids) = map.get(lower.as_str()) {
+            if let Some(ids) = exact.and_then(|id| map.get(&id)) {
                 for &n in ids.iter() {
                     let s = &c.symbols[n as usize];
                     if accept(n) && (c.text(s.name_str) == q || c.text(s.qname_str) == q) {
@@ -933,7 +948,7 @@ impl GraphSnapshot {
             if scores.len() >= 60 {
                 break;
             }
-            if let Some(ids) = c.by_name_lower.get(c.text(id)) {
+            if let Some(ids) = c.by_name_lower.get(&id) {
                 for &n in ids.iter() {
                     if accept(n) {
                         scores.entry(n).or_insert(50.);
@@ -1020,7 +1035,11 @@ impl GraphSnapshot {
             {
                 let mut lists: Vec<_> = terms
                     .iter()
-                    .map(|&t| c.by_token.get(t).map_or(&[][..], |v| &**v))
+                    .map(|&t| {
+                        c.find(t)
+                            .and_then(|id| c.by_token.get(&id))
+                            .map_or(&[][..], |v| &**v)
+                    })
                     .collect();
                 lists.sort_by_key(|v| v.len());
                 for all in [true, false] {
@@ -1072,7 +1091,20 @@ impl GraphSnapshot {
                         }
                         matches.push((n, count, names.split_whitespace().count()));
                     }
-                    matches.sort_by_key(|&(n, count, len)| (std::cmp::Reverse(count), len, n));
+                    // Filtered FTS and overlay queries break ties by symbol ID.
+                    // Unfiltered base queries retain SQLite row order.
+                    let by_id = component
+                        || !self.stamp.active_worktree_id.is_empty()
+                        || lang.is_some()
+                        || kind.is_some();
+                    matches.sort_by_key(|&(n, count, len)| {
+                        (
+                            std::cmp::Reverse(count),
+                            len,
+                            by_id.then(|| c.text(c.symbols[n as usize].id_str)),
+                            n,
+                        )
+                    });
                     for (i, (n, _, _)) in matches.into_iter().take(limit).enumerate() {
                         let v = scores.entry(n).or_default();
                         *v = v.max(if all { 40. } else { 10. } + 9. / (1 + i) as f64);
