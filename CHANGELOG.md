@@ -7,6 +7,52 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.5.0] - 2026-12-31
+
+Milestone release covering batch R18 (`029958d`): generation-checked lazy health caching on `GraphSnapshot` and `RustGraph`, linked-worktree incremental sync acceleration while preserving `cg_wt_shares` deduplication, and Rust cross-crate `{self as alias}` re-export resolution with production-first `callers()` ordering. The `t3-rustgraph` crate keeps version `0.1.0` and `schema_version = 3` for zero-drift host ABI compatibility (`extractor_version = 17`, `edge_resolver_version = 14`).
+
+### Measured Improvement vs v0.4.0
+
+Direct Release-binary multi-loop A/B comparisons alternate the formal `v0.4.0` (`a3eb08f`) and `v0.5.0` (R18 `029958d`) Release binaries in the same environment on identical file sets; trade-offs are disclosed as measured, never hidden behind headline gains.
+
+| Metric / Dimension | v0.4.0 Baseline | v0.5.0 Measured | Net Improvement | Fixture / Scope |
+|---|---|---|---|---|
+| Linked-worktree AS1 branch-unique local edit (direct Release A/B) | wall P50 `124.04 ms` (P95 `134.59 ms`, Mean `126.20 ms`); `elapsedMs` P50 `119 ms` | wall P50 `80.66 ms` (P95 `94.65 ms`, Mean `84.57 ms`); `elapsedMs` P50 `75 ms` | wall P50 `-34.97%` (`1.54×`); `elapsedMs` P50 `-36.97%` (`1.59×`); zero coverage drop across all 4 views (`417` files / `1,442` symbols / `3,279` edges identical), DB `5,554,176 B`, `freelist_count = 0`, `cg_wt_shares = 1,080` | Direct Release A/B (`a3eb08f` vs `029958d`), 417-file multi-language 4-worktree overlay with active `s1` shares (`cg_wt_shares = 1,080`), `wt3` single-file incremental N=20 alternating (part of 200 CLI steps); pure base-inherited 4-wt (`cg_wt_shares = 0`) A1 local edit P50 `128.4 -> 76.7 ms` (`-40.3%`) |
+| Linked-worktree AS2 branch-unique new symbol / signature change (direct Release A/B) | wall P50 `126.57 ms` (P95 `158.97 ms`, Mean `133.15 ms`); `elapsedMs` P50 `121 ms` | wall P50 `94.12 ms` (P95 `113.27 ms`, Mean `101.40 ms`); `elapsedMs` P50 `91 ms` | wall P50 `-25.63%` (`1.35×`); `elapsedMs` P50 `-27.27%` (`1.38×`); pure base-inherited 4-wt (`cg_wt_shares = 0`) A2 global edit P50 `107.1 -> 77.8 ms` (`-27.3%`) | Direct Release A/B (`a3eb08f` vs `029958d`), 417-file 4-worktree overlay (`cg_wt_shares = 1,080`), `wt3` N=20 alternating |
+| Linked-worktree AS3a edit `s1` shared file (release `1080 -> 1079`) (direct Release A/B) | wall P50 `132.65 ms` (P95 `180.76 ms`, Mean `137.51 ms`) | wall P50 `95.31 ms` (P95 `113.60 ms`, Mean `97.38 ms`) | wall P50 `-28.15%` (`1.39×`); `0` orphan slots, `0` dangling shares, AS3 toggle `1080 <-> 1079` `80/80` assertions passed | Direct Release A/B (`a3eb08f` vs `029958d`), 417-file 4-worktree overlay (`cg_wt_shares = 1,080`), `wt3` N=20 alternating |
+| Linked-worktree AS3b revert `s1` shared file (re-share `1079 -> 1080`) (direct Release A/B) | wall P50 `131.50 ms` (P95 `149.10 ms`, Mean `135.02 ms`) | wall P50 `101.62 ms` (P95 `108.98 ms`, Mean `104.45 ms`) | wall P50 `-22.72%` (`1.29×`); final DB `5,554,176 B`, `freelist_count = 0`, `cg_wt_shares = 1,080` restored cleanly | Direct Release A/B (`a3eb08f` vs `029958d`), 417-file 4-worktree overlay (`cg_wt_shares = 1,080`), `wt3` N=20 alternating |
+| Large-repo health signals (`bloat_signals` & `detect_cycles`, same-generation hot) | `bloat_signals` P50 `1,083.7 µs` (P95 `1,199.0 µs`, Mean `1,081.9 µs`); `detect_cycles` P50 `522.6 µs` (P95 `585.3 µs`, Mean `524.2 µs`); `GraphSnapshot::build` P50 `20,857 µs` | `bloat_signals` P50 `4.042 µs` (P95 `7.542 µs`, Mean `4.753 µs`); `detect_cycles` P50 `3.834 µs` (P95 `6.458 µs`, Mean `4.286 µs`); `GraphSnapshot::build` P50 `20,306 µs`; Resident hot `bloat` `0.542 µs` / `cycles` `0.125 µs` | `bloat_signals` `268.10×` (`-99.63%`), `detect_cycles` `136.30×` (`-99.27%`), `GraphSnapshot::build` `-2.64%`; `Store == Resident` 100% serialized-hash identical; `open_readonly_offline` strict zero-write (`0` sidecars, identical SHA-256); trade-offs: first cold call on `GraphSnapshot` `430 µs` (`bloat`) / `385 µs` (`cycles`), `managed_bytes` `+0.29%–0.36%` (`+3.5–8.9 KB`), tiny 4-edge `module_deps` floor gives Store `detect_cycles` `1.90×` (`7.04 -> 3.71 µs`) | `large_1200` (1,200 files / 3,712 symbols / 8,079 edges / 997 `module_deps` with real module cycles & bloat items), N=30 alternating (900 samples) |
+| Cross-crate `{self as alias}` & production-first `callers()` + self-repo cold index & RO hook (direct Release A/B) | `callers("review_brief", 1, 15)` production recall `0%` (top-15 saturated by test callers); full-graph `ALL` `64.51%`; cold `index` P50 `374.76 ms` (Mean `386.62 ms`, N=10); RO `hook` P50 `5.584 ms` (N=30) | `callers("review_brief", 1, 15)` production recall `100%` (`crates/rustgraph-mcp/src/tools.rs:557` Rank #1); `calls +4` / `ALL +8` (`64.56%`); cold `index` P50 `362.73 ms` (Mean `388.30 ms`, N=10); RO `hook` P50 `5.689 ms` (N=30, `60/60` zero-write) | Production caller recall `0% -> 100%` (Rank #1), `calls +4` / `ALL +8` (`+0.05 pp`), cold `index` P50 `-3.21%` (Mean `+0.43%` noise, 1 P95 outlier at `519.96 ms`), RO `hook` `+1.88%` noise (`60/60` strict zero-write) | Direct Release A/B (`a3eb08f` vs `029958d`), fixed self-repo snapshot (75 indexed files), N=10 cold index / N=30 RO hook alternating |
+
+### Added
+
+- **Lazy generation-checked health caching (R18 `029958d`)**: Added thread-safe `OnceLock` + bounded `BloatThresholds` caching on `GraphSnapshot` and generation-checked zero-write caching on `RustGraph`, with identical deterministic tie-breakers across `Store` and `Resident` (`100%` serialized-hash match, covered in `crates/t3-rustgraph/tests/r18_resident_health_and_inc_speedup.rs`).
+- **Rust cross-crate `{self as alias}` & leading `::` alias resolution (R18 `029958d`)**: Resolved Rust re-exports that collide with submodule names as well as leading `::` paths (`calls +4` / `ALL +8` resolved edges on the self-repo snapshot, lifting full-graph resolution `64.51% -> 64.56%`).
+
+### Changed
+
+- **Production-first `callers()` ordering per BFS depth (R18 `029958d`)**: Partitioned `callers()` results production-first at each traversal depth before truncation in both `Store` and `Resident`, lifting `callers("review_brief", 1, 15)` production recall from `0% -> 100%` (`crates/rustgraph-mcp/src/tools.rs:557` strictly Rank #1).
+- **`edge_resolver_version = 14` (R18 `029958d`)**: Advanced `edge_resolver_version` from `13` to `14` in place on the first writable open; `extractor_version = 17`, `schema_version = 3`, and the `t3-rustgraph` `0.1.0` ABI lock remain unchanged, and offline readonly opens stay strictly zero-write.
+
+### Performance
+
+- **Linked-worktree incremental sync acceleration (R18 `029958d`, direct Release A/B)**: Eliminated override delete/re-clone vacuum churn, shared `InheritedRebindings` across edge resolution and PageRank, extended incremental `classify_edit` and bounded `inherited_overrides` to linked worktrees, gated `shadow_refs`, and scoped `share_candidates`/`gc_orphan` probes. Across 200 alternating CLI steps on the 417-file 4-worktree overlay with active `s1` shares (`cg_wt_shares = 1,080`), `wt3` single-file incremental wall P50 improved `-34.97%` (`1.54×`, AS1 branch-unique local edit), `-25.63%` (`1.35×`, AS2 new symbol/signature), `-28.15%` (`1.39×`, AS3a shared release `1080 -> 1079`), and `-22.72%` (`1.29×`, AS3b re-share `1079 -> 1080`), with pure base-inherited 4-wt (`cg_wt_shares = 0`) controls improving `-40.3%` (A1) and `-27.3%` (A2) — zero coverage drop, `freelist_count = 0`, `0` orphan slots, and `0` dangling shares.
+- **Large-repo health query caching (R18 `029958d`)**: On `large_1200` (1,200 files / 3,712 symbols / 8,079 edges / 997 `module_deps`, N=30 alternating, 900 samples), same-generation `RustGraph::bloat_signals` P50 dropped `1,083.7 -> 4.042 µs` (`268.10×` / `-99.63%`), `RustGraph::detect_cycles` P50 dropped `522.6 -> 3.834 µs` (`136.30×` / `-99.27%`), `GraphSnapshot::build` P50 trimmed `20,857 -> 20,306 µs` (`-2.64%`), and Resident hot queries reached `0.542 µs` (`bloat_signals`) / `0.125 µs` (`detect_cycles`) with `open_readonly_offline` strictly zero-write.
+- **Candid trade-offs disclosed**:
+  - Lazy deferral on `GraphSnapshot` shifts first-call health computation on `large_1200` to `430 µs` (`bloat_signals`) / `385 µs` (`detect_cycles`) (`build + first call` roughly neutral, subsequent same-generation hot calls `< 1 µs`), and increases `managed_bytes` by `+0.29%–0.36%` (`+3.5–8.9 KB`).
+  - Tiny module graphs (4 `module_deps` edges) hit a fixed-overhead floor (`Store` `detect_cycles` `7.04 -> 3.71 µs`, `1.90×`) versus `136.30×` on 997-edge production dependency graphs.
+  - Self-repo cold `index` N=10 alternating saw 1 P95 outlier run at `519.96 ms` (P50 `-3.21%` `374.76 -> 362.73 ms`, Mean `+0.43%` `386.62 -> 388.30 ms`); RO `hook` N=30 stayed within `+1.88%` noise (`5.584 -> 5.689 ms`, `60/60` strict zero-write).
+
+### Fixed
+
+- **Test callers saturating top-15 `callers()` output (R18 `029958d`)**: Fixed bounded `callers()` truncation where test callers crowded out production callers (`callers("review_brief", 1, 15)` production recall `0% -> 100%`, `crates/rustgraph-mcp/src/tools.rs:557` Rank #1).
+- **Submodule-colliding Rust re-exports & linked-worktree override `type_ref` pruning (R18 `029958d`)**: Fixed `{self as alias}` / leading `::` re-export resolution and restored pruned `type_ref` edges on existing linked-worktree overrides during incremental sync.
+
+### SQLite Storage & Schema Notes (schema_version = 3)
+
+- `v0.5.0` keeps `schema_version = 3`, `extractor_version = 17`, and the `t3-rustgraph` `0.1.0` ABI lock completely unchanged, with zero modifications to SQLite table definitions, indexes, `cg_worktrees` slot mapping, or `cg_wt_shares` sharing layout.
+- Only `edge_resolver_version` advances from `13` to `14`: the first writable open refreshes cross-file edge resolution in place without re-parsing unchanged files, while offline readonly opens (`t3_strict_ro` VFS) remain strictly zero-write (`0` sidecars, identical SHA-256) and backward-compatible with existing `schema_version = 3` databases.
+
 ## [0.4.0] - 2026-12-31
 
 Milestone release covering batches R14–R17 and public-repository / CI reliability upgrades. The `t3-rustgraph` crate keeps version `0.1.0` and `schema_version = 3` for zero-drift host ABI compatibility (`extractor_version = 17`, `edge_resolver_version = 13`).
@@ -161,7 +207,8 @@ First open-source release of RustGraph: standalone single-binary `rustgraph` CLI
 4. Journal and readonly protocol: `DELETE` journal mode (normally no `-wal` / `-shm` sidecars), `PRAGMA auto_vacuum = INCREMENTAL`, and the `t3_strict_ro` zero-write readonly VFS (real SQLite `SHARED` locks; never `immutable=1`).
 5. Guidance for direct SQLite readers: resolve the logical `worktree_id` to its compact `slot` through `cg_worktrees` before querying worktree-scoped rows, e.g. `SELECT coalesce((SELECT slot FROM cg_worktrees WHERE worktree_id = ?1), ?1)`; join FTS5 hits back to `cg_symbols` by `rowid` - original columns cannot be read from the contentless `cg_symbols_fts_tokens` table.
 
-[Unreleased]: https://github.com/kingmaozi/rustgraph/compare/v0.4.0...HEAD
+[Unreleased]: https://github.com/kingmaozi/rustgraph/compare/v0.5.0...HEAD
+[0.5.0]: https://github.com/kingmaozi/rustgraph/compare/v0.4.0...v0.5.0
 [0.4.0]: https://github.com/kingmaozi/rustgraph/compare/v0.3.0...v0.4.0
 [0.3.0]: https://github.com/kingmaozi/rustgraph/compare/v0.2.0...v0.3.0
 [0.2.0]: https://github.com/kingmaozi/rustgraph/compare/v0.1.0...v0.2.0
