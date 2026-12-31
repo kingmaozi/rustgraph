@@ -1,0 +1,83 @@
+name: "Call Graph Precision / False Positive"
+description: Report a missed call edge, false-positive edge, or wrong impact/test selection with a minimal snippet.
+title: "[Precision]: "
+labels: ["precision"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Help improve RustGraph's static call graph and impact precision! Both **English** and **中文** are welcome.
+        Note: RustGraph is a static Tree-sitter AST + import/receiver/type-fact resolver (not a compiler or LSP), so external dependencies, dynamic dispatch, and macro expansions are intentionally left unresolved rather than guessed by bare tail name.
+        Minimal, sanitized 10–30 line snippets directly feed into our regression test suite — please **do not** paste proprietary code or secrets.
+
+  - type: dropdown
+    id: language
+    attributes:
+      label: Language
+      options:
+        - Rust
+        - TypeScript
+        - JavaScript
+        - Python
+        - Go
+        - SQL
+        - C/C++
+        - Java
+        - Kotlin
+        - Swift
+        - Other
+    validations:
+      required: true
+
+  - type: dropdown
+    id: issue_type
+    attributes:
+      label: Issue Type
+      options:
+        - Missed call edge
+        - False-positive edge
+        - Wrong impact or test selection
+    validations:
+      required: true
+
+  - type: input
+    id: version
+    attributes:
+      label: RustGraph Version (Optional)
+      description: Output of `rustgraph --version` or commit SHA if built from source.
+      placeholder: "rustgraph 0.1.0 (or git commit SHA)"
+    validations:
+      required: false
+
+  - type: textarea
+    id: minimal_repro
+    attributes:
+      label: Minimal Reproducible Snippet (10–30 lines)
+      description: Provide a small, sanitized snippet showing the definitions, imports/aliases, and call site (include relative file paths if cross-file resolution is involved).
+      placeholder: |
+        ```rust
+        // src/service.rs
+        pub fn process_order() {}
+
+        // src/handler.rs
+        use crate::service::process_order as handle;
+        pub fn run() {
+            handle();
+        }
+        ```
+    validations:
+      required: true
+
+  - type: textarea
+    id: expected_vs_actual
+    attributes:
+      label: Expected Edges vs. Actual `rustgraph` Output
+      description: State the expected edge(s) or test/impact result and paste the actual output of `rustgraph callers <symbol>`, `rustgraph callees <symbol>`, `rustgraph impact <symbol>`, or `rustgraph select-tests`.
+      placeholder: |
+        Expected:
+        - `handler::run` -> `service::process_order`
+
+        Actual (`rustgraph callers process_order --format markdown`):
+        - (no callers returned / false-positive caller `other::fn`)
+    validations:
+      required: true

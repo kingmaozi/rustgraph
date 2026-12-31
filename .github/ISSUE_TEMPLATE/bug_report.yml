@@ -1,0 +1,78 @@
+name: Bug Report
+description: Report a crash, indexing error, MCP server issue, or unexpected CLI/graph behavior.
+title: "[Bug]: "
+labels: ["bug"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Thanks for reporting a bug! Both **English** and **中文** are welcome.
+        Please **do not** paste private keys, tokens, credentials, local secrets, or proprietary source code.
+
+  - type: input
+    id: version_install
+    attributes:
+      label: RustGraph Version & Install Method
+      description: Paste `rustgraph --version` and note how you installed it (`cargo install --git`, GitHub Release binary, or built from source with commit SHA).
+      placeholder: "rustgraph 0.1.0 (installed via cargo install --git https://github.com/kingmaozi/rustgraph rustgraph-mcp)"
+    validations:
+      required: true
+
+  - type: dropdown
+    id: os
+    attributes:
+      label: Operating System
+      options:
+        - macOS (Apple Silicon / arm64)
+        - macOS (Intel / x86_64)
+        - Linux (x86_64)
+        - Linux (arm64)
+        - Windows
+        - Other
+    validations:
+      required: true
+
+  - type: dropdown
+    id: client
+    attributes:
+      label: MCP Client / Usage Mode
+      description: Select the primary client or CLI where you observed the bug.
+      options:
+        - Claude Code
+        - Codex
+        - Cursor
+        - Antigravity
+        - Muse Code
+        - CLI
+        - Other MCP client
+    validations:
+      required: true
+
+  - type: textarea
+    id: reproduction
+    attributes:
+      label: Steps to Reproduce
+      description: Exact CLI commands, MCP tool call arguments, or minimal repository setup needed to trigger the issue.
+      placeholder: |
+        1. Run `rustgraph --root /path/to/repo index`
+        2. Run `rustgraph --root /path/to/repo search handle_request --format markdown`
+        3. Observe crash / unexpected error
+    validations:
+      required: true
+
+  - type: textarea
+    id: expected_actual
+    attributes:
+      label: Expected vs. Actual Output
+      description: Describe what you expected, paste the actual output or error message, and optionally include a redacted `rustgraph status` summary (omit private paths, keys, tokens, or sensitive source code).
+      placeholder: |
+        Expected:
+        ...
+
+        Actual:
+        ...
+
+        `rustgraph status` summary (optional, redacted):
+        ...
+    validations:
+      required: true

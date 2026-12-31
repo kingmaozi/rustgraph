@@ -1,0 +1,43 @@
+name: Feature Request
+description: Suggest a new CLI/MCP capability, language support improvement, or workflow/performance enhancement.
+title: "[Feature]: "
+labels: ["enhancement"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Feature suggestions and real-world workflow feedback are very welcome (in **English** or **中文**).
+        RustGraph focuses on single-binary, zero-network, zero-telemetry local workflows; for open-ended Q&A or design brainstorming, feel free to use [GitHub Discussions](https://github.com/kingmaozi/rustgraph/discussions).
+
+  - type: textarea
+    id: use_case
+    attributes:
+      label: Use Case & Pain Point
+      description: Describe the workflow bottleneck or problem you want to solve (e.g., AI agent context budgeting, monorepo navigation, diff-aware test selection, worktree workflows).
+      placeholder: "When navigating a large multi-language repository with an MCP client, ..."
+    validations:
+      required: true
+
+  - type: textarea
+    id: proposed_interface
+    attributes:
+      label: Proposed CLI / MCP Interface or Language Support
+      description: Outline the CLI flags, MCP tool parameters/output format, or language grammar/resolver behavior you have in mind.
+      placeholder: |
+        CLI command / flags: `rustgraph ...`
+        MCP tool / parameters: `rustgraph_...`
+        Expected behavior: ...
+    validations:
+      required: true
+
+  - type: textarea
+    id: benchmark_data
+    attributes:
+      label: Real-Repo Benchmark or Scale Context (Optional)
+      description: Optional metrics from your repository (e.g., redacted `rustgraph status` counts, `time rustgraph index`, DB size, or comparison notes). Please omit private paths or proprietary details.
+      placeholder: |
+        Repo scale: ~1,200 files (Rust + TypeScript)
+        Cold index (`time rustgraph index`): 2.1s
+        Index DB size: 48 MiB
+    validations:
+      required: false
