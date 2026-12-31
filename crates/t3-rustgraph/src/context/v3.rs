@@ -13,6 +13,8 @@ pub struct ContextRequestV3 {
     pub lang: Option<String>,
     #[serde(default)]
     pub changes: Vec<ChangedRange>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub base_files: BTreeMap<String, String>,
     #[serde(default = "default_v3_budget")]
     pub budget_bytes: usize,
     #[serde(default = "default_v3_anchors")]
@@ -111,6 +113,7 @@ impl Default for ContextRequestV3 {
             files: vec![],
             lang: None,
             changes: vec![],
+            base_files: BTreeMap::new(),
             budget_bytes: default_v3_budget(),
             max_anchors: default_v3_anchors(),
             max_evidence: default_v3_evidence(),
@@ -134,20 +137,31 @@ fn item(s: &SymbolHit, tier: u8, relation: &str) -> TieredSummaryItem {
         relation: relation.into(),
     }
 }
+fn file_symbols<'a>(
+    a: &dyn ContextAdapter,
+    cache: &'a mut HashMap<String, Vec<SymbolHit>>,
+    path: &str,
+) -> T3Result<&'a [SymbolHit]> {
+    if !cache.contains_key(path) {
+        cache.insert(path.to_owned(), a.symbols_in_file(path)?);
+    }
+    Ok(&cache[path])
+}
 fn seeds(
+    cache: &mut HashMap<String, Vec<SymbolHit>>,
     a: &dyn ContextAdapter,
     r: &ContextRequestV3,
     unknowns: &mut Vec<String>,
 ) -> T3Result<Vec<String>> {
     let mut ids = Vec::new();
     let mut seen = HashSet::new();
-    let mut add = |s: SymbolHit| {
+    let mut add = |s: &SymbolHit| {
         if r.lang
             .as_deref()
             .is_none_or(|l| same_lang_family(&s.lang, l))
             && seen.insert(s.id.clone())
         {
-            ids.push(s.id);
+            ids.push(s.id.clone());
         }
     };
     for t in r
@@ -166,12 +180,12 @@ fn seeds(
         if found.is_empty() {
             unknowns.push(format!("unmatched_term:{t}"));
         }
-        for s in found {
+        for s in &found {
             add(s);
         }
     }
     for p in &r.files {
-        let found = a.symbols_in_file(&normalize_rel_path(p))?;
+        let found = file_symbols(a, cache, &normalize_rel_path(p))?;
         if found.is_empty() {
             unknowns.push(format!("unmatched_file:{p}"));
         }
@@ -180,7 +194,7 @@ fn seeds(
         }
     }
     for c in &r.changes {
-        for s in a.symbols_in_file(&normalize_rel_path(&c.rel_path))? {
+        for s in file_symbols(a, cache, &normalize_rel_path(&c.rel_path))? {
             if (c.new_line_start, c.new_line_end) == (0, 0)
                 || s.line_start <= c.new_line_end && s.line_end >= c.new_line_start
             {
@@ -233,6 +247,7 @@ fn evidence(a: &dyn ContextAdapter, p: &ContextPackV3, cap: u32) -> T3Result<Vec
         (&a.rel_path, a.line_start, a.line_end).cmp(&(&b.rel_path, b.line_start, b.line_end))
     });
     let mut merged: Vec<EvidenceRef> = vec![];
+    let mut last_sha = None;
     for mut r in ranges {
         if let Some(last) = merged.last_mut()
             && last.rel_path == r.rel_path
@@ -245,10 +260,16 @@ fn evidence(a: &dyn ContextAdapter, p: &ContextPackV3, cap: u32) -> T3Result<Vec
             }
             continue;
         }
-        let Some(sha) = a.file_sha(&r.rel_path)? else {
+        if last_sha
+            .as_ref()
+            .is_none_or(|(path, _)| path != &r.rel_path)
+        {
+            last_sha = Some((r.rel_path.clone(), a.file_sha(&r.rel_path)?));
+        }
+        let Some((_, Some(sha))) = &last_sha else {
             continue;
         };
-        r.file_sha = sha;
+        r.file_sha.clone_from(sha);
         merged.push(r);
     }
     for r in &mut merged {
@@ -283,7 +304,8 @@ pub fn context_pack_v3(view: ContextView<'_>, req: &ContextRequestV3) -> T3Resul
     let _pin = pin(view)?;
     with_adapter(view, |a| {
         let mut unknowns = vec![];
-        let mut targets = seeds(a, req, &mut unknowns)?;
+        let mut cache = HashMap::new();
+        let mut targets = seeds(&mut cache, a, req, &mut unknowns)?;
         let cap = req.max_anchors.clamp(1, 64);
         let mut truncated = targets.len() > cap;
         targets.truncate(cap);
@@ -338,7 +360,7 @@ pub fn context_pack_v3(view: ContextView<'_>, req: &ContextRequestV3) -> T3Resul
                 }
             }
         }
-        let mut cache = HashMap::new();
+
         for (id, path, tier, relation) in callees
             .iter()
             .map(|(id, path)| (id, path, 1, "callee"))
@@ -357,16 +379,20 @@ pub fn context_pack_v3(view: ContextView<'_>, req: &ContextRequestV3) -> T3Resul
             if !seen.insert(id.clone()) {
                 continue;
             }
-            if bfs.nodes.len() + callees.len() + peers.len() <= 8 {
+            // The resident ID index can fetch one hit without hydrating an entire file.
+            if !cache.contains_key(path)
+                && (matches!(view, ContextView::Resident(_))
+                    || bfs.nodes.len() + callees.len() + peers.len() <= 8)
+            {
                 if let Some(s) = a.resolve(id)?.iter().find(|s| s.id == *id) {
                     tiered_items.push(item(s, tier, relation));
                 }
                 continue;
             }
-            if !cache.contains_key(path) {
-                cache.insert(path, a.symbols_in_file(path)?);
-            }
-            if let Some(s) = cache[path].iter().find(|s| s.id == *id) {
+            if let Some(s) = file_symbols(a, &mut cache, path)?
+                .iter()
+                .find(|s| s.id == *id)
+            {
                 tiered_items.push(item(s, tier, relation));
             }
         }
@@ -392,6 +418,7 @@ pub fn context_pack_v3(view: ContextView<'_>, req: &ContextRequestV3) -> T3Resul
                 view,
                 &ImpactBetweenRequest {
                     changes: req.changes.clone(),
+                    base_files: req.base_files.clone(),
                     max_tests: req.max_tests,
                     test_profile: req.test_profile.clone(),
                     ..Default::default()
@@ -443,12 +470,20 @@ pub fn context_pack_v3(view: ContextView<'_>, req: &ContextRequestV3) -> T3Resul
             p.truncated = true;
             p.evidence_refs.truncate(req.max_evidence);
         }
-        p.tiered_items.sort_by(|a, b| item_key(a).cmp(&item_key(b)));
+        let test_paths: HashSet<_> = p
+            .affected_files
+            .iter()
+            .filter(|p| is_test_rel_path(p))
+            .collect();
+        p.tiered_items.sort_by(|a, b| {
+            item_key(a, test_paths.contains(&a.rel_path))
+                .cmp(&item_key(b, test_paths.contains(&b.rel_path)))
+        });
         fit(&mut p, req.budget_bytes.clamp(600, 32000))?;
         Ok(p)
     })
 }
-fn item_key(s: &TieredSummaryItem) -> (u8, bool, u8, &str, u32, &str) {
+fn item_key(s: &TieredSummaryItem, is_test: bool) -> (u8, bool, u8, &str, u32, &str) {
     let priority = match s.relation.as_str() {
         "anchor" => 0,
         "obligation" | "contract" => 1,
@@ -458,7 +493,7 @@ fn item_key(s: &TieredSummaryItem) -> (u8, bool, u8, &str, u32, &str) {
     };
     (
         s.tier,
-        is_test_rel_path(&s.rel_path),
+        is_test,
         priority,
         &s.rel_path,
         s.line_start,
@@ -467,18 +502,8 @@ fn item_key(s: &TieredSummaryItem) -> (u8, bool, u8, &str, u32, &str) {
 }
 
 fn size(p: &mut ContextPackV3) -> T3Result<usize> {
-    // Only the decimal width of estimatedBytes changes when writing its value.
-    let digits = |n: usize| n.max(1).ilog10() as usize + 1;
-    let fixed = serde_json::to_vec(p)
-        .map_err(|e| t3_core::T3Error::Other(e.to_string()))?
-        .len()
-        - digits(p.estimated_bytes);
-    let mut n = fixed + 1;
-    while n != fixed + digits(n) {
-        n = fixed + digits(n);
-    }
-    p.estimated_bytes = n;
-    Ok(n)
+    p.estimated_bytes = fixed_size(json_len(p)? - digits(p.estimated_bytes));
+    Ok(p.estimated_bytes)
 }
 fn fit(p: &mut ContextPackV3, budget: usize) -> T3Result<()> {
     if size(p)? <= budget {
@@ -488,26 +513,33 @@ fn fit(p: &mut ContextPackV3, budget: usize) -> T3Result<()> {
     if p.coverage == "full" {
         p.coverage = "partial".into();
     }
-    // Binary search the longest affordable prefix at each priority level.
     macro_rules! trim {
-        ($field:expr,$min:expr) => {{
+        ($field:expr,$min:expr) => {
+            trim!($field, $min, false)
+        };
+        ($field:expr,$min:expr,$skip_empty:expr) => {{
             let min = $min;
             if $field.len() > min {
-                let mut suffix = $field.split_off(min);
+                let suffix = $field.split_off(min);
                 if size(p)? <= budget {
-                    let mut lo = 0;
-                    let mut hi = suffix.len();
-                    while lo < hi {
-                        let mid = (lo + hi).div_ceil(2);
-                        $field.extend_from_slice(&suffix[..mid]);
-                        if size(p)? <= budget {
-                            lo = mid;
-                        } else {
-                            hi = mid - 1;
+                    let mut tail = suffix.into_iter();
+                    // An omitted array gains its key and brackets with its first item.
+                    if $skip_empty && min == 0 {
+                        $field.extend(tail.next());
+                        if size(p)? > budget {
+                            $field.pop();
+                            size(p)?;
+                            return Ok(());
                         }
-                        $field.truncate(min);
                     }
-                    $field.extend(suffix.drain(..lo));
+                    let mut fixed = p.estimated_bytes - digits(p.estimated_bytes);
+                    for item in tail {
+                        fixed += json_len(&item)? + usize::from(!$field.is_empty());
+                        if fixed_size(fixed) > budget {
+                            break;
+                        }
+                        $field.push(item);
+                    }
                     size(p)?;
                     return Ok(());
                 }
@@ -554,7 +586,7 @@ fn fit(p: &mut ContextPackV3, budget: usize) -> T3Result<()> {
     trim!(p.evidence_refs, 4);
     trim!(p.unresolved_obligations, 6);
     trim!(p.contract_peers, 4);
-    trim!(p.cochange_related, 0);
+    trim!(p.cochange_related, 0, true);
     trim!(p.affected_files, 0);
     trim!(p.tiered_items, k1 + 2);
     trim!(p.evidence_refs, 2);
@@ -774,7 +806,9 @@ pub fn format_context_pack_v3(pack: &ContextPackV3, max_bytes: usize) -> String 
         .iter()
         .filter(|s| s.tier >= 1 && matches!(s.relation.as_str(), "caller" | "callee"))
         .collect();
-    calls.sort_by(|a, b| item_key(a).cmp(&item_key(b)));
+    calls.sort_by(|a, b| {
+        item_key(a, is_test_rel_path(&a.rel_path)).cmp(&item_key(b, is_test_rel_path(&b.rel_path)))
+    });
     for s in calls {
         sections[2].push(format!(
             "- T{} {} {} {}\n",

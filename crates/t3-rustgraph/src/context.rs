@@ -26,6 +26,34 @@ use crate::types::{
     RustGraphStatus, SymbolHit, extract_prompt_code_tokens,
 };
 
+#[derive(Default)]
+struct ByteCounter(usize);
+impl std::io::Write for ByteCounter {
+    fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+        self.0 += bytes.len();
+        Ok(bytes.len())
+    }
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+fn json_len<T: Serialize + ?Sized>(value: &T) -> T3Result<usize> {
+    let mut count = ByteCounter::default();
+    serde_json::to_writer(&mut count, value).map_err(|e| t3_core::T3Error::Other(e.to_string()))?;
+    Ok(count.0)
+}
+fn digits(n: usize) -> usize {
+    n.max(1).ilog10() as usize + 1
+}
+/// Least fixed point for the self-describing estimatedBytes field.
+fn fixed_size(fixed: usize) -> usize {
+    let mut n = fixed + 1;
+    while n != fixed + digits(n) {
+        n = fixed + digits(n);
+    }
+    n
+}
+
 const HARD_PATH_KEYWORDS: &[&str] = &["schema", "migration", "contract", "auth", "lock"];
 const MAX_SIBLING_CANDIDATES: usize = 96;
 const MAX_CONTEXT_BLAST_TARGETS: usize = 64;
@@ -475,6 +503,15 @@ trait ContextAdapter: foundation::SideRead {
     fn cycles(&self) -> T3Result<Vec<ModuleCycle>>;
     fn status(&self) -> T3Result<RustGraphStatus>;
     fn symbols_in_file(&self, rel_path: &str) -> T3Result<Vec<SymbolHit>>;
+    fn annotated_tests(&self, path: &str) -> T3Result<HashSet<String>> {
+        Ok(self
+            .symbols_in_file(path)?
+            .into_iter()
+            .filter(|s| test_select::test_attribute(&s.signature))
+            .map(|s| s.id)
+            .collect())
+    }
+    fn test_importers(&self, targets: &[&str]) -> T3Result<Vec<(String, String)>>;
     fn file_languages(&self) -> T3Result<Vec<(String, String)>>;
     fn module_dependencies(&self) -> T3Result<Vec<(String, String, u32)>>;
     fn has_module_deps_table(&self) -> T3Result<bool>;
@@ -556,6 +593,13 @@ impl ContextAdapter for GraphSnapshot {
 
     fn symbols_in_file(&self, rel_path: &str) -> T3Result<Vec<SymbolHit>> {
         Ok(GraphSnapshot::symbols_in_file(self, rel_path))
+    }
+
+    fn annotated_tests(&self, path: &str) -> T3Result<HashSet<String>> {
+        Ok(GraphSnapshot::annotated_tests(self, path))
+    }
+    fn test_importers(&self, targets: &[&str]) -> T3Result<Vec<(String, String)>> {
+        Ok(GraphSnapshot::test_importers(self, targets))
     }
 
     fn file_languages(&self) -> T3Result<Vec<(String, String)>> {
@@ -1128,6 +1172,36 @@ impl ContextAdapter for StoreContextSession<'_> {
                 .then_with(|| a.id.cmp(&b.id))
         });
         Ok(hits)
+    }
+
+    fn test_importers(&self, targets: &[&str]) -> T3Result<Vec<(String, String)>> {
+        if targets.is_empty() || !self.has_core_tables()? {
+            return Ok(vec![]);
+        }
+        let wt = self.graph.storage_wt();
+        let scope = VisibleScope::new(&wt);
+        let sql = format!(
+            "SELECT DISTINCT e.src_rel_path,e.dst_rel_path FROM cg_edges e
+            JOIN cg_files f ON f.rel_path=e.src_rel_path AND {}
+            JOIN cg_files df ON df.rel_path=e.dst_rel_path AND {}
+            WHERE {} AND e.edge_kind='imports' AND e.dst_name NOT GLOB 'export:*'
+            AND e.dst_rel_path IN (SELECT value FROM json_each(?2))",
+            scope.file_visible("f", 1, true),
+            scope.file_visible("df", 1, true),
+            scope.edge_visible("e", 1)
+        );
+        let paths =
+            serde_json::to_string(targets).map_err(|e| t3_core::T3Error::Other(e.to_string()))?;
+        let mut stmt = self.graph.conn.prepare_cached(&sql).map_err(sqlite_err)?;
+        let mut rows = stmt.query(params![wt, paths]).map_err(sqlite_err)?;
+        let mut hits = BTreeSet::new();
+        while let Some(row) = rows.next().map_err(sqlite_err)? {
+            let src: String = row.get(0).map_err(sqlite_err)?;
+            if test_select::is_test_path(&src) {
+                hits.insert((src, row.get(1).map_err(sqlite_err)?));
+            }
+        }
+        Ok(hits.into_iter().collect())
     }
 
     fn file_languages(&self) -> T3Result<Vec<(String, String)>> {

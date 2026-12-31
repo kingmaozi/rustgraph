@@ -41,7 +41,10 @@ pub struct ObligationTestPlan {
 type Key = (String, Option<String>);
 struct Candidate {
     bits: Vec<u64>,
+    rank: u8,
     direct: Vec<u64>,
+    transitive: Vec<u64>,
+    import: Vec<u64>,
     profile: Vec<u64>,
     cost: u32,
     failures: u32,
@@ -50,7 +53,10 @@ impl Candidate {
     fn new(n: usize) -> Self {
         let bits = vec![0; n.div_ceil(64)];
         Self {
+            rank: 0,
             direct: bits.clone(),
+            transitive: bits.clone(),
+            import: bits.clone(),
             profile: bits.clone(),
             bits,
             cost: 100,
@@ -60,11 +66,14 @@ impl Candidate {
     fn mark(&mut self, i: usize, strength: u8) {
         let mask = 1u64 << (i % 64);
         self.bits[i / 64] |= mask;
-        if strength == 3 {
-            self.direct[i / 64] |= mask;
-        } else if strength == 2 {
-            self.profile[i / 64] |= mask;
-        }
+        let signal = match strength {
+            10 => &mut self.direct,
+            6 => &mut self.transitive,
+            5 => &mut self.profile,
+            4 => &mut self.import,
+            _ => return,
+        };
+        signal[i / 64] |= mask;
     }
     fn gain(&self, covered: &[u64], obs: &[ChangeObligation]) -> u128 {
         let mut gain = 0u128;
@@ -75,8 +84,12 @@ impl Candidate {
                 let bit = 1 << (i % 64);
                 let strength = if self.direct[j] & bit != 0 {
                     10
+                } else if self.transitive[j] & bit != 0 {
+                    6
                 } else if self.profile[j] & bit != 0 {
                     5
+                } else if self.import[j] & bit != 0 {
+                    4
                 } else {
                     1
                 };
@@ -109,7 +122,7 @@ fn extension(path: &str) -> String {
     path.rsplit_once('.')
         .map_or_else(String::new, |(_, ext)| ext.to_ascii_lowercase())
 }
-fn is_test_path(path: &str) -> bool {
+pub(crate) fn is_test_path(path: &str) -> bool {
     if is_test_rel_path(path) {
         return true;
     }
@@ -133,8 +146,7 @@ fn is_test_path(path: &str) -> bool {
         _ => false,
     }
 }
-fn matches_stem(test: &str, path: &str) -> bool {
-    let stem = file_stem_lower(path);
+fn matches_stem(test: &str, lower: &str, stem: &str) -> bool {
     if stem.is_empty() {
         return false;
     }
@@ -143,14 +155,13 @@ fn matches_stem(test: &str, path: &str) -> bool {
         .strip_prefix("test_")
         .or_else(|| name.strip_prefix("tests_"))
         .unwrap_or(name);
-    if base.eq_ignore_ascii_case(&stem)
-        || strip_suffix(base).is_some_and(|b| b.eq_ignore_ascii_case(&stem))
+    if base.eq_ignore_ascii_case(stem)
+        || strip_suffix(base).is_some_and(|b| b.eq_ignore_ascii_case(stem))
     {
         return true;
     }
-    let lower = test.to_ascii_lowercase();
     stem.len() >= 3
-        && lower.match_indices(&stem).any(|(pos, _)| {
+        && lower.match_indices(stem).any(|(pos, _)| {
             let left = lower[..pos].chars().next_back();
             let right = lower[pos + stem.len()..].chars().next();
             !left.is_some_and(char::is_alphanumeric) && !right.is_some_and(char::is_alphanumeric)
@@ -190,8 +201,98 @@ fn named_test(path: &str, name: &str) -> bool {
         _ => false,
     }
 }
-fn is_direct(path: &str, name: &str) -> bool {
-    is_test_path(path) || (extension(path) == "rs" && named_test(path, name))
+fn test_name_rank(path: &str, name: &str) -> u8 {
+    if named_test(path, name) {
+        return 2;
+    }
+    if extension(path) != "rs"
+        || !is_test_path(path)
+        || name.contains("::")
+        || matches!(
+            name,
+            "new"
+                | "drop"
+                | "default"
+                | "main"
+                | "setup"
+                | "teardown"
+                | "helper"
+                | "write"
+                | "read"
+                | "put"
+                | "git"
+                | "init"
+                | "commit"
+                | "sync"
+                | "run"
+                | "cmd"
+                | "cli"
+                | "open"
+                | "build"
+                | "make"
+                | "create"
+                | "fixture"
+                | "repo"
+                | "check"
+                | "range"
+                | "state"
+                | "temp"
+                | "cleanup"
+                | "reset"
+                | "v"
+                | "hub"
+                | "root"
+                | "err"
+                | "hit"
+                | "absent"
+                | "snapshot"
+                | "clean"
+                | "scalar"
+                | "pair"
+                | "linked"
+                | "branch"
+                | "hubs"
+                | "downgrade"
+                | "token"
+                | "complete"
+                | "to_json"
+                | "assert_camel_keys"
+        )
+    {
+        return 0;
+    }
+    1
+}
+
+pub(crate) fn test_attribute(signature: &str) -> bool {
+    ["#[test]", "#[tokio::test]", "#[rstest]", "@Test"]
+        .iter()
+        .any(|attr| signature.contains(attr))
+}
+#[derive(Default)]
+struct TestRanks {
+    annotated: HashMap<String, HashSet<String>>,
+}
+impl TestRanks {
+    fn rank(&mut self, a: &dyn ContextAdapter, e: &EdgeHit) -> T3Result<Option<u8>> {
+        let path = &e.src_rel_path;
+        let test_file = is_test_path(path);
+        let rust = extension(path) == "rs";
+        if !test_file && !rust {
+            return Ok(None);
+        }
+        let mut rank = test_name_rank(path, &e.src_name);
+        if rank < 2 && (rust || matches!(extension(path).as_str(), "java" | "kt" | "kts")) {
+            if !self.annotated.contains_key(path) {
+                let ids = a.annotated_tests(path)?;
+                self.annotated.insert(path.clone(), ids);
+            }
+            if self.annotated[path].contains(&e.src_symbol_id) {
+                rank = 2;
+            }
+        }
+        Ok((test_file || rank == 2).then_some(rank))
+    }
 }
 /// Greedy weighted set cover. Changed files without obligations receive internal
 /// coverage bits so a standalone file change can still select direct tests.
@@ -267,20 +368,33 @@ pub(super) fn select(
                 }
             }
         }
+        let fallback_paths: Vec<_> = paths
+            .iter()
+            .map(|(&path, indices)| {
+                (
+                    path,
+                    indices,
+                    is_test_path(path),
+                    module_bucket_for_path(path),
+                    file_stem_lower(path),
+                )
+            })
+            .collect();
         for (test, _) in a.file_languages()? {
             if !is_test_path(&test) {
                 continue;
             }
             let module = module_bucket_for_path(&test);
-            for (&path, indices) in &paths {
-                let fallback = if is_test_path(path) {
+            let lower = test.to_ascii_lowercase();
+            let module_match = !matches!(
+                module.as_str(),
+                "root" | "tests" | "test" | "__tests__" | "spec"
+            );
+            for &(path, indices, is_test, ref bucket, ref stem) in &fallback_paths {
+                let fallback = if is_test {
                     test == path
                 } else {
-                    matches_stem(&test, path)
-                        || (!matches!(
-                            module.as_str(),
-                            "root" | "tests" | "test" | "__tests__" | "spec"
-                        ) && module_bucket_for_path(path) == module)
+                    (module_match && bucket == &module) || matches_stem(&test, &lower, stem)
                 };
                 if fallback {
                     let c = candidates
@@ -292,48 +406,119 @@ pub(super) fn select(
                 }
             }
         }
+        let mut imports: BTreeMap<String, BTreeSet<usize>> = paths
+            .iter()
+            .filter(|(p, _)| !is_test_path(p))
+            .map(|(&p, indices)| (p.to_owned(), indices.clone()))
+            .collect();
+        let mut ranks = TestRanks::default();
+        let mut collect = |bfs: &crate::MultiSeedTraversal| -> T3Result<()> {
+            for node in bfs
+                .nodes
+                .iter()
+                .filter(|n| n.min_depth == 1 && !is_test_path(&n.rel_path))
+            {
+                let mut mask = node.seed_mask;
+                while mask != 0 {
+                    if let Some(indices) =
+                        targets.get(&bfs.seeds[mask.trailing_zeros() as usize].id)
+                    {
+                        imports
+                            .entry(node.rel_path.clone())
+                            .or_default()
+                            .extend(indices);
+                    }
+                    mask &= mask - 1;
+                }
+            }
+            // BFS appends layers in order. Walk back from real tests before scoring
+            // their helpers, keeping witnesses separate for each originating seed.
+            let mut by_symbol = HashMap::new();
+            let mut reached = HashSet::new();
+            let mut unresolved = HashSet::new();
+            for w in bfs.evidence_edges.iter().rev().filter(|w| w.depth >= 1) {
+                let e = &w.edge;
+                let Some(indices) = targets.get(&bfs.seeds[w.seed_index as usize].id) else {
+                    continue;
+                };
+                let rank = match by_symbol.entry(e.src_symbol_id.as_str()) {
+                    std::collections::hash_map::Entry::Occupied(v) => *v.get(),
+                    std::collections::hash_map::Entry::Vacant(v) => *v.insert(ranks.rank(a, e)?),
+                };
+                let Some(rank) = rank else {
+                    continue;
+                };
+                let helper = rank == 0
+                    && (reached.contains(&(w.seed_index, e.src_symbol_id.as_str()))
+                        || unresolved.contains(&(
+                            w.seed_index,
+                            e.src_rel_path.as_str(),
+                            e.src_name.as_str(),
+                        )));
+                if w.depth >= 2 && (rank > 0 || helper) {
+                    if let Some(dst) = &e.dst_symbol_id {
+                        reached.insert((w.seed_index, dst.as_str()));
+                    } else {
+                        unresolved.insert((
+                            w.seed_index,
+                            e.src_rel_path.as_str(),
+                            e.dst_name.as_str(),
+                        ));
+                    }
+                }
+                if helper {
+                    continue;
+                }
+                let c = candidates
+                    .entry((e.src_rel_path.clone(), Some(e.src_name.clone())))
+                    .or_insert_with(|| Candidate::new(n));
+                c.rank = c.rank.max(rank);
+                for &i in indices {
+                    c.mark(i, if w.depth == 1 { 10 } else { 6 });
+                }
+            }
+            Ok(())
+        };
+        if let Some(walk) = walk {
+            collect(walk)?;
+        } else {
+            for chunk in targets.keys().cloned().collect::<Vec<_>>().chunks(64) {
+                collect(&multi_source_bfs(
+                    view,
+                    &MultiSeedRequest {
+                        targets: chunk.to_vec(),
+                        incoming: true,
+                        max_depth: 3,
+                        max_nodes: 16384,
+                        include_contract_peers: false,
+                    },
+                )?)?;
+            }
+        }
+        for (path, dst) in
+            a.test_importers(&imports.keys().map(String::as_str).collect::<Vec<_>>())?
+        {
+            let c = candidates
+                .entry((path, None))
+                .or_insert_with(|| Candidate::new(n));
+            for &i in &imports[&dst] {
+                c.mark(i, 4);
+            }
+        }
         Ok(())
     })?;
-    let mut direct = |bfs: &crate::MultiSeedTraversal| {
-        for w in bfs.evidence_edges.iter().filter(|w| w.depth == 1) {
-            let e = &w.edge;
-            if !is_direct(&e.src_rel_path, &e.src_name) {
-                continue;
-            }
-            let Some(indices) = targets.get(&bfs.seeds[w.seed_index as usize].id) else {
-                continue;
-            };
-            let c = candidates
-                .entry((e.src_rel_path.clone(), Some(e.src_name.clone())))
-                .or_insert_with(|| Candidate::new(n));
-            for &i in indices {
-                c.mark(i, 3);
-            }
-        }
-    };
-    if let Some(walk) = walk {
-        direct(walk);
-    } else {
-        for chunk in targets.keys().cloned().collect::<Vec<_>>().chunks(64) {
-            direct(&multi_source_bfs(
-                view,
-                &MultiSeedRequest {
-                    targets: chunk.to_vec(),
-                    incoming: true,
-                    max_depth: 1,
-                    max_nodes: 16384,
-                    include_contract_peers: false,
-                },
-            )?);
-        }
-    }
     for entry in profile.into_iter().flat_map(|p| &p.entries) {
         let rel = normalize_rel_path(&entry.rel_path);
         if rel.is_empty() {
             continue;
         }
+        let rank = entry
+            .test_symbol
+            .as_deref()
+            .map_or(0, |name| test_name_rank(&rel, name));
         let key = (rel, entry.test_symbol.clone());
         let c = candidates.entry(key).or_insert_with(|| Candidate::new(n));
+        c.rank = c.rank.max(rank);
         c.cost = entry.avg_duration_ms;
         c.failures = entry.recent_failures;
         for path in &entry.covered_paths {
@@ -342,7 +527,7 @@ pub(super) fn select(
                 && let Some(indices) = paths.get(path.as_str())
             {
                 for &i in indices {
-                    c.mark(i, 2);
+                    c.mark(i, 5);
                 }
             }
         }
@@ -357,19 +542,15 @@ pub(super) fn select(
         let mut best = None;
         let mut top = 0;
         let mut denom = 1;
-        let mut best_named = false;
+        let mut best_rank = 0;
         for (key, c) in &candidates {
             let score = c.gain(&covered, obligations);
             let cost = u128::from(c.cost.max(1));
             if score == 0 || score * denom < top * cost {
                 continue;
             }
-            let named = key
-                .1
-                .as_deref()
-                .is_some_and(|name| named_test(&key.0, name));
-            if score * denom > top * cost || named && !best_named {
-                best_named = named;
+            if score * denom > top * cost || c.rank > best_rank {
+                best_rank = c.rank;
                 top = score;
                 denom = cost;
                 best = Some((key, c));
@@ -384,8 +565,12 @@ pub(super) fn select(
             .collect();
         let reason = if c.direct.iter().any(|&v| v != 0) {
             "direct_call"
+        } else if c.transitive.iter().any(|&v| v != 0) {
+            "transitive_call"
         } else if c.profile.iter().any(|&v| v != 0) {
             "profile_coverage"
+        } else if c.import.iter().any(|&v| v != 0) {
+            "test_import"
         } else {
             "module_or_stem"
         };

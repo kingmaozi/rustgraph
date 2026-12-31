@@ -263,6 +263,7 @@ pub(super) struct Csr {
     pub extra_df: HashMap<(u32, usize), [u32; 3]>,
     pub reexport_files: std::collections::HashSet<u32>,
     pub reexport_edges: Vec<u32>,
+    pub test_imports_by_dst: Index<u32>,
     pub imports: HashMap<(u32, u32), u32>,
     pub anchors: HashMap<u32, u32>,
     pub tokens: bool,
@@ -321,6 +322,7 @@ impl Csr {
                 (self.reexport_files.capacity() + 1).next_power_of_two() * 5 + 32
             }
             + map_bytes(&self.extra_df)
+            + index_bytes(&self.test_imports_by_dst)
             + map_bytes(&self.imports)
             + map_bytes(&self.anchors)
     }
@@ -580,6 +582,8 @@ pub(super) fn load(
     let mut stmt = c.prepare(&sql).map_err(sqlite_err)?;
     let mut ordered = Vec::with_capacity(edge_count);
     let mut anchors = HashMap::new();
+    let mut test_imports = HashMap::<u32, Vec<u32>>::new();
+    let mut test_import_bytes = 0;
     let mut imports = HashMap::new();
     let mut reexport_files = std::collections::HashSet::new();
     let mut reexport_edges = Vec::new();
@@ -642,6 +646,18 @@ pub(super) fn load(
             let dst_rel_str = rel
                 .filter(|_| kind_bits & HIDDEN == 0)
                 .map_or(NONE, |p| pool.put(p));
+            // File imports survive symbol ID changes, but not file tombstones.
+            if kind == "imports"
+                && !name.starts_with("export:")
+                && crate::context::test_select::is_test_path(path)
+                && let Some(&target_file) = rel.and_then(|p| paths.get(p))
+            {
+                let dst_path_str = files[target_file as usize].path_str;
+                let bucket = test_imports.entry(dst_path_str).or_default();
+                let old = bucket.capacity();
+                bucket.push(src_file);
+                test_import_bytes += (bucket.capacity() - old) * size_of::<u32>();
+            }
             if g.has_qualifier() && kind == "imports" && dst.is_none() {
                 let key = (src_file, dst_qual_str);
                 imports
@@ -694,6 +710,8 @@ pub(super) fn load(
                     + symbols.len() * 68
                     + posting_count * 4
                     + size_of_val(ordered.as_slice())
+                    + map_bytes(&test_imports)
+                    + test_import_bytes
                     + map_bytes(&names)
                     + map_bytes(&qnames)
                     + map_bytes(&by_token)
@@ -711,7 +729,13 @@ pub(super) fn load(
     drop(nodes);
     drop(paths);
     drop(rebindings);
-    let base_bytes = files.len() * size_of::<FileRecord>()
+    for bucket in test_imports.values_mut() {
+        bucket.sort_unstable();
+        bucket.dedup();
+    }
+    let test_imports_by_dst = freeze(test_imports);
+    let base_bytes = index_bytes(&test_imports_by_dst)
+        + files.len() * size_of::<FileRecord>()
         + symbols.len() * 68
         + ordered.len() * 40
         + posting_count * 4
@@ -919,6 +943,7 @@ pub(super) fn load(
         extra_df,
         reexport_files,
         reexport_edges,
+        test_imports_by_dst,
         imports,
         anchors,
         tokens,

@@ -674,6 +674,8 @@ fn siblings(
     let mut parent_cache = HashMap::new();
     let mut owners = HashMap::new();
     let mut extra = Files::new();
+    let mut name_roots = HashMap::new();
+    let mut prefix_hits = HashMap::new();
     let mut best = BTreeMap::new();
     let seeds: Vec<_> = files
         .values()
@@ -718,30 +720,38 @@ fn siblings(
                 }
             }
         }
-        for p in paths {
-            let syms = if let Some(s) = files.get(&p) {
-                s
-            } else {
-                if !extra.contains_key(&p) {
-                    extra.insert(p.clone(), a.symbols_in_file(&p)?);
+        // Borrow cached file symbols. A large diff visits the same file for
+        // many seeds, while only a few of those candidates become hits.
+        for p in &paths {
+            if !files.contains_key(p) && !extra.contains_key(p) {
+                extra.insert(p.clone(), a.symbols_in_file(p)?);
+            }
+        }
+        for p in &paths {
+            for s in files.get(p).unwrap_or_else(|| &extra[p]) {
+                if !modified_ids.contains(s.id.as_str())
+                    && s.kind == seed.kind
+                    && same_lang_family(&s.lang, &seed.lang)
+                {
+                    candidates.insert(s.id.clone(), std::borrow::Cow::Borrowed(s));
                 }
-                &extra[&p]
-            };
-            for s in syms {
-                candidates.insert(s.id.clone(), s.clone());
             }
         }
         for s in a.resolve(&seed.name)? {
             if s.name == seed.name {
-                candidates.insert(s.id.clone(), s);
+                candidates.insert(s.id.clone(), std::borrow::Cow::Owned(s));
             }
         }
         if words.len() > 1
             && let Some(prefix) = words.first().filter(|w| w.len() >= 4)
         {
-            for s in a.search(prefix, None, Some(&seed.kind), 50)? {
+            let key = (prefix.clone(), seed.kind.clone());
+            if !prefix_hits.contains_key(&key) {
+                prefix_hits.insert(key.clone(), a.search(prefix, None, Some(&seed.kind), 50)?);
+            }
+            for s in &prefix_hits[&key] {
                 if module_bucket_for_path(&s.rel_path) == module {
-                    candidates.insert(s.id.clone(), s);
+                    candidates.insert(s.id.clone(), std::borrow::Cow::Borrowed(s));
                 }
             }
         }
@@ -758,7 +768,12 @@ fn siblings(
             let same_owner = owner_prefix(&seed.qualified_name)
                 .is_some_and(|owner| owner_prefix(&s.qualified_name) == Some(owner));
             let same_name = s.name == seed.name;
-            let paired_name = paired(&words, &roots(&s.name));
+            let paired_name = paired(
+                &words,
+                name_roots
+                    .entry(s.name.clone())
+                    .or_insert_with(|| roots(&s.name)),
+            );
             let heritage = (is_type || (!same_owner && (same_name || paired_name)))
                 && !parents.is_empty()
                 && !parents.is_disjoint(&parent_types_for_symbol(
@@ -790,6 +805,7 @@ fn siblings(
             if score < 35 {
                 continue;
             }
+            let s = s.into_owned();
             let hit = ReviewSiblingHit {
                 rel_path: s.rel_path,
                 symbol: s.qualified_name,
@@ -817,15 +833,8 @@ fn siblings(
 
 impl ReviewBrief {
     fn sync_bytes(&mut self) -> T3Result<usize> {
-        loop {
-            let n = serde_json::to_vec(self)
-                .map_err(|e| t3_core::T3Error::Other(e.to_string()))?
-                .len();
-            if self.estimated_bytes == n {
-                return Ok(n);
-            }
-            self.estimated_bytes = n;
-        }
+        self.estimated_bytes = fixed_size(json_len(self)? - digits(self.estimated_bytes));
+        Ok(self.estimated_bytes)
     }
     fn fit(&mut self, budget: usize) -> T3Result<()> {
         if self.sync_bytes()? <= budget {
@@ -842,21 +851,20 @@ impl ReviewBrief {
                     let tail = self.$field.split_off(floor);
                     self.omitted_counts.$field = total - floor;
                     if self.sync_bytes()? <= budget {
-                        let mut lo = 0;
-                        let mut hi = tail.len();
-                        while lo + 1 < hi {
-                            let mid = (lo + hi) / 2;
-                            self.$field.truncate(floor);
-                            self.$field.extend_from_slice(&tail[..mid]);
-                            self.omitted_counts.$field = total - floor - mid;
-                            if self.sync_bytes()? <= budget {
-                                lo = mid;
-                            } else {
-                                hi = mid;
+                        let mut fixed = self.estimated_bytes
+                            - digits(self.estimated_bytes)
+                            - digits(total - floor);
+                        // The original full tail is the exclusive upper bound.
+                        let upper = tail.len() - 1;
+                        for item in tail.into_iter().take(upper) {
+                            fixed += json_len(&item)? + usize::from(!self.$field.is_empty());
+                            let omitted = self.omitted_counts.$field - 1;
+                            if fixed_size(fixed + digits(omitted)) > budget {
+                                break;
                             }
+                            self.$field.push(item);
+                            self.omitted_counts.$field = omitted;
                         }
-                        self.$field.truncate(floor + lo);
-                        self.omitted_counts.$field = total - floor - lo;
                         self.sync_bytes()?;
                         return Ok(());
                     }

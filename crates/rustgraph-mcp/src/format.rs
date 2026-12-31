@@ -236,6 +236,35 @@ pub fn tests(p: &ObligationTestPlan) -> String {
     lines.join("\n")
 }
 
+pub fn evidence(r: &t3_rustgraph::ReadEvidenceReport) -> String {
+    if r.snippets.is_empty() {
+        return "No evidence snippets.".into();
+    }
+    let mut lines = Vec::with_capacity(r.snippets.len());
+    for s in &r.snippets {
+        let mut block = format!(
+            "### {}:L{}-L{} [{}]",
+            s.rel_path, s.line_start, s.line_end, s.status
+        );
+        if s.status == "ok"
+            && let Some(content) = &s.content
+        {
+            let longest = content
+                .split(|c| c != '`')
+                .map(str::len)
+                .max()
+                .unwrap_or_default();
+            let fence = "`".repeat((longest + 1).max(3));
+            block.push_str(&format!("\n{fence}\n{content}\n{fence}"));
+        }
+        lines.push(block);
+    }
+    if r.truncated {
+        lines.push("[truncated]".into());
+    }
+    lines.join("\n")
+}
+
 #[cfg(test)]
 mod checks {
     use super::*;

@@ -322,6 +322,38 @@ impl GraphSnapshot {
             .map(|f| (self.csr.text(f.path_str).to_owned(), f.line_count))
             .collect()
     }
+    pub(crate) fn annotated_tests(&self, path: &str) -> HashSet<String> {
+        let c = &self.csr;
+        c.find(path)
+            .and_then(|id| c.by_file.get(&id))
+            .into_iter()
+            .flatten()
+            .map(|&node| &c.symbols[node as usize])
+            .filter(|s| crate::context::test_select::test_attribute(c.text(s.sig_str)))
+            .map(|s| c.text(s.id_str).to_owned())
+            .collect()
+    }
+    pub(crate) fn test_importers(&self, targets: &[&str]) -> Vec<(String, String)> {
+        let mut hits = BTreeSet::new();
+        for &path in targets {
+            if let Some(files) = self
+                .csr
+                .find(path)
+                .and_then(|id| self.csr.test_imports_by_dst.get(&id))
+            {
+                for &file in files {
+                    hits.insert((
+                        self.csr
+                            .text(self.csr.files[file as usize].path_str)
+                            .to_owned(),
+                        path.to_owned(),
+                    ));
+                }
+            }
+        }
+        hits.into_iter().collect()
+    }
+
     pub(crate) fn file_languages(&self) -> Vec<(String, String)> {
         let mut files: Vec<(String, String)> = self
             .csr

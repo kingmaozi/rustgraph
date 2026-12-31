@@ -67,9 +67,14 @@ const TOOLS: [(&str, &str, &[&str], &[&str]); 12] = [
     ),
     (
         "read_evidence",
-        "Read snippets from context pack evidence references",
+        "Read snippets from context pack evidence references. Use format markdown for compact output or json (default)",
         &["refs"],
-        &["prev_stamps", "max_total_bytes", "max_bytes_per_snippet"],
+        &[
+            "prev_stamps",
+            "max_total_bytes",
+            "max_bytes_per_snippet",
+            "format",
+        ],
     ),
     (
         "review_brief",
@@ -388,13 +393,17 @@ impl Session {
                 )?,
             ),
             "context_pack" => pack(view, a),
-            "read_evidence" => encode(graph::read_evidence_fair(
-                id.canonical_root(),
-                &a.refs,
-                &a.prev_stamps,
-                size(a.max_total_bytes, 32768),
-                size(a.max_bytes_per_snippet, 4096),
-            )?),
+            "read_evidence" => render(
+                markdown,
+                format::evidence,
+                &graph::read_evidence_fair(
+                    id.canonical_root(),
+                    &a.refs,
+                    &a.prev_stamps,
+                    size(a.max_total_bytes, 32768),
+                    size(a.max_bytes_per_snippet, 4096),
+                )?,
+            ),
             "review_brief" => review(view, a, root, auto_diff),
             "cochange_peers" => render(
                 markdown,

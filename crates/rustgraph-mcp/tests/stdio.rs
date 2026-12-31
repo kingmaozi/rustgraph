@@ -611,3 +611,46 @@ fn git_removed_and_moved_imports() -> Result {
     }
     Ok(())
 }
+
+#[test]
+fn compact_evidence() -> Result {
+    let f = Fixture::new("compact")?;
+    let src = "pub fn sample() { /* ``` */ }";
+    fs::write(f.root.join("sample.rs"), src)?;
+    let mut c = Client::new(&f, false)?;
+    let list = c.request("tools/list", json!({}))?;
+    let tool = list["result"]["tools"]
+        .as_array()
+        .ok_or("tools")?
+        .iter()
+        .find(|v| v["name"] == "rustgraph_read_evidence")
+        .ok_or("evidence")?;
+    assert_eq!(
+        tool["inputSchema"]["properties"]["format"]["enum"],
+        json!(["markdown", "json"])
+    );
+    let sha = sha256_hex(src.as_bytes());
+    let stamp = format!("{sha}:1-1");
+    let reference = |id: &str, path: &str, hash: &str| json!({"id":id,"relPath":path,"fileSha":hash,"lineStart":1,"lineEnd":1,"reason":"anchor","obligationIds":[],"stamp":stamp});
+    let mut args = json!({"refs":[reference("a","sample.rs",&sha),reference("b","sample.rs",&sha),reference("c","sample.rs","old"),reference("d","absent.rs",&sha),reference("e","sample.rs",&sha)],"prev_stamps":{"b":stamp},"max_total_bytes":src.len()});
+    let raw = c.call("read_evidence", args.clone())?;
+    args["format"] = json!("json");
+    assert_eq!(raw, c.call("read_evidence", args.clone())?);
+    args["format"] = json!("markdown");
+    let md = c.call("read_evidence", args.clone())?;
+    assert_eq!(
+        md,
+        format!(
+            "### sample.rs:L1-L1 [ok]\n````\n{src}\n````\n### sample.rs:L1-L1 [unchanged]\n### sample.rs:L1-L1 [stale]\n### absent.rs:L1-L1 [missing]\n### sample.rs:L1-L1 [truncated]\n[truncated]"
+        )
+    );
+    println!("evidence JSON {}B Markdown {}B", raw.len(), md.len());
+    assert!(md.len() * 3 < raw.len());
+    assert_eq!(
+        c.call("read_evidence", json!({"refs":[],"format":"markdown"}))?,
+        "No evidence snippets."
+    );
+    args["format"] = json!("xml");
+    assert_eq!(c.tool("read_evidence", args)?["error"]["code"], -32602);
+    c.finish()
+}
