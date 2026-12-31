@@ -4,6 +4,8 @@ use crate::{AnchorDriftState, AnchorProbe, MultiSeedRequest};
 #[serde(rename_all = "camelCase")]
 pub struct ImpactBetweenRequest {
     pub changes: Vec<ChangedRange>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub base_files: BTreeMap<String, String>,
     #[serde(default)]
     pub memory_anchors: Vec<AnchorProbe>,
     #[serde(default = "default_ob_depth")]
@@ -84,6 +86,7 @@ impl Default for ImpactBetweenRequest {
     fn default() -> Self {
         Self {
             changes: vec![],
+            base_files: BTreeMap::new(),
             memory_anchors: vec![],
             max_depth: default_ob_depth(),
             max_obligations: default_max_obligations(),
@@ -104,31 +107,14 @@ fn old_path(c: &ChangedRange) -> &str {
         _ => &c.rel_path,
     }
 }
-fn collect(view: ContextView<'_>, changes: &[ChangedRange], old: bool) -> T3Result<Vec<Decl>> {
+fn intersects(start: u32, end: u32, first: u32, last: u32) -> bool {
+    (start, end) == (0, 0) || (end != 0 && first <= end && start <= last)
+}
+fn collect(view: ContextView<'_>, paths: &BTreeSet<&str>) -> T3Result<Vec<Decl>> {
     with_adapter(view, |a| {
-        let mut paths = BTreeMap::<_, Vec<_>>::new();
-        for c in changes {
-            if matches!(
-                (&c.kind, old),
-                (DiffChangeKind::Added, true) | (DiffChangeKind::Deleted, false)
-            ) {
-                continue;
-            }
-            let (path, start, end) = if old {
-                (old_path(c), c.old_line_start, c.old_line_end)
-            } else {
-                (c.rel_path.as_str(), c.new_line_start, c.new_line_end)
-            };
-            paths.entry(path).or_default().push((start, end));
-        }
         let mut out = vec![];
-        for (path, ranges) in paths {
-            let mut symbols = a.symbols_in_file(path)?;
-            symbols.retain(|hit| {
-                ranges.iter().any(|&(start, end)| {
-                    (start == 0 && end == 0) || (hit.line_start <= end && start <= hit.line_end)
-                })
-            });
+        for &path in paths {
+            let symbols = a.symbols_in_file(path)?;
             let mut fps = a.file_fingerprints(path, &symbols)?;
             for hit in symbols {
                 let (sig, body) = fps.remove(&hit.id).unwrap_or_default();
@@ -138,13 +124,121 @@ fn collect(view: ContextView<'_>, changes: &[ChangedRange], old: bool) -> T3Resu
         Ok(out)
     })
 }
+struct Provider {
+    path: String,
+    owner: String,
+    key: String,
+    line: u32,
+    file_level: bool,
+}
+fn extract_old(
+    path: &str,
+    src: &str,
+    old: &mut Vec<Decl>,
+    providers: &mut Vec<Provider>,
+) -> T3Result<()> {
+    let Some(lang) = crate::census::classify_source_path(path) else {
+        return Ok(());
+    };
+    if crate::store::is_bundled_js_ts_content(lang, src) {
+        return Ok(());
+    }
+    let mut side = crate::extract::SideFacts::default();
+    let file = crate::extract::extract_with_facts("", path, lang, src, &mut Vec::new(), &mut side)?;
+    let fps: HashMap<_, _> = side.fingerprints().collect();
+    for (owner, key, line) in side.providers() {
+        providers.push(Provider {
+            path: path.into(),
+            owner: owner.into(),
+            key: key.into(),
+            line,
+            file_level: !file.symbols.iter().any(|s| s.id == owner),
+        });
+    }
+    for s in file.symbols {
+        let (sig, body) = fps
+            .get(&(s.qualified_name.as_str(), s.kind.as_str(), s.line_start))
+            .map(|&(sig, body)| (Some(sig.to_owned()), body.map(str::to_owned)))
+            .unwrap_or_default();
+        let hit = SymbolHit {
+            id: s.id,
+            rel_path: path.into(),
+            lang: lang.as_str().into(),
+            name: s.name,
+            qualified_name: s.qualified_name,
+            kind: s.kind.as_str().into(),
+            signature: s.signature,
+            line_start: s.line_start,
+            line_end: s.line_end,
+            line_span: s.line_span,
+            param_count: s.param_count,
+            visibility: s.visibility,
+            is_exported: s.is_exported,
+            caller_count: 0,
+            callee_count: 0,
+            score: None,
+        };
+        old.push(Decl { hit, sig, body });
+    }
+    Ok(())
+}
+
+// An empty hunk side cannot match a line. Select the union of identities
+// touched on either side so its unchanged counterpart still participates.
+fn select_hunks(
+    old: &mut Vec<Decl>,
+    new: &mut Vec<Decl>,
+    changes: &[ChangedRange],
+    renames: &HashMap<String, String>,
+) {
+    let mut ranges = BTreeMap::<_, Vec<_>>::new();
+    for c in changes {
+        if c.kind != DiffChangeKind::Added {
+            ranges
+                .entry((true, old_path(c)))
+                .or_default()
+                .push((c.old_line_start, c.old_line_end));
+        }
+        if c.kind != DiffChangeKind::Deleted {
+            ranges
+                .entry((false, c.rel_path.as_str()))
+                .or_default()
+                .push((c.new_line_start, c.new_line_end));
+        }
+    }
+    let key = |d: &Decl, prior: bool| {
+        let (path, name, kind) = identity(d);
+        let mapped = if prior {
+            renames.get(path).map_or(path, String::as_str)
+        } else {
+            path
+        };
+        (mapped.to_owned(), name.to_owned(), kind.to_owned())
+    };
+    let mut selected = HashSet::new();
+    for (prior, decls) in [(true, &*old), (false, &*new)] {
+        for d in decls {
+            if ranges
+                .get(&(prior, d.hit.rel_path.as_str()))
+                .is_some_and(|rs| {
+                    rs.iter()
+                        .any(|&(s, e)| intersects(s, e, d.hit.line_start, d.hit.line_end))
+                })
+            {
+                selected.insert(key(d, prior));
+            }
+        }
+    }
+    old.retain(|d| selected.contains(&key(d, true)));
+    new.retain(|d| selected.contains(&key(d, false)));
+}
 fn identity(d: &Decl) -> (&str, &str, &str) {
     (&d.hit.rel_path, &d.hit.qualified_name, &d.hit.kind)
 }
 fn compare<'a>(
     old: &'a [Decl],
     new: &'a [Decl],
-    degraded: bool,
+    missing: &HashSet<&str>,
     renames: &HashMap<String, String>,
 ) -> Vec<(Option<&'a Decl>, Option<&'a Decl>, SymbolChangeKind)> {
     use SymbolChangeKind::*;
@@ -200,6 +294,7 @@ fn compare<'a>(
     let mut added = BTreeMap::new();
     for (i, d) in new.iter().enumerate() {
         if !used.contains(&i)
+            && !missing.contains(d.hit.rel_path.as_str())
             && let Some(b) = &d.body
         {
             added
@@ -221,7 +316,15 @@ fn compare<'a>(
     }
     for (i, d) in new.iter().enumerate() {
         if !used.contains(&i) {
-            out.push((None, Some(d), if degraded { BodyChanged } else { Added }));
+            out.push((
+                None,
+                Some(d),
+                if missing.contains(d.hit.rel_path.as_str()) {
+                    BodyChanged
+                } else {
+                    Added
+                },
+            ));
         }
     }
     out
@@ -425,26 +528,48 @@ pub(super) fn impact_between_inner(
             renames.insert(from.clone(), c.rel_path.clone());
         }
     }
-    let old = if let Some(b) = base {
-        collect(b, &changes, true)?
+    let required: BTreeSet<_> = changes
+        .iter()
+        .filter(|c| c.kind != DiffChangeKind::Added)
+        .map(old_path)
+        .filter(|p| base.is_some() || crate::census::classify_source_path(p).is_some())
+        .collect();
+    let paths = changes
+        .iter()
+        .filter(|c| c.kind != DiffChangeKind::Deleted)
+        .map(|c| c.rel_path.as_str())
+        .collect();
+    let mut providers = vec![];
+    let mut missing = HashSet::new();
+    let mut old = if let Some(b) = base {
+        collect(b, &required)?
     } else {
-        vec![]
+        let files: BTreeMap<_, _> = req
+            .base_files
+            .iter()
+            .map(|(p, s)| (normalize_rel_path(p), s))
+            .collect();
+        let mut old = vec![];
+        for &path in &required {
+            if let Some(src) = files.get(path) {
+                extract_old(path, src, &mut old, &mut providers)?;
+            } else {
+                missing.insert(renames.get(path).map_or(path, String::as_str));
+            }
+        }
+        old
     };
-    let new = collect(head, &changes, false)?;
+    let mut new = collect(head, &paths)?;
+    select_hunks(&mut old, &mut new, &changes, &renames);
+    let mut out = BTreeMap::new();
+    let mut removed = vec![];
     let mut facts = vec![];
     let mut before = vec![];
     let mut after = vec![];
-    for (d, n, mut k) in compare(&old, &new, base.is_none(), &renames) {
+    for (d, n, k) in compare(&old, &new, &missing, &renames) {
         let Some(current) = n.or(d) else { continue };
         let h = &current.hit;
         let Some(original) = d.or(n) else { continue };
-        if base.is_none()
-            && changes
-                .iter()
-                .any(|c| c.rel_path == h.rel_path && c.kind == DiffChangeKind::Added)
-        {
-            k = SymbolChangeKind::Added;
-        }
         let exported = h.is_exported || original.hit.is_exported;
         facts.push(SymbolChangeFact {
             rel_path: h.rel_path.clone(),
@@ -464,6 +589,10 @@ pub(super) fn impact_between_inner(
                     | SymbolChangeKind::SignatureChanged
             );
         if let Some(x) = d {
+            if base.is_none() && matches!(k, SymbolChangeKind::Deleted | SymbolChangeKind::Renamed)
+            {
+                removed.push((&x.hit, critical));
+            }
             before.push(Source {
                 id: &x.hit.id,
                 origin: &original.hit,
@@ -478,7 +607,9 @@ pub(super) fn impact_between_inner(
             });
         }
     }
-    let mut out = BTreeMap::new();
+    if !removed.is_empty() || !providers.is_empty() {
+        recall_old(head, &removed, &providers, &before, &changes, &mut out)?;
+    }
     let mut unknowns = BTreeSet::new();
     let mut prior = BTreeMap::new();
     if let Some(b) = base {
@@ -565,11 +696,13 @@ pub(super) fn impact_between_inner(
         } else {
             vec![]
         },
-        baseline_degraded: base.is_none(),
-        degraded_reasons: if base.is_none() {
+        baseline_degraded: !missing.is_empty(),
+        degraded_reasons: if missing.is_empty() {
+            vec![]
+        } else if missing.len() == required.len() {
             vec!["missing_base_view".into()]
         } else {
-            vec![]
+            vec!["partial_base_files".into()]
         },
         changed_symbols: facts,
         obligations,
@@ -577,5 +710,158 @@ pub(super) fn impact_between_inner(
         test_plan,
         risk_level,
         unknowns: unknowns.into_iter().collect(),
+    })
+}
+
+fn module_stem(path: &str, family: LangFamily) -> Option<&str> {
+    let path = Path::new(path);
+    let parent = path.parent().and_then(Path::file_name);
+    if family == LangFamily::Go {
+        parent.or_else(|| path.file_stem())
+    } else if matches!(
+        path.file_name()?.to_str()?,
+        "mod.rs"
+            | "index.ts"
+            | "index.tsx"
+            | "index.js"
+            | "index.mjs"
+            | "index.cjs"
+            | "__init__.py"
+    ) {
+        parent
+    } else {
+        path.file_stem()
+    }?
+    .to_str()
+}
+// rust_descend can resolve a missing last module segment as an item in
+// its parent. In that case the parent path is not proof of shadowing.
+fn rust_parent_import(import: &str, target: &str, call: &str) -> bool {
+    let Some((prefix, _)) = call.split_once("::") else {
+        return false;
+    };
+    if module_stem(target, LangFamily::Rust) != Some(prefix) {
+        return false;
+    }
+    let parent = Path::new(import);
+    let dir = if matches!(
+        parent.file_name().and_then(|s| s.to_str()),
+        Some("lib.rs" | "main.rs" | "mod.rs")
+    ) {
+        parent.parent().unwrap_or(Path::new("")).to_owned()
+    } else {
+        parent.with_extension("")
+    };
+    let module = dir.join(prefix);
+    let path = Path::new(target);
+    path == module.with_extension("rs") || path == module.join("mod.rs")
+}
+fn residual_callers(
+    a: &dyn ContextAdapter,
+    d: &SymbolHit,
+    critical: bool,
+    out: &mut Obligations,
+) -> T3Result<()> {
+    let mut names = BTreeSet::from([d.name.clone(), d.qualified_name.clone()]);
+    let family = LangFamily::from_storage(&d.lang);
+    if d.name == d.qualified_name {
+        let exports = a.reexport_files_for(&d.rel_path, &d.name)?;
+        for stem in std::iter::once(&d.rel_path)
+            .chain(&exports)
+            .filter_map(|p| module_stem(p, family))
+        {
+            names.insert(format!("{stem}::{}", d.name));
+            names.insert(format!("{stem}.{}", d.name));
+        }
+    }
+    for name in names {
+        let mut edges = a.residual_edges(&name)?;
+        edges.sort_by_key(|e| std::cmp::Reverse(e.line));
+        for e in edges.into_iter().filter(|e| e.compatible(d)) {
+            if let Some(path) = &e.imported_from
+                && path != &d.rel_path
+                && !(family == LangFamily::Go
+                    && Path::new(path).parent() == Path::new(&d.rel_path).parent())
+                && !(family == LangFamily::Rust
+                    && e.qualified
+                    && rust_parent_import(path, &d.rel_path, &e.name))
+                && !a.file_reexports(path)?
+            {
+                continue;
+            }
+            insert(
+                out,
+                ChangeObligation {
+                    id: String::new(),
+                    kind: if matches!(e.kind.as_str(), "implements" | "extends") {
+                        ObligationKind::ImplementorUpdate
+                    } else {
+                        ObligationKind::CallerUpdate
+                    },
+                    priority: if critical { "critical" } else { "high" }.into(),
+                    source_path: d.rel_path.clone(),
+                    source_symbol: d.qualified_name.clone(),
+                    target_path: e.path,
+                    target_symbol: e.caller,
+                    line: e.line,
+                    reason: format!("{} at depth 1", e.kind),
+                    satisfied: false,
+                    contract_key: None,
+                },
+            );
+        }
+    }
+    Ok(())
+}
+fn recall_old(
+    head: ContextView<'_>,
+    removed: &[(&SymbolHit, bool)],
+    providers: &[Provider],
+    before: &[Source<'_>],
+    changes: &[ChangedRange],
+    out: &mut Obligations,
+) -> T3Result<()> {
+    with_adapter(head, |a| {
+        for &(d, critical) in removed {
+            residual_callers(a, d, critical, out)?;
+        }
+        for site in providers {
+            let owner = before.iter().find(|s| s.id == site.owner);
+            let file_change = changes.iter().find(|c| {
+                old_path(c) == site.path
+                    && intersects(c.old_line_start, c.old_line_end, site.line, site.line)
+            });
+            if owner.is_none() && !(site.file_level && file_change.is_some()) {
+                continue;
+            }
+            let peers = foundation::matching(a, &site.key)?;
+            if site.file_level
+                && peers.iter().any(|p| {
+                    p.role == "provider" && file_change.is_some_and(|c| p.rel_path == c.rel_path)
+                })
+            {
+                continue;
+            }
+            for peer in peers.into_iter().filter(|p| p.role == "consumer") {
+                insert(
+                    out,
+                    ChangeObligation {
+                        id: String::new(),
+                        kind: ObligationKind::ContractConsumerUpdate,
+                        priority: "critical".into(),
+                        source_path: site.path.clone(),
+                        source_symbol: owner
+                            .map_or_else(|| site.path.clone(), |s| s.origin.qualified_name.clone()),
+                        target_path: peer.rel_path,
+                        target_symbol: Some(peer.owner_qualified_name),
+                        line: peer.line,
+                        reason: "contract provider changed".into(),
+                        satisfied: false,
+                        contract_key: Some(peer.contract_key),
+                    },
+                );
+            }
+        }
+        Ok(())
     })
 }

@@ -1,6 +1,109 @@
 use crate::Result;
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    io::{self, BufRead, BufReader, Read, Write},
+    process::Stdio,
+};
 use std::{path::Path, process::Command};
+use t3_rustgraph::census::{MAX_SOURCE_FILE_BYTES, classify_source_path};
 use t3_rustgraph::context::{ChangedRange, DiffChangeKind as Kind};
+
+pub(crate) fn base_files(
+    root: &Path,
+    base: Option<&str>,
+    changes: &[ChangedRange],
+) -> Result<BTreeMap<String, String>> {
+    let rev = base.unwrap_or("HEAD");
+    if !validate_base(rev) {
+        return Err("invalid base_ref".into());
+    }
+    let paths: BTreeSet<_> = changes
+        .iter()
+        .filter_map(|c| match &c.kind {
+            Kind::Added => None,
+            Kind::Renamed { from } => Some(from.as_str()),
+            _ => Some(c.rel_path.as_str()),
+        })
+        .filter(|p| {
+            !p.contains(['\0', '\r', '\n'])
+                && Path::new(p).components().all(|c| {
+                    matches!(
+                        c,
+                        std::path::Component::Normal(_) | std::path::Component::CurDir
+                    )
+                })
+                && classify_source_path(p).is_some()
+        })
+        .collect();
+    if paths.is_empty() {
+        return Ok(BTreeMap::new());
+    }
+    let paths: Vec<_> = paths.into_iter().take(64).collect();
+    let mut child = git(root)
+        .args(["cat-file", "--batch"])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()?;
+    let mut input = child.stdin.take().ok_or("missing batch stdin")?;
+    let output = child.stdout.take().ok_or("missing batch stdout")?;
+    // Both pipes can fill even with 64 paths. Close the writer as soon as
+    // requests are sent while draining responses independently.
+    let (sent, files) = std::thread::scope(|s| {
+        let requests = &paths;
+        let writer = s.spawn(move || -> io::Result<()> {
+            for path in requests {
+                writeln!(input, "{rev}:./{path}")?;
+            }
+            Ok(())
+        });
+        let files = read_batch(BufReader::new(output), &paths);
+        (writer.join(), files)
+    });
+    if !child.wait()?.success() {
+        return Ok(BTreeMap::new());
+    }
+    sent.map_err(|_| "batch writer failed")??;
+    files
+}
+
+fn read_batch(mut stream: impl BufRead, paths: &[&str]) -> Result<BTreeMap<String, String>> {
+    let mut files = BTreeMap::new();
+    for &path in paths {
+        let mut header = String::new();
+        stream.read_line(&mut header)?;
+        let header = header.strip_suffix('\n').ok_or("short batch header")?;
+        if header.ends_with(" missing") {
+            continue;
+        }
+        let mut fields = header.split(' ');
+        let _oid = fields.next().ok_or("missing object id")?;
+        let kind = fields.next().ok_or("missing object type")?;
+        let size = fields.next().ok_or("missing object size")?.parse::<u64>()?;
+        if fields.next().is_some() {
+            return Err("invalid batch header".into());
+        }
+        let mut payload = stream.by_ref().take(size);
+        if kind == "blob" && size <= MAX_SOURCE_FILE_BYTES {
+            let mut bytes = Vec::new();
+            payload.read_to_end(&mut bytes)?;
+            if let Ok(src) = String::from_utf8(bytes) {
+                files.insert(path.to_owned(), src);
+            }
+        } else {
+            io::copy(&mut payload, &mut io::sink())?;
+        }
+        let mut newline = [0];
+        if payload.limit() != 0 {
+            return Err("short batch payload".into());
+        }
+        stream.read_exact(&mut newline)?;
+        if newline[0] != b'\n' {
+            return Err("invalid batch separator".into());
+        }
+    }
+    Ok(files)
+}
 
 pub(crate) fn validate_base(base: &str) -> bool {
     !base.is_empty() && !base.starts_with('-') && !base.contains(['\0', '\n', '\r'])
@@ -319,4 +422,77 @@ fn quoted_bytes() -> Result<()> {
         "café\u{b}\u{7}.rs"
     );
     Ok(())
+}
+
+#[cfg(test)]
+mod batch_tests {
+    use super::*;
+    use std::{fs, path::PathBuf};
+    struct Repo(PathBuf);
+    impl Drop for Repo {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.0);
+        }
+    }
+    fn change(path: &str) -> ChangedRange {
+        ChangedRange {
+            rel_path: path.into(),
+            kind: Kind::Modified,
+            old_line_start: 0,
+            old_line_end: 0,
+            new_line_start: 0,
+            new_line_end: 0,
+        }
+    }
+    #[test]
+    fn batch_paths_and_alignment() -> Result<()> {
+        let dir = std::env::temp_dir().join(format!("rg-batch-{}", std::process::id()));
+        fs::create_dir(&dir)?;
+        let repo = Repo(dir);
+        let root = &repo.0;
+        let sub = root.join("dir space");
+        fs::create_dir(&sub)?;
+        let changes = ["a.rs", "b.rs", "c.rs", "d.rs", "z.rs"].map(change);
+        assert!(base_files(root, None, &changes)?.is_empty());
+        assert!(git(root).args(["init", "-q"]).status()?.success());
+        assert!(base_files(root, None, &changes)?.is_empty());
+        assert!(base_files(root, Some("--help"), &[]).is_err());
+        fs::write(sub.join("b.rs"), [0xff, 10])?;
+        fs::write(
+            sub.join("c.rs"),
+            vec![0; MAX_SOURCE_FILE_BYTES as usize + 1],
+        )?;
+        fs::create_dir(sub.join("d.rs"))?;
+        fs::write(sub.join("d.rs/inner.rs"), "")?;
+        fs::write(sub.join("z.rs"), "one\ntwo\0three")?;
+        let mut many = Vec::new();
+        for i in (0..70).rev() {
+            let name = format!("file{i:02}.rs");
+            fs::write(root.join(&name), &name)?;
+            many.push(change(&name));
+        }
+        assert!(git(root).args(["add", "."]).status()?.success());
+        let tree = git(root).arg("write-tree").output()?;
+        assert!(tree.status.success());
+        let tree = std::str::from_utf8(&tree.stdout)?.trim();
+        let files = base_files(&sub, Some(tree), &changes)?;
+        assert_eq!(
+            files,
+            BTreeMap::from([("z.rs".into(), "one\ntwo\0three".into())])
+        );
+        let mut rename = change("new.rs");
+        rename.kind = Kind::Renamed {
+            from: "dir space/z.rs".into(),
+        };
+        assert_eq!(
+            base_files(root, Some(tree), &[rename])?["dir space/z.rs"],
+            files["z.rs"]
+        );
+        let files = base_files(root, Some(tree), &many)?;
+        assert_eq!(files.len(), 64);
+        assert!(files.contains_key("file63.rs") && !files.contains_key("file64.rs"));
+        assert!(read_batch(&b"id blob 3\nab"[..], &["a.rs"]).is_err());
+        assert!(read_batch(&b"id blob 1\na!"[..], &["a.rs"]).is_err());
+        Ok(())
+    }
 }

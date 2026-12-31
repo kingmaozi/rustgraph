@@ -1178,3 +1178,74 @@ impl GraphSnapshot {
         out.finish()
     }
 }
+
+impl GraphSnapshot {
+    pub(crate) fn file_reexports(&self, path: &str) -> bool {
+        self.csr
+            .find(path)
+            .is_some_and(|id| self.csr.reexport_files.contains(&id))
+    }
+    pub(crate) fn reexport_files_for(&self, target: &str, name: &str) -> Vec<String> {
+        let c = &self.csr;
+        c.reexport_edges
+            .iter()
+            .filter_map(|&id| {
+                let e = &c.edges[id as usize];
+                crate::context::reexport_matches(
+                    target,
+                    name,
+                    c.text(e.dst_name_str),
+                    c.text(e.dst_qual_str),
+                    (e.dst_rel_str != NONE).then(|| c.text(e.dst_rel_str)),
+                )
+                .then(|| c.text(c.files[e.src_file as usize].path_str).to_owned())
+            })
+            .collect::<BTreeSet<_>>()
+            .into_iter()
+            .collect()
+    }
+    pub(crate) fn residual_edges(&self, name: &str) -> Vec<crate::context::ResidualEdge> {
+        let c = &self.csr;
+        let Some(key) = c.find(name) else {
+            return vec![];
+        };
+        c.by_destination
+            .get(&key)
+            .into_iter()
+            .flatten()
+            .filter_map(|&id| {
+                let e = &c.edges[id as usize];
+                if e.dst_node_or_none != NONE
+                    || e.kind_bits & csr::HIDDEN != 0
+                    || !matches!(e.kind(), "calls" | "call" | "implements" | "extends")
+                {
+                    return None;
+                }
+                let qualified = !c.text(e.dst_qual_str).is_empty();
+                let probe = if qualified { e.dst_qual_str } else { key };
+                let imported_from = c
+                    .imports
+                    .get(&(e.src_file, probe))
+                    .copied()
+                    .filter(|&p| p != NONE)
+                    .map(|p| c.text(p).to_owned());
+                let f = &c.files[e.src_file as usize];
+                Some(crate::context::ResidualEdge {
+                    imported_from,
+                    path: c.text(f.path_str).into(),
+                    lang: c.text(f.lang_str).into(),
+                    caller: c
+                        .symbols
+                        .get(e.src_node as usize)
+                        .map(|s| c.text(s.qname_str).into()),
+                    line: e.line,
+                    kind: e.kind().into(),
+                    name: name.into(),
+                    qualified,
+                    method: e.kind_bits & csr::METHOD_SCOPE != 0,
+                    generic: e.kind_bits & csr::METHOD_GENERIC_SCOPE != 0,
+                })
+            })
+            .collect()
+    }
+}

@@ -25,6 +25,8 @@ fn default_review_max_tests() -> usize {
 #[serde(rename_all = "camelCase")]
 pub struct ReviewBriefRequest {
     pub changes: Vec<ChangedRange>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub base_files: BTreeMap<String, String>,
     #[serde(default)]
     pub memory_anchors: Vec<AnchorProbe>,
     #[serde(default)]
@@ -44,6 +46,7 @@ impl Default for ReviewBriefRequest {
     fn default() -> Self {
         Self {
             changes: vec![],
+            base_files: BTreeMap::new(),
             memory_anchors: vec![],
             arch_rules: None,
             budget_bytes: default_review_brief_bytes(),
@@ -275,6 +278,7 @@ pub fn review_brief(
         head,
         &ImpactBetweenRequest {
             changes: changes.clone(),
+            base_files: req.base_files.clone(),
             memory_anchors: req.memory_anchors.clone(),
             max_depth: req.max_depth.clamp(1, 4),
             max_obligations: usize::MAX,

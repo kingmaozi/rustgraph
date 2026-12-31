@@ -188,6 +188,8 @@ pub(super) struct Csr {
     pub avg_length: f64,
     pub corpus_size: usize,
     pub extra_df: HashMap<(u32, usize), [u32; 3]>,
+    pub reexport_files: std::collections::HashSet<u32>,
+    pub reexport_edges: Vec<u32>,
     pub imports: HashMap<(u32, u32), u32>,
     pub anchors: HashMap<u32, u32>,
     pub tokens: bool,
@@ -239,7 +241,15 @@ impl Csr {
         for m in [&self.by_name_lower, &self.by_qname_lower, &self.by_token] {
             n += index_bytes(m) + m.keys().map(|s| s.len()).sum::<usize>();
         }
-        n + map_bytes(&self.extra_df) + map_bytes(&self.imports) + map_bytes(&self.anchors)
+        n + self.reexport_edges.capacity() * size_of::<u32>()
+            + if self.reexport_files.is_empty() {
+                0
+            } else {
+                (self.reexport_files.capacity() + 1).next_power_of_two() * 5 + 32
+            }
+            + map_bytes(&self.extra_df)
+            + map_bytes(&self.imports)
+            + map_bytes(&self.anchors)
     }
     pub fn hit(&self, node: u32) -> Option<SymbolHit> {
         let s = self.symbols.get(node as usize)?;
@@ -504,6 +514,9 @@ pub(super) fn load(g: &RustGraph, grow: &mut impl FnMut(usize) -> bool) -> T3Res
     let mut ordered = Vec::new();
     let mut anchors = HashMap::new();
     let mut imports = HashMap::new();
+    let mut reexport_files = std::collections::HashSet::new();
+    let mut reexport_edges = Vec::new();
+    let mut export_names = std::collections::HashSet::new();
     let mut external = std::collections::HashSet::new();
     for scope_id in std::iter::once(wt).chain((!wt.is_empty()).then_some("")) {
         let mut rows = stmt.query([scope_id]).map_err(sqlite_err)?;
@@ -584,6 +597,10 @@ pub(super) fn load(g: &RustGraph, grow: &mut impl FnMut(usize) -> bool) -> T3Res
                 {
                     external.insert(key);
                 }
+            }
+            if kind == "imports" && name.starts_with("export:") {
+                export_names.insert(pool.put(name));
+                reexport_files.insert(files[src_file as usize].path_str);
             }
             let dst_name_str = pool.put(name);
             let dst_qname_str = symbols
@@ -666,6 +683,9 @@ pub(super) fn load(g: &RustGraph, grow: &mut impl FnMut(usize) -> bool) -> T3Res
         };
         let id = *next;
         *next += 1;
+        if e.kind() == "imports" && export_names.contains(&e.dst_name_str) {
+            reexport_edges.push(id);
+        }
         if let Some(src) = symbols.get_mut(e.src_node as usize) {
             src.callee_count = src.callee_count.saturating_add(1);
         }
@@ -795,6 +815,8 @@ pub(super) fn load(g: &RustGraph, grow: &mut impl FnMut(usize) -> bool) -> T3Res
         avg_length,
         corpus_size,
         extra_df,
+        reexport_files,
+        reexport_edges,
         imports,
         anchors,
         tokens,

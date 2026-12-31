@@ -432,6 +432,11 @@ pub use foundation::{cochange_peers, contract_peers, hook_recall_readonly, verif
 pub(crate) mod bfs;
 pub use bfs::multi_source_bfs;
 trait ContextAdapter: foundation::SideRead {
+    fn file_reexports(&self, path: &str) -> T3Result<bool>;
+    fn reexport_files_for(&self, target: &str, name: &str) -> T3Result<Vec<String>>;
+
+    fn residual_edges(&self, name: &str) -> T3Result<Vec<ResidualEdge>>;
+
     fn file_fingerprints(&self, path: &str, symbols: &[SymbolHit]) -> T3Result<FileFingerprints> {
         let mut result = HashMap::new();
         if self.has_decls()? {
@@ -478,6 +483,17 @@ trait ContextAdapter: foundation::SideRead {
 }
 
 impl ContextAdapter for GraphSnapshot {
+    fn file_reexports(&self, path: &str) -> T3Result<bool> {
+        Ok(GraphSnapshot::file_reexports(self, path))
+    }
+    fn reexport_files_for(&self, target: &str, name: &str) -> T3Result<Vec<String>> {
+        Ok(GraphSnapshot::reexport_files_for(self, target, name))
+    }
+
+    fn residual_edges(&self, name: &str) -> T3Result<Vec<ResidualEdge>> {
+        Ok(GraphSnapshot::residual_edges(self, name))
+    }
+
     fn batch_neighbors(
         &self,
         ids: &[String],
@@ -838,6 +854,101 @@ impl<'a> StoreContextSession<'a> {
 }
 
 impl ContextAdapter for StoreContextSession<'_> {
+    fn file_reexports(&self, path: &str) -> T3Result<bool> {
+        let wt = self.graph.storage_wt();
+        let sql = format!(
+            "SELECT EXISTS(SELECT 1 FROM cg_edges e WHERE e.src_rel_path=?2 AND e.edge_kind='imports' AND e.dst_name GLOB 'export:*' AND {})",
+            VisibleScope::new(&wt).edge_visible("e", 1)
+        );
+        self.graph
+            .conn
+            .query_row(&sql, params![wt, path], |r| r.get(0))
+            .map_err(sqlite_err)
+    }
+    fn reexport_files_for(&self, target: &str, name: &str) -> T3Result<Vec<String>> {
+        if !self.has_core_tables()? {
+            return Ok(vec![]);
+        }
+        let wt = self.graph.storage_wt();
+        let qual = if self.graph.has_qualifier() {
+            "e.dst_qualifier"
+        } else {
+            "''"
+        };
+        let sql = format!(
+            "SELECT e.src_rel_path,e.dst_name,{qual},e.dst_rel_path FROM cg_edges e WHERE e.edge_kind='imports' AND e.dst_name GLOB 'export:*' AND {}",
+            VisibleScope::new(&wt).edge_visible("e", 1)
+        );
+        let mut stmt = self.graph.conn.prepare_cached(&sql).map_err(sqlite_err)?;
+        let mut rows = stmt.query([wt]).map_err(sqlite_err)?;
+        let mut paths = BTreeSet::new();
+        while let Some(r) = rows.next().map_err(sqlite_err)? {
+            if reexport_matches(
+                target,
+                name,
+                &r.get::<_, String>(1).map_err(sqlite_err)?,
+                &r.get::<_, String>(2).map_err(sqlite_err)?,
+                r.get::<_, Option<String>>(3)
+                    .map_err(sqlite_err)?
+                    .as_deref(),
+            ) {
+                paths.insert(r.get(0).map_err(sqlite_err)?);
+            }
+        }
+        Ok(paths.into_iter().collect())
+    }
+
+    fn residual_edges(&self, name: &str) -> T3Result<Vec<ResidualEdge>> {
+        let g = self.graph;
+        if !self.has_core_tables()? {
+            return Ok(vec![]);
+        }
+        let wt = g.storage_wt();
+        let scope = VisibleScope::new(&wt);
+        let qualifier = if g.has_qualifier() {
+            "e.dst_qualifier"
+        } else {
+            "''"
+        };
+        let marker = if g.has_scope_rel() {
+            "e.dst_scope_rel"
+        } else {
+            "''"
+        };
+        let imported = if g.has_qualifier() {
+            format!("(SELECT CASE WHEN count(DISTINCT coalesce(i.dst_rel_path,''))=1 THEN min(i.dst_rel_path) END
+              FROM cg_edges i WHERE i.src_rel_path=e.src_rel_path AND i.edge_kind='imports'
+              AND i.dst_symbol_id IS NULL AND i.dst_qualifier=coalesce(nullif(e.dst_qualifier,''),e.dst_name)
+              AND {})",scope.edge_visible("i",1))
+        } else {
+            "NULL".into()
+        };
+        let sql=format!("SELECT e.src_rel_path,f.lang,s.qualified_name,e.line,e.edge_kind,e.dst_name,{qualifier},{marker},{imported}
+            FROM cg_edges e JOIN cg_files f ON f.rel_path=e.src_rel_path AND {}
+            LEFT JOIN cg_symbols s ON s.id=e.src_symbol_id
+            WHERE e.dst_symbol_id IS NULL AND e.dst_name=?2 AND {}
+            AND e.edge_kind IN ('calls','call','implements','extends')",scope.file_visible("f",1,true),scope.edge_visible("e",1));
+        let mut stmt = g.conn.prepare_cached(&sql).map_err(sqlite_err)?;
+        stmt.query_map(params![wt, name], |r| {
+            let marker: String = r.get(7)?;
+            Ok(ResidualEdge {
+                imported_from: r.get(8)?,
+                path: r.get(0)?,
+                lang: r.get(1)?,
+                caller: r.get(2)?,
+                line: r.get(3)?,
+                kind: r.get(4)?,
+                name: r.get(5)?,
+                qualified: !r.get::<_, String>(6)?.is_empty(),
+                method: marker == "@method",
+                generic: marker == "@method:generic",
+            })
+        })
+        .map_err(sqlite_err)?
+        .collect::<rusqlite::Result<_>>()
+        .map_err(sqlite_err)
+    }
+
     fn file_fingerprints(&self, path: &str, _symbols: &[SymbolHit]) -> T3Result<FileFingerprints> {
         let mut result = HashMap::new();
         if foundation::SideRead::has_decls(self)? {
@@ -2677,3 +2788,72 @@ type FileFingerprints = HashMap<String, (Option<String>, Option<String>)>;
 
 mod review_brief;
 pub use review_brief::*;
+
+pub(crate) struct ResidualEdge {
+    pub imported_from: Option<String>,
+    pub path: String,
+    pub lang: String,
+    pub caller: Option<String>,
+    pub line: u32,
+    pub kind: String,
+    pub name: String,
+    pub qualified: bool,
+    pub method: bool,
+    pub generic: bool,
+}
+pub(crate) fn reexport_matches(
+    target: &str,
+    name: &str,
+    export: &str,
+    alias: &str,
+    dest: Option<&str>,
+) -> bool {
+    dest == Some(target)
+        || alias == name
+        || export == "export:*"
+        || export
+            .strip_prefix("export:")
+            .and_then(|s| s.strip_suffix(name))
+            .is_some_and(|prefix| {
+                prefix.is_empty() || prefix.ends_with("::") || prefix.ends_with('.')
+            })
+}
+
+fn rust_crate_root(path: &str) -> Option<&str> {
+    if path.starts_with("src/") {
+        return Some("");
+    }
+    if let Some((root, _)) = path.split_once("/src/") {
+        return Some(root);
+    }
+    (!path.starts_with("tests/") && !path.contains("/tests/")).then_some("")
+}
+impl ResidualEdge {
+    fn compatible(&self, d: &SymbolHit) -> bool {
+        let same = self.path == d.rel_path;
+        let family = LangFamily::from_storage(&d.lang);
+        let package = family == LangFamily::Go
+            && Path::new(&self.path).parent() == Path::new(&d.rel_path).parent();
+        let restricted = family == LangFamily::Rust
+            && d.visibility == "pub_restricted"
+            && rust_crate_root(&self.path)
+                .is_some_and(|root| Some(root) == rust_crate_root(&d.rel_path));
+        let cross_file = d.is_exported || restricted;
+        same_lang_family(&self.lang, &d.lang)
+            && (same || package || cross_file)
+            && (self.qualified || !is_test_rel_path(&d.rel_path) || is_test_rel_path(&self.path))
+            && (if self.qualified {
+                self.name == d.qualified_name || (d.name == d.qualified_name && self.name != d.name)
+            } else {
+                self.name == d.name
+            })
+            && crate::query::method_compatible(
+                family,
+                self.method,
+                self.generic,
+                same,
+                d.kind == "method",
+                cross_file,
+            )
+    }
+}

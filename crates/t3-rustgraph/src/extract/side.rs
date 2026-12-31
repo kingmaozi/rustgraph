@@ -438,3 +438,22 @@ impl WalkCtx<'_> {
         }
     }
 }
+
+impl SideFacts {
+    pub(crate) fn fingerprints(
+        &self,
+    ) -> impl Iterator<Item = ((&str, &str, u32), (&str, Option<&str>))> {
+        self.decls.iter().map(|d| {
+            (
+                (d.qname.as_str(), d.kind.as_str(), d.line),
+                (d.sig.as_str(), d.body.as_deref()),
+            )
+        })
+    }
+    pub(crate) fn providers(&self) -> impl Iterator<Item = (&str, &str, u32)> {
+        self.sites
+            .iter()
+            .filter(|s| s.role == "provider" && s.evidence != "dynamic_unknown")
+            .map(|s| (s.owner.as_str(), s.key.as_str(), s.line))
+    }
+}

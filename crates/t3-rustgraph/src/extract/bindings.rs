@@ -1340,26 +1340,109 @@ impl<'a> WalkCtx<'a> {
                 }
             }
         }
-        let imp = self
-            .edges
-            .iter()
-            .filter(|e| e.edge_kind == E::Imports && !e.dst_qualifier.is_empty())
-            .map(|e| e.dst_qualifier.clone());
-        let names: HashSet<_> = self
-            .symbols
-            .iter()
-            .map(|s| s.name.clone())
-            .chain(imp)
-            .collect();
+        const RUST_METHODS: &str = "map_or map_or_else to_vec into_boxed_slice into_boxed_str with_capacity \
+            reserve shrink_to_fit saturating_add saturating_sub checked_add checked_sub \
+            wrapping_add to_ascii_lowercase to_ascii_uppercase eq_ignore_ascii_case \
+            is_ascii_whitespace is_ascii_alphanumeric is_ascii_digit rsplit_once \
+            split_once split_whitespace split_ascii_whitespace rsplit trim_start_matches \
+            trim_end_matches trim_matches floor_char_boundary ceil_char_boundary push_str \
+            extend_from_slice copy_from_slice sort_unstable sort_unstable_by_key \
+            binary_search binary_search_by dedup_by entry or_default or_insert \
+            or_insert_with and_modify into_values into_keys values keys cloned copied \
+            peekable peek filter_map find_map position rposition step_by chain cycle \
+            take_while skip_while flatten inspect for_each try_for_each try_fold \
+            min_by_key max_by_key cmp total_cmp abs_diff";
+        const PY_BUILTINS: &str = "len range enumerate zip map filter sorted reversed sum min max abs round pow \
+            divmod any all isinstance issubclass hasattr getattr setattr delattr callable \
+            type id hash repr str int float bool bytes bytearray list tuple dict set \
+            frozenset object print input open iter next slice chr ord hex oct bin format \
+            vars dir globals locals super";
+        const PY_METHODS: &str = "append extend insert pop remove clear index count sort reverse copy keys \
+            values items setdefault popitem add discard union intersection difference \
+            strip lstrip rstrip split rsplit splitlines join replace find rfind startswith \
+            endswith lower upper title capitalize casefold encode decode isdigit isalpha \
+            isalnum isspace islower isupper removeprefix removesuffix zfill partition \
+            rpartition";
+        const GO_BUILTINS: &str = "make new len cap append copy delete close panic recover complex real imag \
+            clear min max print println";
+        const GO_PACKAGES: &str = "fmt strings strconv bytes errors sort slices maps math time context sync os io \
+            bufio path/filepath log encoding/json path regexp unicode reflect net/url \
+            sync/atomic io/fs";
+        let rust_std = |path: &str| {
+            matches!(
+                path.trim_start_matches("::").split("::").next(),
+                Some("std" | "core" | "alloc")
+            )
+        };
+        let mut names: HashSet<_> = self.symbols.iter().map(|s| s.name.clone()).collect();
+        let mut rust_std_imports = HashSet::new();
+        let mut wildcard = false;
+        let mut go_std = HashSet::new();
+        for e in self.edges.iter().filter(|e| e.edge_kind == E::Imports) {
+            if e.dst_qualifier.is_empty() {
+                wildcard |= self.lang == L::Rust && !rust_std(&e.dst_scope_rel);
+                continue;
+            }
+            match self.lang {
+                L::Rust if rust_std(&e.dst_scope_rel) => {
+                    if e.dst_qualifier != "HashMap" {
+                        rust_std_imports.insert(e.dst_qualifier.clone());
+                    }
+                }
+                L::Go if has_word(GO_PACKAGES, &e.dst_scope_rel) => {
+                    go_std.insert(e.dst_qualifier.clone());
+                }
+                _ => {
+                    names.insert(e.dst_qualifier.clone());
+                }
+            }
+        }
         self.edges.retain(|e| {
             let tail = tail_ident(&e.dst_name);
             let (tl, ql) = (
                 tail.to_ascii_lowercase(),
                 e.dst_qualifier.to_ascii_lowercase(),
             );
+            let qual = e.dst_qualifier.trim_start_matches("::");
+            let head = qual.split("::").next().unwrap_or_default();
             let noise = match self.lang {
                 L::Rust => {
-                    (ql.is_empty() && has_word(RS, &tl)) || has_word("box vec arc rc string", &ql)
+                    let scope = e
+                        .dst_scope_rel
+                        .strip_prefix("@factory:")
+                        .unwrap_or(&e.dst_scope_rel);
+                    let project =
+                        scope.contains("::") && !scope.starts_with('@') && !rust_std(scope);
+                    (ql.is_empty()
+                        && (has_word(RS, &tl)
+                            || (e.dst_scope_rel == "@method" && has_word(RUST_METHODS, &tail))))
+                        || (!ql.is_empty()
+                            && !project
+                            && tail_ident(qual) != "HashMap"
+                            && (rust_std(qual)
+                                || rust_std(scope)
+                                || rust_std_imports.contains(head)
+                                || matches!(
+                                    qual,
+                                    "Box" | "Vec" | "Arc" | "Rc" | "String" | "serde_json"
+                                )
+                                || (!wildcard
+                                    && matches!(
+                                        qual,
+                                        "Option" | "Result" | "Default" | "str" | "slice" | "char"
+                                    ))))
+                }
+                L::Python => {
+                    ql.is_empty()
+                        && if e.dst_scope_rel == "@method" {
+                            has_word(PY_METHODS, &tail)
+                        } else {
+                            has_word(PY_BUILTINS, &tail)
+                        }
+                }
+                L::Go => {
+                    (ql.is_empty() && e.dst_scope_rel.is_empty() && has_word(GO_BUILTINS, &tail))
+                        || go_std.contains(&e.dst_qualifier)
                 }
                 L::JavaScript | L::TypeScript | L::Tsx => {
                     e.dst_scope_rel != "@method:generic"
@@ -1371,6 +1454,7 @@ impl<'a> WalkCtx<'a> {
                 || !noise
                 || names.contains(&tail)
                 || names.contains(&e.dst_qualifier)
+                || (self.lang == L::Rust && !head.is_empty() && names.contains(head))
         });
     }
 }

@@ -509,3 +509,105 @@ fn compact_formats_and_cli() -> Result {
     }
     client.finish()
 }
+
+#[test]
+fn review_from_git_objects() -> Result {
+    let f = Fixture::new("base-files")?;
+    fs::write(f.root.join("caller.rs"), "fn caller(){leaf();}")?;
+    let mut cmd = Command::new("git");
+    for (k, _) in std::env::vars_os() {
+        if k.as_encoded_bytes().starts_with(b"GIT_") {
+            cmd.env_remove(k);
+        }
+    }
+    let tree = cmd.current_dir(&f.root).arg("write-tree").output()?;
+    assert!(tree.status.success());
+    let base = String::from_utf8(tree.stdout)?;
+    for (src, kind) in [
+        ("pub fn leaf(x:i32) {}\n", "signature_changed"),
+        ("", "deleted"),
+        ("// note\npub fn leaf() {}\n", ""),
+    ] {
+        fs::write(f.root.join("lib.rs"), src)?;
+        let mut c = Client::new(&f, false)?;
+        let v: Value = serde_json::from_str(&c.call(
+            "review_brief",
+            json!({"format":"json","base_ref":base.trim()}),
+        )?)?;
+        c.finish()?;
+        let cli: Value = serde_json::from_str(&f.cli(&[
+            "review-brief",
+            "--base",
+            base.trim(),
+            "--format",
+            "json",
+        ])?)?;
+        assert_eq!(cli, v);
+        assert_eq!(v["baselineDegraded"], false, "{v}");
+        if kind.is_empty() {
+            assert_eq!(v["changedSymbols"], json!([]));
+        } else {
+            assert_eq!(v["changedSymbols"][0]["changeType"], kind);
+            assert_eq!(v["riskLevel"], "high");
+            assert_eq!(v["unresolvedObligations"][0]["priority"], "critical");
+            assert_eq!(v["unmodifiedCallers"][0]["relPath"], "caller.rs");
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn git_removed_and_moved_imports() -> Result {
+    for rename in [false, true] {
+        let f = Fixture::new(if rename { "mv-import" } else { "rm-import" })?;
+        let git = |args: &[&str]| -> Result<String> {
+            let mut cmd = Command::new("git");
+            for (k, _) in std::env::vars_os() {
+                if k.as_encoded_bytes().starts_with(b"GIT_") {
+                    cmd.env_remove(k);
+                }
+            }
+            let out = cmd.current_dir(&f.root).args(args).output()?;
+            assert!(
+                out.status.success(),
+                "{}",
+                String::from_utf8_lossy(&out.stderr)
+            );
+            Ok(String::from_utf8(out.stdout)?)
+        };
+        fs::write(f.root.join("api.rs"), "pub fn legacy_api(){}\n")?;
+        fs::write(
+            f.root.join("direct.rs"),
+            "use crate::api::legacy_api; fn direct(){legacy_api();}",
+        )?;
+        fs::write(
+            f.root.join("qualified.rs"),
+            "use crate::api; fn qualified(){api::legacy_api();}",
+        )?;
+        git(&["add", "."])?;
+        let tree = git(&["write-tree"])?;
+        if rename {
+            git(&["mv", "api.rs", "api_v2.rs"])?;
+        } else {
+            git(&["rm", "-f", "api.rs"])?;
+        }
+        let v: Value = serde_json::from_str(&f.cli(&[
+            "review-brief",
+            "--format",
+            "json",
+            "--base",
+            tree.trim(),
+        ])?)?;
+        assert_eq!(
+            v["changedSymbols"][0]["changeType"],
+            if rename { "renamed" } else { "deleted" },
+            "{v}"
+        );
+        assert_eq!(
+            v["unmodifiedCallers"].as_array().ok_or("callers")?.len(),
+            2,
+            "{v}"
+        );
+    }
+    Ok(())
+}

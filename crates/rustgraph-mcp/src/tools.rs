@@ -276,7 +276,8 @@ impl Session {
             return Err("sync disabled in readonly mode".into());
         }
         let root = id.canonical_root();
-        if name == "review_brief" && a.changes.is_empty() {
+        let auto_diff = name == "review_brief" && a.changes.is_empty();
+        if auto_diff {
             a.changes = diff::changes(root, a.base_ref.as_deref())?;
         }
         let current = storage::probe(&self.data, id)?;
@@ -394,7 +395,7 @@ impl Session {
                 size(a.max_total_bytes, 32768),
                 size(a.max_bytes_per_snippet, 4096),
             )?),
-            "review_brief" => review(view, a),
+            "review_brief" => review(view, a, root, auto_diff),
             "cochange_peers" => render(
                 markdown,
                 format::peers,
@@ -429,10 +430,24 @@ fn pack(view: ContextView<'_>, a: Args) -> Result<String> {
         Ok(graph::format_context_pack_v3(&pack, req.budget_bytes))
     }
 }
-fn review(view: ContextView<'_>, a: Args) -> Result<String> {
+fn review(
+    view: ContextView<'_>,
+    a: Args,
+    root: &std::path::Path,
+    auto_diff: bool,
+) -> Result<String> {
+    let base_files = if auto_diff || a.base_ref.is_some() {
+        match diff::base_files(root, a.base_ref.as_deref(), &a.changes) {
+            Err(_) if a.base_ref.is_none() => Default::default(),
+            result => result?,
+        }
+    } else {
+        Default::default()
+    };
     let changes = a.changes;
     let d = graph::ReviewBriefRequest::default();
     let req = graph::ReviewBriefRequest {
+        base_files,
         changes,
         budget_bytes: size(a.budget_bytes, d.budget_bytes),
         max_depth: a.max_depth.unwrap_or(d.max_depth),

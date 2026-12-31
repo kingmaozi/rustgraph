@@ -313,7 +313,7 @@ pub(crate) fn contract_keys_match(a: &str, b: &str) -> bool {
     a == b
         || matches!((route_parts(a),route_parts(b)), (Some((m,p)),Some((n,q))) if p==q && (m=="ANY"||n=="ANY"))
 }
-fn matching(a: &dyn ContextAdapter, key: &str) -> T3Result<Vec<ContractSiteHit>> {
+pub(super) fn matching(a: &dyn ContextAdapter, key: &str) -> T3Result<Vec<ContractSiteHit>> {
     let mut sites = a.sites(key, false)?;
     if let Some((method, path)) = route_parts(key) {
         let methods: &[&str] = if method == "ANY" {
