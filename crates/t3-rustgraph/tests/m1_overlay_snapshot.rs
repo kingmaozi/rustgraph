@@ -3,7 +3,11 @@ use std::{
     fs,
     path::PathBuf,
     process::Command,
-    sync::atomic::{AtomicUsize, Ordering},
+    sync::{
+        Arc,
+        atomic::{AtomicUsize, Ordering},
+        mpsc::RecvTimeoutError,
+    },
     time::{Duration, Instant},
 };
 use t3_core::{FlockGuard, SafePathGuard, T3Error, VerifiedProjectIdentity as Identity};
@@ -187,11 +191,32 @@ fn read_snapshot_isolated_from_concurrent_commit() -> Result {
     assert_eq!(ro.status()?.file_count, 2);
     assert_eq!(before, fingerprint(&ro)?);
     Connection::open(&db)?.execute_batch("WITH RECURSIVE n(i) AS (VALUES(1) UNION ALL SELECT i+1 FROM n WHERE i<500) INSERT INTO cg_files SELECT '',printf('f%d.rs',i),'rust','',1,0,1,0,0 FROM n")?;
+    let reads = Arc::new(AtomicUsize::new(0));
+    let writer_reads = Arc::clone(&reads);
+    let (reader_guard, reader_closed) = std::sync::mpsc::channel::<()>();
     let writer = std::thread::spawn(move || -> rusqlite::Result<()> {
         let c = Connection::open(db)?;
-        for n in 0..101 {
+        c.execute_batch("PRAGMA synchronous = NORMAL; PRAGMA busy_timeout = 5000;")?;
+        for n in 0..61 {
+            let commit_start = Instant::now();
             c.execute_batch(if n%2==0 {"BEGIN IMMEDIATE; UPDATE cg_files SET deleted=1 WHERE rel_path='a.rs'; UPDATE cg_meta SET value='one' WHERE key='base_git_head'; COMMIT"}else{"BEGIN IMMEDIATE; UPDATE cg_files SET deleted=0; UPDATE cg_meta SET value='two' WHERE key='base_git_head'; COMMIT"})?;
-            std::thread::sleep(Duration::from_micros(200));
+            let commit_elapsed = commit_start.elapsed();
+            if n == 0 {
+                let seen = writer_reads.load(Ordering::Acquire);
+                while writer_reads.load(Ordering::Acquire) == seen {
+                    if matches!(
+                        reader_closed.recv_timeout(Duration::from_millis(2)),
+                        Err(RecvTimeoutError::Disconnected)
+                    ) {
+                        return Ok(());
+                    }
+                }
+            }
+            std::thread::sleep(
+                commit_elapsed
+                    .saturating_mul(2)
+                    .clamp(Duration::from_millis(2), Duration::from_millis(100)),
+            );
         }
         Ok(())
     });
@@ -201,8 +226,11 @@ fn read_snapshot_isolated_from_concurrent_commit() -> Result {
             s.file_count,
             if s.indexed_head == "one" { 501 } else { 502 }
         );
+        reads.fetch_add(1, Ordering::Release);
     }
+    drop(reader_guard);
     writer.join().map_err(|_| "writer")??;
+    assert!(reads.load(Ordering::Acquire) > 0);
     assert_eq!(ro.status()?.file_count, 501);
     Ok(())
 }
