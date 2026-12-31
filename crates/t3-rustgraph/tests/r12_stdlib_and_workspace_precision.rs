@@ -260,8 +260,8 @@ fn upgrade_and_readonly() -> Result {
     assert!(!resolved(&g)?.is_empty());
     let c = rusqlite::Connection::open(&path)?;
     for (key, want) in [
-        ("extractor_version", "16"),
-        ("edge_resolver_version", "12"),
+        ("extractor_version", "17"),
+        ("edge_resolver_version", "13"),
         ("schema_version", "3"),
     ] {
         let v: String = c.query_row("SELECT value FROM cg_meta WHERE key=?1", [key], |r| {

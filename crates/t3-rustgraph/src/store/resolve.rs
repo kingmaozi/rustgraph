@@ -2,6 +2,7 @@
 use super::*;
 use crate::census::crate_bucket_for_path;
 use crate::manifest::ManifestIndex;
+use rusqlite::OptionalExtension;
 
 fn is_build_rs(path: &str) -> bool {
     path == "build.rs" || path.ends_with("/build.rs")
@@ -76,6 +77,8 @@ fn prefer_definitions(candidates: &mut Vec<&Symbol>) {
 }
 #[derive(Default)]
 struct Index {
+    providers: HashMap<String, Vec<Symbol>>,
+    sql_defs: HashMap<String, Vec<Symbol>>,
     rust_crates: HashMap<String, String>,
     files: HashSet<String>,
     symbols: HashMap<String, Vec<Symbol>>,
@@ -128,6 +131,48 @@ fn add_cpp_variants(names: &mut HashSet<String>, qualified: &str) {
         names.insert(format!("{}::{method}", member_name(owner)));
     }
 }
+fn builtin(family: LangFamily, name: &str) -> bool {
+    const RUST: &str = "Option Result Vec String HashMap BTreeMap HashSet BTreeSet VecDeque LinkedList BinaryHeap Box \
+        Arc Rc Cow Path PathBuf OsStr OsString CStr CString Error Default Clone Copy Debug Display \
+        PartialEq Eq PartialOrd Ord Hash Send Sync Sized Unpin Drop Fn FnMut FnOnce From Into TryFrom \
+        TryInto AsRef AsMut Deref DerefMut Borrow BorrowMut Iterator IntoIterator FromIterator Extend \
+        Future Pin Poll Mutex RwLock RefCell Cell OnceLock OnceCell LazyLock PhantomData NonNull \
+        MaybeUninit ManuallyDrop Duration Instant SystemTime File OpenOptions Permissions Metadata \
+        BufReader BufWriter Read Write Seek Command Stdio Child ExitCode ExitStatus Barrier Condvar \
+        Thread JoinHandle AtomicBool AtomicU8 AtomicU16 AtomicU32 AtomicU64 AtomicUsize AtomicI8 \
+        AtomicI16 AtomicI32 AtomicI64 AtomicIsize AtomicPtr Ordering Range RangeInclusive Bound Reverse \
+        Wrapping Saturating NonZeroU8 NonZeroU16 NonZeroU32 NonZeroU64 NonZeroU128 NonZeroUsize \
+        SocketAddr IpAddr TcpStream TcpListener UdpSocket Formatter BufRead DoubleEndedIterator \
+        ExactSizeIterator ChildStdout ChildStderr ChildStdin";
+    const TS: &str = "Promise PromiseLike Record Array ReadonlyArray Map ReadonlyMap WeakMap Set ReadonlySet WeakSet \
+        Partial Required Readonly Pick Omit Exclude Extract NonNullable ReturnType Parameters \
+        ConstructorParameters InstanceType ThisParameterType OmitThisParameter Awaited Uppercase \
+        Lowercase Capitalize Uncapitalize Date RegExp Error TypeError RangeError SyntaxError \
+        ReferenceError URIError EvalError AggregateError URL URLSearchParams AbortController \
+        AbortSignal Headers Request Response FormData Blob File ReadableStream WritableStream \
+        TransformStream ArrayBuffer SharedArrayBuffer DataView Uint8Array Int8Array Uint16Array \
+        Int16Array Uint32Array Int32Array Float32Array Float64Array BigInt64Array BigUint64Array Buffer \
+        Event EventTarget HTMLElement Element Node Document Window Function Object String Number \
+        Boolean BigInt Symbol Iterable Iterator AsyncIterable AsyncIterator Generator AsyncGenerator \
+        PromiseSettledResult PropertyKey";
+    static RUST_TYPES: std::sync::LazyLock<HashSet<&str>> =
+        std::sync::LazyLock::new(|| RUST.split_ascii_whitespace().collect());
+    static TS_TYPES: std::sync::LazyLock<HashSet<&str>> =
+        std::sync::LazyLock::new(|| TS.split_ascii_whitespace().collect());
+    match family {
+        LangFamily::Rust => RUST_TYPES.contains(name),
+        LangFamily::JsTs => TS_TYPES.contains(name),
+        _ => false,
+    }
+}
+
+fn rust_std(path: &str) -> bool {
+    matches!(
+        path.trim_start_matches("::").split("::").next(),
+        Some("std" | "core" | "alloc")
+    )
+}
+
 fn accepts(edge: &str, kind: &str) -> bool {
     match edge {
         "type_ref" => matches!(
@@ -138,7 +183,7 @@ fn accepts(edge: &str, kind: &str) -> bool {
         "extends" => matches!(kind, "class" | "interface" | "struct" | "trait" | "table"),
         "implements" => matches!(kind, "trait" | "interface"),
         "sql_table" => matches!(kind, "table" | "view"),
-        "route_handler" | "rpc_dispatch" => false,
+        "route_handler" => false,
         _ => true,
     }
 }
@@ -215,6 +260,36 @@ impl Index {
                     .push(s.clone());
             }
             index.symbols.entry(s.name.clone()).or_default().push(s);
+        }
+        // Site ownership is physical (base, overlay or shared revision).
+        // Resolve only owners from this scope's visible symbol census.
+        let mut keys = HashMap::<String, HashSet<String>>::new();
+        let mut providers = tx
+            .prepare(&format!(
+                "SELECT owner_symbol_id,contract_key FROM cg_contract_sites c WHERE role='provider'
+             AND (contract_key GLOB 'rpc:*' OR evidence_kind='sql_ddl') AND {}",
+                scope.symbol_visible("c", 1)
+            ))
+            .map_err(sqlite_err)?;
+        let mut sites = providers.query([wt]).map_err(sqlite_err)?;
+        while let Some(row) = sites.next().map_err(sqlite_err)? {
+            keys.entry(text_field(row, 0)?.into())
+                .or_default()
+                .insert(text_field(row, 1)?.into());
+        }
+        for sym in index.symbols.values().flatten() {
+            if matches!(sym.kind.as_str(), "table" | "view") && sym.exported {
+                index
+                    .sql_defs
+                    .entry(sym.name.to_ascii_lowercase())
+                    .or_default()
+                    .push(sym.clone());
+            }
+            if let Some(owned) = keys.remove(&sym.id) {
+                for key in owned {
+                    index.providers.entry(key).or_default().push(sym.clone());
+                }
+            }
         }
         // Prefer the selective non-call index over all edges of the base scope.
         // Cold builds temporarily drop secondary indexes, so INDEXED BY is unsafe.
@@ -408,6 +483,19 @@ impl Index {
                 file = Some(child);
             } else if self.rust_children.contains_key(&stem) {
                 return None;
+            } else if !decl
+                && idx + 1 < parts.len()
+                && let Some(current) = file.as_ref()
+                && let Some(leaf) = parts.last()
+                && self.named(leaf).any(|s| {
+                    s.file == *current
+                        && accepts("type_ref", &s.kind)
+                        && s.qualified.split("::").eq(parts[idx..].iter().copied())
+                })
+            {
+                // A module file may contain further inline modules. Only
+                // accept the complete suffix in that exact file.
+                return Some((current.clone(), parts[idx..].join("::")));
             } else if !decl && idx + 1 == parts.len() {
                 return Some((file?, (*part).to_owned()));
             } else {
@@ -1300,6 +1388,26 @@ impl Index {
         )
     }
 
+    fn suppress_builtin(&self, src: &str, name: &str, qual: &str) -> bool {
+        let lang = lang_family(src);
+        if !builtin(lang, name) {
+            return false;
+        }
+        if !qual.is_empty() {
+            return lang == LangFamily::Rust && rust_std(qual);
+        }
+        // Preserve ambiguous project references and explicit third-party imports.
+        !self
+            .named(name)
+            .any(|s| lang_family(&s.file) == lang && accepts("type_ref", &s.kind))
+            && !self
+                .imports
+                .get(src)
+                .into_iter()
+                .flatten()
+                .any(|b| b.local == name && !(lang == LangFamily::Rust && rust_std(&b.scope)))
+    }
+
     fn resolve(
         &self,
         src: &str,
@@ -1362,7 +1470,30 @@ impl Index {
             }
             return self.pick(src, kind, tail, "");
         }
-        if kind == "sql_table" || (kind == "extends" && src.ends_with(".sql")) {
+        if matches!(kind, "rpc_dispatch" | "sql_table") {
+            let (key, defs) = if kind == "sql_table" {
+                let lower = name.to_ascii_lowercase();
+                (format!("sql:{lower}"), self.sql_defs.get(&lower))
+            } else {
+                (format!("rpc:{name}"), None)
+            };
+            let candidates = defs.into_iter().flatten().map(|s| (s, true)).chain(
+                self.providers
+                    .get(&key)
+                    .into_iter()
+                    .flatten()
+                    .map(|s| (s, false)),
+            );
+            let id = pick_contract(
+                src,
+                src_id,
+                candidates
+                    .clone()
+                    .map(|(s, standalone)| (s.id.as_str(), s.file.as_str(), standalone)),
+            )?;
+            return candidates.map(|(s, _)| s).find(|s| s.id == id);
+        }
+        if kind == "extends" && src.ends_with(".sql") {
             return unique(
                 self.named(name)
                     .filter(|s| s.exported && matches!(s.kind.as_str(), "table" | "view")),
@@ -1466,10 +1597,10 @@ impl Index {
             }
             // An empty or deleted module disappears from the census. Its
             // explicit path must not fall back to a globally unique type.
-            if (kind == "type_ref" || name == full)
-                && scope.starts_with("crate::")
-                && scope.matches("::").count() >= 2
-            {
+            if kind == "type_ref" && scope.contains("::") {
+                return self.rust_type_target(src, scope);
+            }
+            if name == full && scope.starts_with("crate::") && scope.matches("::").count() >= 2 {
                 return None;
             }
         }
@@ -1572,7 +1703,7 @@ impl Index {
         None
     }
     fn pick(&self, src: &str, kind: &str, name: &str, qual: &str) -> Option<&Symbol> {
-        if matches!(kind, "route_handler" | "rpc_dispatch") {
+        if kind == "route_handler" {
             return None;
         }
         let tail = member_name(name);
@@ -1615,11 +1746,7 @@ impl Index {
         if evidence == ResolutionEvidence::ExplicitImport {
             return None;
         }
-        let lang = if kind == "sql_table" {
-            LangFamily::Sql
-        } else {
-            lang_family(src)
-        };
+        let lang = lang_family(src);
         let mut jvm_wildcard = false;
         if matches!(lang, LangFamily::Jvm | LangFamily::Rust)
             || (qual.is_empty() && lang != LangFamily::CCpp)
@@ -1733,6 +1860,12 @@ impl Index {
             {
                 return Some(def);
             }
+        }
+        if kind == "type_ref"
+            && matches!(lang, LangFamily::Rust | LangFamily::JsTs)
+            && candidates.len() > 1
+        {
+            return unique(candidates.into_iter().filter(|s| s.file == src));
         }
         if candidates.len() <= 1 {
             return candidates.first().copied();
@@ -2156,9 +2289,14 @@ fn same_edges(
 // An inherited source retains its base symbols. Only sources whose bindings
 // differ need a private edge set. Rebuild those sets when the overlay changes,
 // so reverting a deletion also restores ambiguous base calls.
-fn inherited_overrides(tx: &Connection, wt: &str, index: &Index) -> T3Result<HashSet<String>> {
+fn inherited_overrides(
+    tx: &Connection,
+    wt: &str,
+    index: &Index,
+    restored: &HashSet<String>,
+) -> T3Result<(HashSet<String>, HashSet<String>)> {
     let rebindings = InheritedRebindings::load(tx, wt)?;
-    let mut sources = HashSet::new();
+    let mut counts = HashMap::<String, (bool, usize)>::new();
     let mut stmt = tx
         .prepare(&format!(
             "SELECT src_rel_path,src_symbol_id,edge_kind,dst_name,dst_qualifier,
@@ -2171,9 +2309,6 @@ fn inherited_overrides(tx: &Connection, wt: &str, index: &Index) -> T3Result<Has
     while let Some(r) = rows.next().map_err(sqlite_err)? {
         let text = |i| text_field(r, i);
         let src = text(0)?;
-        if sources.contains(src) {
-            continue;
-        }
         let kind = text(2)?;
         let (sym, path) = if kind == "imports" {
             let id: i64 = r.get(8).map_err(sqlite_err)?;
@@ -2202,14 +2337,32 @@ fn inherited_overrides(tx: &Connection, wt: &str, index: &Index) -> T3Result<Has
         };
         let raw = r.get_ref(6).map_err(sqlite_err)?.as_str().ok();
         let effective = raw.map(|d| rebindings.base_to_overlay.get(d).map_or(d, String::as_str));
-        if raw.is_some_and(|d| rebindings.hidden.contains(d))
+        let id = text(1)?;
+        let suppress = kind == "type_ref"
+            && (sym.is_some_and(|s| s.id == id)
+                || (sym.is_none() && index.suppress_builtin(src, text(3)?, text(4)?)));
+        let (changed, surviving) = counts.entry(src.into()).or_default();
+        *surviving += usize::from(!suppress);
+        if suppress
+            || raw.is_some_and(|d| rebindings.hidden.contains(d))
             || effective != sym.map(|s| s.id.as_str())
             || r.get_ref(7).map_err(sqlite_err)?.as_str().ok() != path
         {
-            sources.insert(src.to_owned());
+            *changed = true;
         }
     }
-    Ok(sources)
+    let mut sources = HashSet::new();
+    let mut empty = HashSet::new();
+    for (path, (changed, surviving)) in counts {
+        if changed {
+            if surviving == 0 && !restored.contains(&path) {
+                empty.insert(path);
+            } else {
+                sources.insert(path);
+            }
+        }
+    }
+    Ok((sources, empty))
 }
 
 impl Index {
@@ -2316,9 +2469,85 @@ fn dirty_rust_modules(
     modules
 }
 
+// Pruned built-ins have no persisted lexical edge. A new project definition
+// can shadow them. Replay only matching, hash-verified sources and map owners
+// by declaration coordinates (promoted revisions keep their original IDs).
+fn shadow_refs(
+    tx: &Connection,
+    wt: &str,
+    index: &Index,
+    dirty: &HashSet<String>,
+    guard: &SafePathGuard,
+) -> T3Result<Vec<(String, crate::extract::ExtractedEdge)>> {
+    let mut shadows = HashMap::<LangFamily, HashSet<&str>>::new();
+    for sym in index.symbols.values().flatten() {
+        if (wt.is_empty() && !dirty.contains(&sym.file)) || !accepts("type_ref", &sym.kind) {
+            continue;
+        }
+        let family = lang_family(&sym.file);
+        if builtin(family, &sym.name) {
+            shadows.entry(family).or_default().insert(&sym.name);
+        }
+    }
+    let mut refs = Vec::new();
+    if shadows.is_empty() {
+        return Ok(refs);
+    }
+    let scope = VisibleScope::for_conn(tx, wt)?;
+    let mut stmt = tx
+        .prepare(&format!(
+            "SELECT rel_path,content_sha,worktree_id FROM cg_files f WHERE {}",
+            scope.file_visible("f", 1, true)
+        ))
+        .map_err(sqlite_err)?;
+    let mut files = stmt.query([wt]).map_err(sqlite_err)?;
+    while let Some(row) = files.next().map_err(sqlite_err)? {
+        let path = text_field(row, 0)?;
+        let physical = text_field(row, 2)?;
+        if physical == wt && dirty.contains(path) {
+            continue;
+        }
+        let Some(lang) = crate::census::classify_source_path(path) else {
+            continue;
+        };
+        let Some(names) = shadows.get(&lang.family()) else {
+            continue;
+        };
+        let Ok(bytes) = guard.read_regular_limited(Path::new(path), MAX_READ_BYTES) else {
+            continue;
+        };
+        let Ok(source) = std::str::from_utf8(&bytes) else {
+            continue;
+        };
+        if !names.iter().any(|n| source.contains(n)) || sha256_hex(&bytes) != text_field(row, 1)? {
+            continue;
+        }
+        let parsed = crate::extract::extract_file(physical, path, lang, source)?;
+        for mut e in parsed.edges.into_iter().filter(|e| {
+            e.edge_kind == crate::EdgeKind::TypeRef && names.contains(e.dst_name.as_str())
+        }) {
+            if !physical.is_empty()
+                && let Some(owner) = parsed.symbols.iter().find(|s| s.id == e.src_symbol_id)
+            {
+                let Some(actual)=tx.prepare_cached("SELECT id FROM cg_symbols WHERE worktree_id=?1 AND rel_path=?2 AND qualified_name=?3 AND kind=?4 AND line_start=?5").map_err(sqlite_err)?
+                    .query_row(params![physical,path,owner.qualified_name,owner.kind.as_str(),owner.line_start],|r|r.get(0)).optional().map_err(sqlite_err)? else {continue};
+                e.src_symbol_id = actual;
+            }
+            // Existing references already participate in normal rebinding.
+            // In particular, don't clone an inherited edge set for those.
+            if !index.suppress_builtin(path,&e.dst_name,&e.dst_qualifier)
+                && !tx.prepare_cached("SELECT EXISTS(SELECT 1 FROM cg_edges WHERE worktree_id=?1 AND src_symbol_id=?2 AND edge_kind='type_ref' AND dst_scope_rel=?3)")
+                    .map_err(sqlite_err)?.query_row(params![physical,e.src_symbol_id,e.dst_scope_rel],|r|r.get::<_,bool>(0)).map_err(sqlite_err)?{
+                refs.push((path.to_owned(),e));
+            }
+        }
+    }
+    Ok(refs)
+}
+
 pub(super) fn resolve_edges(
     tx: &Connection,
-    manifest: &ManifestIndex,
+    (manifest, guard): (&ManifestIndex, &SafePathGuard),
     wt: &str,
     dirty: &HashSet<String>,
     removed_names: &HashSet<String>,
@@ -2331,8 +2560,39 @@ pub(super) fn resolve_edges(
         pruned=tx.execute("DELETE FROM cg_edges WHERE worktree_id=?1 AND src_rel_path NOT IN (SELECT rel_path FROM cg_files WHERE worktree_id=?1)",[wt]).map_err(sqlite_err)?;
     }
     let mut index = Index::load(tx, wt, manifest, local.then_some(dirty))?;
+    let restored =
+        if local || (full && wt.is_empty() && index.files.iter().all(|p| dirty.contains(p))) {
+            Vec::new()
+        } else {
+            shadow_refs(tx, wt, &index, dirty, guard)?
+        };
+    let mut sources = HashSet::new();
     if !wt.is_empty() {
-        let sources = inherited_overrides(tx, wt, &index)?;
+        let paths = restored
+            .iter()
+            .map(|(path, _)| path.clone())
+            .collect::<HashSet<_>>();
+        let (clones, empty) = inherited_overrides(tx, wt, &index, &paths)?;
+        sources = clones;
+        if !empty.is_empty() {
+            for path in empty {
+                materialize_empty_overlay_file(tx, wt, &path, guard)?;
+            }
+            index = Index::load(tx, wt, manifest, None)?;
+            sources.extend(inherited_overrides(tx, wt, &index, &paths)?.0);
+        }
+        for path in &paths {
+            if !tx
+                .query_row(
+                    "SELECT EXISTS(SELECT 1 FROM cg_files WHERE worktree_id=?1 AND rel_path=?2)",
+                    [wt, path],
+                    |r| r.get::<_, bool>(0),
+                )
+                .map_err(sqlite_err)?
+            {
+                sources.insert(path.clone());
+            }
+        }
         if !sources.is_empty() {
             tx.execute(
                 "INSERT INTO cg_edges(worktree_id,src_symbol_id,src_rel_path,dst_name,
@@ -2344,6 +2604,11 @@ pub(super) fn resolve_edges(
             ).map_err(sqlite_err)?;
             index = Index::load(tx, wt, manifest, None)?;
         }
+    }
+    for (path, e) in restored {
+        tx.prepare_cached("INSERT INTO cg_edges(worktree_id,src_symbol_id,src_rel_path,dst_name,dst_qualifier,dst_scope_rel,edge_kind,line,confidence)
+        VALUES(?1,?2,?3,?4,?5,?6,'type_ref',?7,?8)")
+        .map_err(sqlite_err)?.execute(params![wt,e.src_symbol_id,path,e.dst_name,e.dst_qualifier,e.dst_scope_rel,e.line,e.confidence]).map_err(sqlite_err)?;
     }
     let mut write_edge = tx
         .prepare(
@@ -2494,6 +2759,17 @@ pub(super) fn resolve_edges(
             text(4)?,
             text(5)?,
         );
+        let src_id = text(7)?;
+        if kind == "type_ref"
+            && (sym.is_some_and(|s| s.id == src_id)
+                || (sym.is_none() && index.suppress_builtin(src, text(3)?, text(4)?)))
+        {
+            tx.prepare_cached("DELETE FROM cg_edges WHERE id=?1")
+                .map_err(sqlite_err)?
+                .execute([r.get::<_, i64>(0).map_err(sqlite_err)?])
+                .map_err(sqlite_err)?;
+            continue;
+        }
         // Unresolved bare macro calls must not participate in lexical
         // function lookup. Keep the invocation suffix until a binding exists.
         if kind == "calls" && text(5)? == "@macro" && text(4)?.is_empty() {
@@ -2528,6 +2804,16 @@ pub(super) fn resolve_edges(
             sym,
             sym.map(|s| s.file.as_str()),
         )?;
+    }
+    if !sources.is_empty() {
+        let missing=tx.prepare("SELECT value FROM json_each(?2) WHERE NOT EXISTS(SELECT 1 FROM cg_edges WHERE worktree_id=?1 AND src_rel_path=value) AND NOT EXISTS(SELECT 1 FROM cg_files WHERE worktree_id=?1 AND rel_path=value)").map_err(sqlite_err)?
+            .query_map(params![wt,json!(sources).to_string()],|r|r.get::<_,String>(0)).map_err(sqlite_err)?.collect::<rusqlite::Result<Vec<_>>>().map_err(sqlite_err)?;
+        if !missing.is_empty() {
+            for path in missing {
+                materialize_empty_overlay_file(tx, wt, &path, guard)?;
+            }
+            index = Index::load(tx, wt, manifest, None)?;
+        }
     }
     if !local {
         rebuild_module_deps(tx, wt, &index, dirty, &affected, full)?;

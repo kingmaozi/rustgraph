@@ -2,7 +2,7 @@
 //! Python, Go) plus deterministic SQL DDL extractor.
 
 use crate::types::{EdgeKind, EdgeKind as E, Language, Language as L, SymbolKind, SymbolKind as K};
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{HashMap, HashSet};
 use t3_core::{T3Error, T3Result, sha256_hex};
 use tree_sitter::{Node, Parser};
 
@@ -301,7 +301,6 @@ pub(crate) fn extract_with_facts(
         cjs_exports: Vec::new(),
         object_owners: HashMap::new(),
         import_names: HashSet::new(),
-        rust_generic_refs: BTreeMap::new(),
         call_bindings: HashMap::new(),
         seen_edges: HashSet::new(),
     };
@@ -318,9 +317,6 @@ pub(crate) fn extract_with_facts(
     ctx.walk(tree.root_node(), None, None, false, 0);
     if lang == L::Rust && (rel == "build.rs" || rel.ends_with("/build.rs")) {
         ctx.audit_build(tree.root_node());
-    }
-    if !ctx.rust_generic_refs.is_empty() {
-        ctx.finish_generic_refs();
     }
     ctx.finish();
     Ok(FileExtraction {
@@ -345,7 +341,6 @@ struct WalkCtx<'a> {
     cjs_exports: Vec<(&'a str, &'a str, u32)>,
     object_owners: HashMap<usize, String>,
     import_names: HashSet<String>,
-    rust_generic_refs: BTreeMap<&'a str, (String, u32)>,
     // Transient lexical evidence, never serialized as a project qualifier.
     call_bindings: HashMap<usize, (String, bool)>,
     seen_edges: HashSet<(String, &'static str, String)>,
@@ -381,32 +376,10 @@ impl<'a> WalkCtx<'a> {
         if inner.is_empty() || inner.len() > 2048 {
             return;
         }
-        if !inner.contains(char::is_whitespace) {
-            if let Some((p, r)) = inner.split_once(':')
-                && has_word(
-                    "companion memory codegraph rustgraph hub fleet wiki plan",
-                    p,
-                )
-                && !r.is_empty()
-                && r.bytes()
-                    .all(|b| b.is_ascii_alphanumeric() || b":_-.".contains(&b))
-            {
-                self.push_scoped(src, E::RpcDispatch, (inner, "", ""), inner, (line, 0.9));
-            }
-            if "/api/ /v1/ /rpc/".split(' ').any(|p| inner.starts_with(p)) {
-                self.push_scoped(src, E::RouteHandler, (inner, "", ""), inner, (line, 0.85));
-            }
-        }
-        let upper = inner.to_ascii_uppercase();
-        if "SELECT |INSERT |UPDATE |DELETE |CREATE TABLE"
-            .split('|')
-            .any(|k| upper.contains(k))
+        if "/api/ /v1/ /rpc/".split(' ').any(|p| inner.starts_with(p))
+            && !inner.contains(char::is_whitespace)
         {
-            for tokens in sql_statements(inner) {
-                for (_, t, _) in sql_refs(&tokens, "", false, false) {
-                    self.push_scoped(src, E::SqlTable, (t, "", ""), t, (line, 0.85));
-                }
-            }
+            self.push_scoped(src, E::RouteHandler, (inner, "", ""), inner, (line, 0.85));
         }
     }
 
@@ -435,50 +408,71 @@ impl<'a> WalkCtx<'a> {
         None
     }
 
-    // Function bodies are walked separately. Keep references in bounds,
-    // parameters and returns for generic workspace types as well.
-    fn rust_signature_types(&mut self, n: Node<'_>, id: &str, depth: usize) {
-        if depth >= MAX_AST_DEPTH || n.kind() == "block" {
+    // Signatures are outside the normal body walk. Stop at named paths so
+    // their components never become additional unqualified references.
+    fn signature_types(&mut self, n: Node<'_>, id: &str, depth: usize) {
+        if depth >= MAX_AST_DEPTH || self.type_node(n, id) {
             return;
         }
-        self.rust_generic_ref(n, id);
         for child in n.named_children(&mut n.walk()) {
-            self.rust_signature_types(child, id, depth + 1);
+            if Some(child) != n.child_by_field_name("body")
+                && Some(child) != n.child_by_field_name("value")
+                || n.kind() == "type_alias_declaration"
+            {
+                self.signature_types(child, id, depth + 1);
+            }
         }
     }
 
-    fn rust_generic_ref(&mut self, n: Node<'_>, id: &str) {
-        if n.kind() == "generic_type"
-            && let Some(ty) = self.f(n, "type")
-        {
-            // Fanout counts crates. Retain one real use per file and spelling,
-            // including for frequently repeated return-type aliases.
-            self.rust_generic_refs
-                .entry(ty)
-                .or_insert_with(|| (id.into(), Self::line(n)));
+    fn type_node(&mut self, n: Node<'_>, src: &str) -> bool {
+        if !matches!(self.lang, L::Rust | L::TypeScript | L::Tsx) {
+            return false;
         }
+        let query = n.parent().is_some_and(|p| p.kind() == "type_query");
+        match n.kind() {
+            "scoped_type_identifier" if self.txt(n).contains('<') => return false,
+            "type_identifier" | "scoped_type_identifier" | "nested_type_identifier" => {}
+            "identifier" | "member_expression" if query => {}
+            _ => return false,
+        }
+        let ty = self.txt(n);
+        if n.parent().is_some_and(|p| {
+            matches!(
+                p.kind(),
+                "type_binding" | "associated_type" | "type_parameter" | "scoped_type_identifier"
+            ) && p.child_by_field_name("name") == Some(n)
+        }) {
+            return true;
+        }
+        if !self.bound_type(n, ty) {
+            self.type_ref(src, ty, Self::line(n));
+        }
+        true
     }
 
-    fn finish_generic_refs(&mut self) {
-        // Rust imports can follow their uses. Wait for the entire file before
-        // deciding whether a type has an external binding.
-        let external = |path: &str| {
-            !matches!(
-                path.split("::").next(),
-                Some("std" | "core" | "alloc" | "crate" | "self" | "super")
-            )
-        };
-        let mut imports = HashSet::new();
-        for e in &self.edges {
-            if e.edge_kind == E::Imports && external(&e.dst_scope_rel) {
-                imports.insert(e.dst_qualifier.clone());
-            }
-        }
-        for (ty, (id, line)) in std::mem::take(&mut self.rust_generic_refs) {
-            if external(ty) && (ty.contains("::") || imports.contains(ty) || imports.contains("")) {
-                self.type_ref(&id, ty, line);
-            }
-        }
+    fn bound_type(&self, n: Node<'_>, ty: &str) -> bool {
+        let head = ty.split([':', '.']).next().unwrap_or("");
+        std::iter::successors(n.parent(), |p| p.parent()).any(|p| {
+            let params = if p.kind() == "type_parameters" {
+                Some(p)
+            } else {
+                p.child_by_field_name("type_parameters")
+            };
+            params.is_some_and(|ps| {
+                ps.named_children(&mut ps.walk())
+                    .any(|t| self.f(t, "name") == Some(head) || self.txt(t) == head)
+            }) || (matches!(
+                p.kind(),
+                "struct_item"
+                    | "enum_item"
+                    | "trait_item"
+                    | "type_item"
+                    | "type_alias_declaration"
+                    | "class_declaration"
+                    | "interface_declaration"
+                    | "enum_declaration"
+            ) && self.f(p, "name") == Some(ty))
+        })
     }
 
     fn push_fn(&mut self, ns: (Node<'_>, Node<'_>), m: SymMeta<'_>) -> String {
@@ -506,8 +500,13 @@ impl<'a> WalkCtx<'a> {
         {
             sym.signature.insert_str(0, &prefix);
         }
-        if self.lang == L::Rust {
-            self.rust_signature_types(fn_n, &id, 0);
+        if matches!(self.lang, L::Rust | L::TypeScript | L::Tsx) {
+            self.signature_types(fn_n, &id, 0);
+            if fn_n != sig_n
+                && let Some(ty) = sig_n.child_by_field_name("type")
+            {
+                self.signature_types(ty, &id, 0);
+            }
         }
         self.record_decl(sig_n, body);
         self.return_fact(fn_n, &id, m.1);
@@ -582,11 +581,12 @@ impl<'a> WalkCtx<'a> {
             self.contract_call(node, src);
             return self.call(node, owner, src, depth);
         }
-        if self.lang == L::Rust && kind == "generic_type" {
-            self.rust_generic_ref(node, src);
+        if self.type_node(node, src) {
+            return;
         }
         if has_word("struct_expression composite_literal new_expression", kind)
             && let Some(ty) = self.expression_type(node)
+            && !self.bound_type(node, ty)
         {
             self.type_ref(src, ty, Self::line(node));
         }
@@ -603,6 +603,28 @@ impl<'a> WalkCtx<'a> {
                 self.walk(child, owner, sym_id, exported, depth + 1);
             }
         }
+    }
+
+    fn ddl_initializer<'t>(&self, node: Node<'t>) -> Option<Node<'t>> {
+        let value = match (self.lang, node.kind()) {
+            (L::Python, "assignment") => node.child_by_field_name("right")?,
+            (L::Go, "const_spec" | "var_spec") => {
+                node.child_by_field_name("value")?.named_child(0)?
+            }
+            (L::Tsx | L::TypeScript | L::JavaScript, "variable_declarator") => {
+                node.child_by_field_name("value")?
+            }
+            _ => return None,
+        };
+        let text = side::literal(value, self.source)?;
+        (text
+            .as_bytes()
+            .windows(6)
+            .any(|b| b.eq_ignore_ascii_case(b"create"))
+            && sql_statements(text)
+                .iter()
+                .any(|tokens| side::inline_definition(tokens).is_some()))
+        .then_some(value)
     }
 
     fn handle(
@@ -645,6 +667,7 @@ impl<'a> WalkCtx<'a> {
                 true
             }
             (L::Rust, "impl_item") => {
+                self.signature_types(node, src, depth);
                 let ty = field(node, "type", s)
                     .map_or_else(String::new, |t| single_line_signature(t, 80));
                 let clean = ty.split('<').next().unwrap_or(&ty).trim();
@@ -817,7 +840,12 @@ impl<'a> WalkCtx<'a> {
             "trait_item" => K::Trait,
             "type_item" | "type_alias_declaration" => K::TypeAlias,
             "mod_item" => K::Module,
-            "const_item" => K::Constant,
+            "const_item" | "static_item" => K::Constant,
+            "variable_declarator" | "assignment" | "const_spec" | "var_spec"
+                if src == self.file_sym_id && self.ddl_initializer(node).is_some() =>
+            {
+                K::Constant
+            }
             "class_declaration" | "abstract_class_declaration" | "class_definition" => K::Class,
             "interface_declaration" => K::Interface,
             "type_spec" if self.lang == L::Go => {
@@ -829,7 +857,11 @@ impl<'a> WalkCtx<'a> {
             }
             _ => return None,
         };
-        let name = named(node, s)?;
+        let name = if kind == "assignment" {
+            field(node, "left", s)?
+        } else {
+            named(node, s)?
+        };
         let q = join_qname(owner.filter(|_| self.lang == L::Rust), "::", name);
         if kind == "mod_item" && node.child_by_field_name("body").is_none() {
             let mut prev = node.prev_named_sibling();
@@ -883,7 +915,24 @@ impl<'a> WalkCtx<'a> {
         }
         self.record_decl(node, node.child_by_field_name("body"));
         match self.lang {
-            L::Rust => self.walk_body(node, Some(&q), &id, depth),
+            _ if sk == K::Constant => {
+                self.signature_types(node, &id, depth);
+                self.walk_field(
+                    node,
+                    if kind == "assignment" {
+                        "right"
+                    } else {
+                        "value"
+                    },
+                    owner,
+                    Some(&id),
+                    depth,
+                );
+            }
+            L::Rust => {
+                self.signature_types(node, &id, depth);
+                self.walk_body(node, Some(&q), &id, depth);
+            }
             L::Python => {
                 if let Some(supers) = node.child_by_field_name("superclasses") {
                     for x in supers.named_children(&mut supers.walk()) {
@@ -911,6 +960,7 @@ impl<'a> WalkCtx<'a> {
                 _ => {}
             },
             _ => {
+                self.signature_types(node, &id, depth);
                 for ch in node.children(&mut node.walk()) {
                     match ch.kind() {
                         "class_heritage" | "extends_type_clause" => {
@@ -1046,7 +1096,11 @@ fn sql_statements(source: &str) -> Vec<Vec<(&str, u32)>> {
     stmts
 }
 
-fn sql_ident<'a>(tokens: &[(&'a str, u32)], mut i: usize) -> Option<&'a str> {
+fn sql_ident<'a>(tokens: &[(&'a str, u32)], i: usize) -> Option<&'a str> {
+    sql_identifier(tokens, i, false)
+}
+
+fn sql_identifier<'a>(tokens: &[(&'a str, u32)], mut i: usize, inline: bool) -> Option<&'a str> {
     const SKIP: &str = "IF NOT EXISTS ONLY";
     const RES: &str = "SELECT SET OF ON WHERE VALUES OR CASCADE NO RESTRICT";
     while tokens.get(i).is_some_and(|(s, _)| has_word_ci(SKIP, s)) {
@@ -1056,6 +1110,14 @@ fn sql_ident<'a>(tokens: &[(&'a str, u32)], mut i: usize) -> Option<&'a str> {
         i += 2;
     }
     let w = tokens.get(i)?.0;
+    if inline
+        && has_word_ci(
+            "SELECT INSERT UPDATE DELETE REPLACE WITH ALTER CREATE BEGIN PRAGMA DROP FROM WHERE INTO TABLE VIEW SET VALUES JOIN ON AND OR NOT NULL AS",
+            w,
+        )
+    {
+        return None;
+    }
     let ok = w.starts_with(|c: char| c.is_alphabetic() || "\"`[_".contains(c));
     (ok && !has_word_ci(RES, w))
         .then(|| w.trim_matches(['"', '`', '[', ']']))
@@ -1139,19 +1201,19 @@ fn sql_refs<'a>(
     tokens: &[(&'a str, u32)],
     verb: &str,
     mut on_table: bool,
-    ddl: bool,
+    inline: bool,
 ) -> Vec<(E, &'a str, u32)> {
     let (mut refs, mut seen, cte) = (Vec::new(), HashSet::new(), sql_cte_reads(tokens));
     for (i, (word, line)) in tokens.iter().enumerate().filter(|(i, _)| !cte.contains(i)) {
         let ek = match word.to_ascii_uppercase().as_str() {
-            "REFERENCES" if ddl => E::Extends,
+            "REFERENCES" => E::Extends,
             "FROM" | "JOIN" | "INTO" | "UPDATE" => E::SqlTable,
-            "TABLE" if !ddl || verb == "ALTER" => E::SqlTable,
-            "ON" if ddl && std::mem::take(&mut on_table) => E::SqlTable,
+            "TABLE" if verb == "ALTER" => E::SqlTable,
+            "ON" if std::mem::take(&mut on_table) => E::SqlTable,
             _ => continue,
         };
-        if let Some(table) = sql_ident(tokens, i + 1)
-            && (!ddl || seen.insert((ek, table)))
+        if let Some(table) = sql_identifier(tokens, i + 1, inline)
+            && seen.insert((ek, table))
         {
             refs.push((ek, table, *line));
         }
@@ -1204,7 +1266,7 @@ fn extract_sql(
         {
             continue;
         }
-        let refs = sql_refs(&tokens, &verb, on_table, true);
+        let refs = sql_refs(&tokens, &verb, on_table, false);
         if refs.is_empty() && def.is_none() {
             continue;
         }

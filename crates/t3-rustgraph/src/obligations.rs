@@ -133,6 +133,7 @@ struct Provider {
     key: String,
     line: u32,
     file_level: bool,
+    sql_statement: bool,
 }
 fn extract_old(
     path: &str,
@@ -149,12 +150,13 @@ fn extract_old(
     let mut side = crate::extract::SideFacts::default();
     let file = crate::extract::extract_with_facts("", path, lang, src, &mut Vec::new(), &mut side)?;
     let fps: HashMap<_, _> = side.fingerprints().collect();
-    for (owner, key, line) in side.providers() {
+    for (owner, key, line, evidence) in side.providers() {
         providers.push(Provider {
             path: path.into(),
             owner: owner.into(),
             key: key.into(),
             line,
+            sql_statement: evidence == "sql_statement",
             file_level: !file.symbols.iter().any(|s| s.id == owner),
         });
     }
@@ -371,6 +373,20 @@ struct Source<'a> {
     origin: &'a SymbolHit,
     critical: bool,
 }
+fn live_owner<'a>(
+    sites: &'a [crate::ContractSiteHit],
+    peer: &crate::ContractSiteHit,
+) -> Option<&'a str> {
+    let providers = sites.iter().filter(|s| s.role == "provider").map(|s| {
+        (
+            s.owner_symbol_id.as_str(),
+            s.rel_path.as_str(),
+            s.evidence_kind == "sql_statement",
+        )
+    });
+    crate::store::pick_contract(&peer.rel_path, &peer.owner_symbol_id, providers)
+}
+
 fn trace(
     view: ContextView<'_>,
     sources: &[Source<'_>],
@@ -429,9 +445,25 @@ fn trace(
                         .into_iter()
                         .filter(|s| s.role == "provider")
                     {
+                        let providers = if site.contract_key.starts_with("sql:")
+                            || site.contract_key.starts_with("rpc:")
+                        {
+                            Some(a.sites(&site.contract_key, false)?)
+                        } else {
+                            None
+                        };
                         for peer in bfs.contract_peers.iter().filter(|p| {
-                            foundation::contract_keys_match(&p.contract_key, &site.contract_key)
+                            p.owner_symbol_id != node.symbol_id
+                                && foundation::contract_keys_match(
+                                    &p.contract_key,
+                                    &site.contract_key,
+                                )
                         }) {
+                            if let Some(sites) = &providers
+                                && live_owner(sites, peer) != Some(node.symbol_id.as_str())
+                            {
+                                continue;
+                            }
                             for (i, seed) in bfs.seeds.iter().enumerate() {
                                 if node.seed_mask & (1 << i) == 0 {
                                     continue;
@@ -654,8 +686,31 @@ pub(crate) fn impact_between_with_exports(
             });
         }
     }
+    if let Some(b) = base {
+        with_adapter(b, |a| {
+            for source in &before {
+                for site in a.sites(source.id, true)?.into_iter().filter(|p| {
+                    p.role == "provider"
+                        && (p.contract_key.starts_with("sql:")
+                            || p.contract_key.starts_with("rpc:"))
+                }) {
+                    providers.push(Provider {
+                        path: site.rel_path,
+                        owner: site.owner_symbol_id,
+                        key: site.contract_key,
+                        line: site.line,
+                        file_level: false,
+                        sql_statement: site.evidence_kind == "sql_statement",
+                    });
+                }
+            }
+            Ok(())
+        })?;
+    }
     if !removed.is_empty() || !providers.is_empty() {
-        recall_old(head, &removed, &providers, &before, &changes, &mut out)?;
+        recall_old(
+            head, &removed, &providers, &before, &after, &changes, &mut out,
+        )?;
     }
     let mut unknowns = BTreeSet::new();
     let mut prior = BTreeMap::new();
@@ -868,9 +923,11 @@ fn recall_old(
     removed: &[(&SymbolHit, bool)],
     providers: &[Provider],
     before: &[Source<'_>],
+    after: &[Source<'_>],
     changes: &[ChangedRange],
     out: &mut Obligations,
 ) -> T3Result<()> {
+    let after_ids: HashSet<_> = after.iter().map(|s| s.id).collect();
     with_adapter(head, |a| {
         for &(d, critical) in removed {
             residual_callers(a, d, critical, out)?;
@@ -886,31 +943,73 @@ fn recall_old(
                 continue;
             }
             let peers = foundation::matching(a, &site.key)?;
-            if site.file_level
+            let contract = site.key.starts_with("sql:") || site.key.starts_with("rpc:");
+            let test_provider = contract && is_test_rel_path(&site.path);
+            if contract
+                && peers.iter().filter(|p| p.role == "provider").any(|p| {
+                    let production = !is_test_rel_path(&p.rel_path);
+                    (test_provider && production)
+                        || (site.key.starts_with("sql:")
+                            && !site.sql_statement
+                            && p.evidence_kind == "sql_statement"
+                            && (test_provider || production))
+                })
+            {
+                continue;
+            }
+            if !contract
+                && site.file_level
                 && peers.iter().any(|p| {
                     p.role == "provider" && file_change.is_some_and(|c| p.rel_path == c.rel_path)
                 })
             {
                 continue;
             }
-            for peer in peers.into_iter().filter(|p| p.role == "consumer") {
-                insert(
-                    out,
-                    ChangeObligation {
-                        id: String::new(),
-                        kind: ObligationKind::ContractConsumerUpdate,
-                        priority: "critical".into(),
-                        source_path: site.path.clone(),
-                        source_symbol: owner
-                            .map_or_else(|| site.path.clone(), |s| s.origin.qualified_name.clone()),
-                        target_path: peer.rel_path,
-                        target_symbol: Some(peer.owner_qualified_name),
-                        line: peer.line,
-                        reason: "contract provider changed".into(),
-                        satisfied: false,
-                        contract_key: Some(peer.contract_key),
-                    },
-                );
+            for peer in peers.iter().filter(|p| p.role == "consumer").cloned() {
+                if test_provider && !is_test_rel_path(&peer.rel_path) {
+                    continue;
+                }
+                let live = if contract {
+                    live_owner(&peers, &peer)
+                } else {
+                    None
+                };
+                if live.is_some_and(|id| after_ids.contains(id)) {
+                    continue;
+                }
+                let obligation = ChangeObligation {
+                    id: String::new(),
+                    kind: ObligationKind::ContractConsumerUpdate,
+                    priority: "critical".into(),
+                    source_path: site.path.clone(),
+                    source_symbol: owner
+                        .map_or_else(|| site.path.clone(), |s| s.origin.qualified_name.clone()),
+                    target_path: peer.rel_path,
+                    target_symbol: Some(peer.owner_qualified_name),
+                    line: peer.line,
+                    reason: "contract provider changed".into(),
+                    satisfied: false,
+                    contract_key: Some(peer.contract_key),
+                };
+                // Only a surviving binding witnesses a current caller. If the
+                // key disappeared entirely, retain just the contract evidence.
+                if live.is_some() {
+                    let edge = if site.key.starts_with("sql:") {
+                        "sql_table"
+                    } else {
+                        "rpc_dispatch"
+                    };
+                    insert(
+                        out,
+                        ChangeObligation {
+                            kind: ObligationKind::CallerUpdate,
+                            reason: format!("{edge} at depth 1"),
+                            contract_key: None,
+                            ..obligation.clone()
+                        },
+                    );
+                }
+                insert(out, obligation);
             }
         }
         Ok(())

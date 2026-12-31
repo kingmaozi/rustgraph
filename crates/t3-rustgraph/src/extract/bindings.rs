@@ -1160,6 +1160,19 @@ impl<'a> WalkCtx<'a> {
     pub(super) fn type_ref(&mut self, src: &str, ty: &str, line: u32) {
         let ty = base_type(ty).trim_end_matches("::");
         let name = tail_ident(ty);
+        if match self.lang {
+            L::Rust => has_word(
+                "bool u8 u16 u32 u64 u128 usize i8 i16 i32 i64 i128 isize f32 f64 char str Self ! _",
+                ty,
+            ),
+            L::TypeScript | L::JavaScript | L::Tsx => has_word(
+                "string number boolean void any unknown never null undefined object bigint symbol",
+                ty,
+            ),
+            _ => false,
+        } {
+            return;
+        }
         if !name.is_empty() {
             let qual = ty
                 .strip_suffix(&name)
@@ -1632,7 +1645,7 @@ impl<'a> WalkCtx<'a> {
                     self.type_ref(src, tr, line);
                     qual = base_type(ty);
                 }
-                if tail_ident(qual).starts_with(char::is_uppercase) {
+                if tail_ident(qual).starts_with(char::is_uppercase) && !self.bound_type(n, qual) {
                     self.type_ref(src, qual, line);
                 }
             }

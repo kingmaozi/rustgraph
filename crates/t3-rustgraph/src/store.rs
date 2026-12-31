@@ -995,7 +995,7 @@ fn base_needs_sync(conn: &Connection, base_root: &Path) -> T3Result<bool> {
 
 /// Bumped whenever cross-file edge resolution rules change so existing `graph.sqlite`
 /// databases re-resolve edges in place on the next sync without re-parsing unchanged files.
-pub(crate) const EDGE_RESOLVER_VERSION: &str = "12";
+pub(crate) const EDGE_RESOLVER_VERSION: &str = "13";
 // The same source hash can produce different symbols in different builds.
 // Preserve the historical marker for the complete grammar set.
 const fn extractor_version(systems: bool, apple: bool, jvm: bool) -> &'static str {
@@ -1012,11 +1012,24 @@ const fn extractor_version(systems: bool, apple: bool, jvm: bool) -> &'static st
     }
 }
 
-pub(crate) const EXTRACTOR_VERSION: &str = extractor_version(
+// The stable grammar-set markers above also identify the previous cache
+// generation. Map each to its new extraction format, including partial builds.
+pub(crate) const EXTRACTOR_VERSION: &str = match extractor_version(
     cfg!(feature = "lang-systems"),
     cfg!(feature = "lang-apple"),
     cfg!(feature = "lang-jvm"),
-);
+)
+.as_bytes()
+{
+    b"16:core" => "17:core",
+    b"16:systems" => "17:systems",
+    b"16:apple" => "17:apple",
+    b"16:jvm" => "17:jvm",
+    b"16:systems+apple" => "17:systems+apple",
+    b"16:systems+jvm" => "17:systems+jvm",
+    b"16:apple+jvm" => "17:apple+jvm",
+    _ => "17",
+};
 
 #[test]
 fn extractor_versions_distinguish_all_grammar_sets() {
@@ -1360,6 +1373,7 @@ fn sync_tree_scope(
     let mut unchanged_files = 0usize;
     let mut dirty = HashSet::new();
     let mut removed_names = HashSet::new();
+    let mut provider_changes = HashSet::new();
     let mut local_edits = HashSet::new();
     let mut reused = HashSet::new();
     let mut nodes_added = false;
@@ -1643,6 +1657,18 @@ fn sync_tree_scope(
         };
         begin(conn, &mut transaction)?;
         let tx = &*conn;
+        if !full && worktree_id.is_empty() {
+            let old = provider_keys(tx, rel_path)?;
+            let new = side
+                .providers()
+                .map(|(owner, key, _, _)| (owner.to_owned(), key.to_owned()))
+                .collect();
+            for (_, key) in old.symmetric_difference(&new) {
+                if let Some(("rpc" | "sql", name)) = key.split_once(':') {
+                    provider_changes.insert(name.to_owned());
+                }
+            }
+        }
         let receivers: HashSet<_> = extracted
             .edges
             .iter()
@@ -1693,19 +1719,7 @@ fn sync_tree_scope(
         }
         insert_file(tx, worktree_id, file_info, &content_sha, &extracted, now_ms)?;
         side.insert(tx, worktree_id, rel_path)?;
-        if !facts.is_empty() {
-            let mut stmt=tx.prepare_cached("INSERT OR REPLACE INTO cg_type_facts(symbol_id,target,factory,worktree_id,rel_path) VALUES(?1,?2,?3,?4,?5)").map_err(sqlite_err)?;
-            for fact in facts {
-                stmt.execute(params![
-                    fact.symbol_id,
-                    fact.target,
-                    fact.factory,
-                    worktree_id,
-                    rel_path
-                ])
-                .map_err(sqlite_err)?;
-            }
-        }
+        insert_type_facts(tx, worktree_id, rel_path, facts)?;
         for source in receivers {
             tx.prepare_cached("INSERT INTO cg_type_facts(symbol_id,has_receiver,worktree_id,rel_path) VALUES(?1,1,?2,?3) ON CONFLICT(symbol_id) DO UPDATE SET has_receiver=1").map_err(sqlite_err)?.execute(params![source,worktree_id,rel_path]).map_err(sqlite_err)?;
         }
@@ -1748,6 +1762,13 @@ fn sync_tree_scope(
     {
         let mut delete_paths = |path: &String, tombstone: bool| -> T3Result<()> {
             begin(conn, &mut transaction)?;
+            if !full && worktree_id.is_empty() {
+                for (_, key) in provider_keys(tx, path)? {
+                    if let Some(("rpc" | "sql", name)) = key.split_once(':') {
+                        provider_changes.insert(name.to_owned());
+                    }
+                }
+            }
             remove(&mut removed_names, path)?;
             if tombstone {
                 collect_symbol_names(tx, &mut removed_names, "", path)?;
@@ -1811,12 +1832,24 @@ fn sync_tree_scope(
     }
     // full includes missing summaries and base generation changes.
     // Isolated new functions preserve bindings but change PageRank and totals.
-    let resolve_needed = full || dirty != reused;
+    let resolve_needed = full || dirty != reused || !provider_changes.is_empty();
+    if !provider_changes.is_empty() {
+        // Standalone SQL preserves identifier case. Include its exact spellings
+        // in the indexed name probe even when the previous edge was unresolved.
+        let mut q=tx.prepare("SELECT DISTINCT dst_name FROM cg_edges WHERE worktree_id='' AND edge_kind='sql_table' AND edge_kind<>'calls' AND lower(dst_name) IN (SELECT value FROM json_each(?1))").map_err(sqlite_err)?;
+        let mut rows = q
+            .query([json!(provider_changes).to_string()])
+            .map_err(sqlite_err)?;
+        while let Some(row) = rows.next().map_err(sqlite_err)? {
+            removed_names.insert(text_field(row, 0)?.into());
+        }
+        removed_names.extend(provider_changes);
+    }
     if full || !dirty.is_empty() {
         if resolve_needed {
             freelist_dirty |= resolve::resolve_edges(
                 tx,
-                &manifest,
+                (&manifest, &guard),
                 worktree_id,
                 &dirty,
                 &removed_names,
@@ -1888,6 +1921,107 @@ fn sync_tree_scope(
         },
         head,
     ))
+}
+
+fn provider_keys(tx: &Connection, path: &str) -> T3Result<HashSet<(String, String)>> {
+    tx.prepare_cached(
+        "SELECT owner_symbol_id,contract_key FROM cg_contract_sites
+        WHERE worktree_id='' AND role='provider' AND owner_symbol_id IN
+        (SELECT id FROM cg_symbols WHERE worktree_id='' AND rel_path=?1)",
+    )
+    .map_err(sqlite_err)?
+    .query_map([path], |r| Ok((r.get(0)?, r.get(1)?)))
+    .map_err(sqlite_err)?
+    .collect::<rusqlite::Result<_>>()
+    .map_err(sqlite_err)
+}
+
+fn insert_type_facts(
+    tx: &Connection,
+    worktree_id: &str,
+    rel_path: &str,
+    facts: Vec<TypeFact>,
+) -> T3Result<()> {
+    if !facts.is_empty() {
+        let mut stmt=tx.prepare_cached("INSERT OR REPLACE INTO cg_type_facts(symbol_id,target,factory,worktree_id,rel_path) VALUES(?1,?2,?3,?4,?5)").map_err(sqlite_err)?;
+        for fact in facts {
+            stmt.execute(params![
+                fact.symbol_id,
+                fact.target,
+                fact.factory,
+                worktree_id,
+                rel_path
+            ])
+            .map_err(sqlite_err)?;
+        }
+    }
+    Ok(())
+}
+
+// Edge-only overrides cannot represent an empty set. Install the verified
+// source as a private file so visibility stays masked even with zero rows.
+fn materialize_empty_overlay_file(
+    tx: &Connection,
+    wt: &str,
+    path: &str,
+    guard: &SafePathGuard,
+) -> T3Result<()> {
+    let scope = VisibleScope::for_conn(tx, wt)?;
+    let (physical,sha,size,mtime,lines,stamp,language):(String,String,i64,i64,u32,i64,String)=tx.query_row(
+        &format!("SELECT worktree_id,content_sha,size_bytes,mtime_ns,line_count,indexed_at_ms,lang FROM cg_files f WHERE rel_path=?2 AND {}",scope.file_visible("f",1,true)),
+        [wt,path],|r|Ok((r.get(0)?,r.get(1)?,r.get(2)?,r.get(3)?,r.get(4)?,r.get(5)?,r.get(6)?))).map_err(sqlite_err)?;
+    let bytes = guard.read_regular_limited(Path::new(path), MAX_READ_BYTES)?;
+    let source =
+        std::str::from_utf8(&bytes).map_err(|_| T3Error::Other("invalid overlay source".into()))?;
+    let lang = crate::census::classify_source_path(path)
+        .filter(|l| l.as_str() == language && sha256_hex(&bytes) == sha)
+        .ok_or_else(|| T3Error::Other("overlay source changed during resolution".into()))?;
+    let info = DiscoveredFile {
+        rel_path: path.into(),
+        lang,
+        size_bytes: u64::try_from(size).map_err(|_| T3Error::Other("invalid file size".into()))?,
+        mtime_ns: mtime,
+    };
+    // Promotion preserves the originating worktree's IDs. Namespace a private
+    // copy of a promoted revision separately to protect other borrowers.
+    let salt = if shared_slot(&physical) {
+        format!("{wt}\0private")
+    } else {
+        wt.to_owned()
+    };
+    let mut facts = Vec::new();
+    let mut side = crate::extract::SideFacts::default();
+    let mut output = extract_with_facts(
+        &crate::extract::id_scope(&salt, &sha),
+        path,
+        lang,
+        source,
+        &mut facts,
+        &mut side,
+    )?;
+    output.edges.clear();
+    output.line_count = lines;
+    tx.execute(
+        "DELETE FROM cg_wt_shares WHERE worktree_id=?1 AND rel_path=?2",
+        [wt, path],
+    )
+    .map_err(sqlite_err)?;
+    tx.execute(
+        "DELETE FROM cg_edges WHERE worktree_id=?1 AND src_rel_path=?2",
+        [wt, path],
+    )
+    .map_err(sqlite_err)?;
+    insert_file(tx, wt, &info, &sha, &output, stamp)?;
+    side.insert(tx, wt, path)?;
+    insert_type_facts(tx, wt, path, facts)?;
+    tx.execute("UPDATE cg_edges AS e SET dst_symbol_id=new.id FROM cg_symbols old JOIN cg_symbols new
+      ON old.rel_path=new.rel_path AND old.qualified_name=new.qualified_name AND old.kind=new.kind AND old.line_start=new.line_start
+      WHERE old.worktree_id=?3 AND new.worktree_id=?1 AND old.rel_path=?2 AND e.worktree_id=?1 AND e.dst_symbol_id=old.id",
+      [wt,path,&physical]).map_err(sqlite_err)?;
+    if shared_slot(&physical) {
+        gc_orphan_shared_files(tx)?;
+    }
+    Ok(())
 }
 
 fn insert_file(
@@ -2157,6 +2291,36 @@ pub(crate) fn is_test_rel_path(rel_path: &str) -> bool {
         || [".java", ".kt", ".swift", ".m", ".mm"]
             .iter()
             .any(|ext| has_camel_test_suffix(orig_file, ext))
+}
+
+// Prefer a standalone definition over inline DDL among eligible owners.
+// A test-only provider is evidence only for test consumers. Duplicate sites
+// on one owner do not introduce ambiguity.
+pub(crate) fn pick_contract<'a>(
+    src: &str,
+    src_id: &str,
+    providers: impl Iterator<Item = (&'a str, &'a str, bool)>,
+) -> Option<&'a str> {
+    let test_source = is_test_rel_path(src);
+    let mut best = None;
+    let mut owner = None;
+    for (id, path, standalone) in providers {
+        if id == src_id {
+            continue;
+        }
+        let production = !is_test_rel_path(path);
+        if !production && !test_source {
+            continue;
+        }
+        let rank = Some((production, standalone));
+        if rank > best {
+            best = rank;
+            owner = Some(id);
+        } else if rank == best && owner != Some(id) {
+            owner = None;
+        }
+    }
+    owner
 }
 
 fn rust_crate_root(rel_path: &str) -> Option<String> {

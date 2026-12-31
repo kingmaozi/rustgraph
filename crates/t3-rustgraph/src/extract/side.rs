@@ -202,13 +202,43 @@ impl SideFacts {
         }
     }
 }
+pub(super) fn inline_definition<'a>(tokens: &[(&'a str, u32)]) -> Option<&'a str> {
+    if !tokens.first()?.0.eq_ignore_ascii_case("CREATE") {
+        return None;
+    }
+    let i = if has_word_ci("TEMP TEMPORARY VIRTUAL", tokens.get(1)?.0) {
+        2
+    } else {
+        1
+    };
+    if !has_word_ci("TABLE VIEW", tokens.get(i)?.0) {
+        return None;
+    }
+    sql_identifier(tokens, i + 1, true)
+}
+fn legacy_rpc(s: &str) -> bool {
+    s.split_once(':').is_some_and(|(prefix, _)| {
+        has_word(
+            "companion memory codegraph rustgraph hub fleet wiki plan",
+            prefix,
+        )
+    })
+}
 fn rpc(s: &str) -> bool {
     let ident = |p: &str| {
         p.starts_with(|c: char| c.is_ascii_alphabetic() || c == '_')
             && p.bytes()
                 .all(|c| c.is_ascii_alphanumeric() || b"_.-".contains(&c))
     };
-    s.split_once(':').is_some_and(|(n, a)| ident(n) && ident(a))
+    let mut parts = s.split(':');
+    let first = parts.next().unwrap_or("");
+    !has_word_ci(
+        "http https file ws wss ftp mailto data blob javascript about urn tel sms hover focus active dark before after nth-child sm md lg xl disabled visited checked focus-visible focus-within group-hover first last odd even print motion-safe motion-reduce",
+        first,
+    ) && ident(first)
+        && parts.next().is_some_and(ident)
+        && parts.next().is_none_or(ident)
+        && parts.next().is_none()
 }
 fn path_key(method: &str, path: &str) -> String {
     let path = path
@@ -230,7 +260,7 @@ fn path_key(method: &str, path: &str) -> String {
         .join("/");
     format!("route:{}:{path}", method.to_ascii_uppercase())
 }
-fn literal<'a>(n: Node<'_>, s: &'a [u8]) -> Option<&'a str> {
+pub(super) fn literal<'a>(n: Node<'_>, s: &'a [u8]) -> Option<&'a str> {
     if !has_word(
         "string_literal raw_string_literal string template_string interpreted_string_literal line_string_literal multiline_string_literal multi_line_string_literal raw_string",
         n.kind(),
@@ -256,7 +286,18 @@ fn literal<'a>(n: Node<'_>, s: &'a [u8]) -> Option<&'a str> {
     } else {
         raw
     };
-    Some(raw.trim_matches(['\'', '"', '`']).trim())
+    let quote = raw.chars().next()?;
+    if !matches!(quote, '\'' | '"' | '`') {
+        return None;
+    }
+    let inner = raw.strip_prefix(quote)?.strip_suffix(quote)?;
+    let pair = if quote == '"' { "\"\"" } else { "''" };
+    Some(
+        inner
+            .strip_prefix(pair)
+            .and_then(|s| s.strip_suffix(pair))
+            .unwrap_or(inner),
+    )
 }
 impl WalkCtx<'_> {
     pub(super) fn audit_build(&mut self, root: Node<'_>) {
@@ -371,13 +412,29 @@ impl WalkCtx<'_> {
             return;
         };
         let f = self.f(n, "function").unwrap_or("");
-        let (receiver, name) = f.rsplit_once('.').unwrap_or(("", f));
+        let f = f.split('<').next().unwrap_or(f).trim_end_matches("::");
+        let (receiver, name) = f
+            .rsplit_once('.')
+            .or_else(|| f.rsplit_once("::"))
+            .unwrap_or(("", f));
         let value = literal(arg, self.source);
-        if self.lang != L::Rust && matches!(name, "hubRpc" | "invoke" | "rpc" | "sendRpc" | "call")
+        if matches!(
+            name,
+            "hubRpc"
+                | "invoke"
+                | "rpc"
+                | "sendRpc"
+                | "call"
+                | "send_rpc"
+                | "hub_rpc"
+                | "rpc_call"
+                | "request_rpc"
+        ) || (name == "send" && value.is_some_and(legacy_rpc))
         {
             match value {
                 Some(v) if rpc(v) => {
-                    self.site(arg, src, format!("rpc:{v}"), "consumer", "literal_call")
+                    self.site(arg, src, format!("rpc:{v}"), "consumer", "literal_call");
+                    self.push_scoped(src, E::RpcDispatch, (v, "", ""), v, (Self::line(arg), 0.9));
                 }
                 None => self.site(
                     arg,
@@ -432,6 +489,22 @@ impl WalkCtx<'_> {
         };
         self.site(arg, src, path_key(m, v), role, "literal_call");
     }
+    fn inline_sql_site(&mut self, n: Node<'_>, src: &str, table: &str, line: u32, provider: bool) {
+        // A batch may both define and read a table. Site identity includes
+        // the byte span but not the role, so use the identifier's own span.
+        let Some((start, end)) = source_span(self.txt(n), table) else {
+            return;
+        };
+        self.side.sites.push(Site {
+            start: n.start_byte() + start,
+            end: n.start_byte() + end,
+            line,
+            owner: src.into(),
+            key: format!("sql:{}", table.to_ascii_lowercase()),
+            role: if provider { "provider" } else { "consumer" },
+            evidence: if provider { "sql_ddl" } else { "sql_statement" },
+        });
+    }
     pub(super) fn contract_literal(&mut self, n: Node<'_>, src: &str) {
         let Some(v) = literal(n, self.source) else {
             return;
@@ -443,30 +516,66 @@ impl WalkCtx<'_> {
         {
             self.site(n, src, format!("rpc:{v}"), "provider", "literal_match");
         }
+        // Call arguments are classified by contract_call. Only a standalone
+        // legacy literal may act as an implicit dispatch.
+        if legacy_rpc(v)
+            && rpc(v)
+            && n.parent().is_some_and(|p| {
+                !matches!(
+                    p.kind(),
+                    "arguments" | "argument_list" | "match_pattern" | "or_pattern" | "token_tree"
+                )
+            })
+        {
+            self.push_scoped(src, E::RpcDispatch, (v, "", ""), v, (Self::line(n), 0.9));
+        }
+        let v = v.trim_start();
         let verb = v.split_whitespace().next().unwrap_or("");
-        if !has_word_ci("SELECT INSERT UPDATE DELETE REPLACE WITH ALTER", verb) {
+        if !(has_word_ci(
+            "SELECT INSERT UPDATE DELETE REPLACE WITH ALTER CREATE BEGIN PRAGMA DROP",
+            verb,
+        ) || v.starts_with("--")
+            || v.starts_with("/*"))
+        {
             return;
         }
         if n.parent()
             .and_then(|p| p.parent())
             .and_then(|p| self.f(p, "function").or_else(|| self.f(p, "macro")))
             .is_some_and(|f| {
-                has_word(
-                    "log print println debug info warn error trace",
-                    f.rsplit('.').next().unwrap_or(""),
+                has_word_ci(
+                    "log print println printf eprintln debug info warn error trace",
+                    f.rsplit(['.', ':']).next().unwrap_or(""),
                 )
             })
         {
             return;
         }
         for words in sql_statements(v) {
-            for (_, table, _) in sql_refs(&words, verb, false, false) {
-                self.site(
-                    n,
+            let verb = words[0].0.to_ascii_uppercase();
+            let def = if verb == "CREATE" {
+                let Some(table) = inline_definition(&words) else {
+                    continue;
+                };
+                self.inline_sql_site(n, src, table, Self::line(n) + words[0].1 - 1, true);
+                Some(table)
+            } else if has_word("SELECT INSERT UPDATE DELETE REPLACE WITH ALTER", &verb) {
+                None
+            } else {
+                continue;
+            };
+            for (_, table, line) in sql_refs(&words, &verb, false, true) {
+                if def.is_some_and(|d| d.eq_ignore_ascii_case(table)) {
+                    continue;
+                }
+                self.inline_sql_site(n, src, table, Self::line(n) + line - 1, false);
+                let table = table.to_ascii_lowercase();
+                self.push_scoped(
                     src,
-                    format!("sql:{}", table.to_ascii_lowercase()),
-                    "consumer",
-                    "sql_statement",
+                    E::SqlTable,
+                    (&table, "", ""),
+                    &table,
+                    (Self::line(n) + line - 1, 0.85),
                 );
             }
         }
@@ -484,10 +593,10 @@ impl SideFacts {
             )
         })
     }
-    pub(crate) fn providers(&self) -> impl Iterator<Item = (&str, &str, u32)> {
+    pub(crate) fn providers(&self) -> impl Iterator<Item = (&str, &str, u32, &str)> {
         self.sites
             .iter()
             .filter(|s| s.role == "provider" && s.evidence != "dynamic_unknown")
-            .map(|s| (s.owner.as_str(), s.key.as_str(), s.line))
+            .map(|s| (s.owner.as_str(), s.key.as_str(), s.line, s.evidence))
     }
 }
