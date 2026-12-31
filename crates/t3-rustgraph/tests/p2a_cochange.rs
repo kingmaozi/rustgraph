@@ -108,7 +108,7 @@ fn advisory() -> Result {
     let g = r.open(&r.root())?;
     let a = peers(&g)?;
     assert_eq!(a.len(), 3);
-    assert!(a.iter().all(|h| h.co_commits == 3 && h.weight == 0.4286));
+    assert!(a.iter().all(|h| h.co_commits == 3 && h.weight == 0.2953));
     assert!(g.callers("alpha", 1, 10)?.is_empty());
     assert!(g.detect_cycles()?.is_empty());
     let v = ContextView::Store(&g);
@@ -116,7 +116,7 @@ fn advisory() -> Result {
     assert_eq!(multi.len(), 1);
     assert_eq!(multi[0].peer_path, "read.md");
     assert_eq!(multi[0].rel_path, "spec.json");
-    assert_eq!(multi[0].weight, 1.0);
+    assert_eq!(multi[0].weight, 0.85);
     let mut req = ContextRequestV3 {
         files: vec!["a.rs".into()],
         ..Default::default()
@@ -204,14 +204,14 @@ fn noise() -> Result {
     r.history(&["hot.rs"], 10)?;
     r.history(&["a.rs", "rare.md"], 2)?;
     let mut huge = vec!["a.rs".to_string(), "giant.md".into()];
-    huge.extend((0..29).map(|i| format!("target/{i}.rs")));
+    huge.extend((0..149).map(|i| format!("target/{i}.rs")));
     r.history(&huge.iter().map(String::as_str).collect::<Vec<_>>(), 3)?;
     fs::remove_file(r.root().join("gone.md"))?;
     let g = r.open(&r.root())?;
     let a = peers(&g)?;
     assert_eq!(a.len(), 1, "{a:?}");
     assert_eq!(a[0].peer_path, "ok.md");
-    assert_eq!(a[0].weight, 0.6);
+    assert_eq!(a[0].weight, 0.4366);
     Ok(())
 }
 fn stamp(g: &RustGraph) -> Result<i64> {

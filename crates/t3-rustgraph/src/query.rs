@@ -1458,7 +1458,8 @@ fn lexical_match(
 ) -> rusqlite::Result<bool> {
     let scope = row.get_ref(index)?.as_str().unwrap_or_default();
     // Unresolved field and enum payload receivers are never lexical free calls.
-    if scope == "@pattern"
+    if kind == "field"
+        || scope == "@pattern"
         || scope.starts_with("@variant:")
         || scope.starts_with("@field:")
         || (source.ends_with(".rs") && scope.starts_with("@factory:"))
@@ -1520,7 +1521,7 @@ fn compatible_family(family: &str) -> String {
 
 #[cfg(test)]
 fn incoming_sql(wt: &str, filter: &str, unresolved: Option<EdgeFeatures>) -> String {
-    incoming_sql_with_limit(wt, filter, unresolved, 100, false)
+    incoming_sql_with_limit(wt, filter, unresolved, 100, false, "NULL")
 }
 
 // Keep SQLite on the selective destination index. In an overlay, only
@@ -1564,6 +1565,7 @@ fn incoming_sql_with_limit(
     unresolved: Option<EdgeFeatures>,
     step_limit: usize,
     shared: bool,
+    sites: &str,
 ) -> String {
     let (dst, join, param, extra) = if let Some(has_q) = unresolved {
         let qualifier = unresolved_qualifier(has_q.qualifier, "?2", "?5");
@@ -1590,7 +1592,7 @@ fn incoming_sql_with_limit(
     );
     format!(
         "SELECT e.id,e.edge_kind,e.src_symbol_id,COALESCE(s.qualified_name,e.src_rel_path),
-        e.src_rel_path,{dst},e.dst_symbol_id,e.dst_rel_path,e.line,e.confidence,e.worktree_id{columns}
+        e.src_rel_path,{dst},e.dst_symbol_id,e.dst_rel_path,e.line,e.confidence,e.worktree_id{columns},{sites}
         FROM cg_edges e LEFT JOIN cg_symbols s ON s.id=e.src_symbol_id {join}
         WHERE (e.edge_kind<>'imports' OR (s.id IS NOT NULL AND s.kind<>'constant'))
           AND {filter} {extra} AND {visible} {limit}"
@@ -1603,7 +1605,7 @@ fn unresolved_qualifier(has_qualifier: bool, qualified_name: &str, target_path: 
     if !has_qualifier {
         return String::new();
     }
-    format!("AND (e.dst_qualifier='' OR e.dst_name={qualified_name})
+    format!("AND e.dst_qualifier NOT IN ('@value','@field') AND e.dst_qualifier NOT LIKE '@field:%' AND (e.dst_qualifier='' OR e.dst_name={qualified_name})
         AND NOT (e.edge_kind='calls' AND EXISTS(
             SELECT 1 FROM cg_edges imp WHERE imp.worktree_id=e.worktree_id AND imp.src_rel_path=e.src_rel_path
             AND imp.edge_kind='imports' AND imp.dst_symbol_id IS NULL
@@ -1621,6 +1623,7 @@ fn incoming_unresolved_sql(wt: &str, has_qualifier: bool) -> String {
         },
         100,
         false,
+        "NULL",
     )
 }
 
@@ -1629,6 +1632,7 @@ fn incoming_unresolved_sql_with_limit(
     has_qualifier: EdgeFeatures,
     step_limit: usize,
     shared: bool,
+    sites: &str,
 ) -> String {
     incoming_sql_with_limit(
         wt,
@@ -1636,6 +1640,7 @@ fn incoming_unresolved_sql_with_limit(
         Some(has_qualifier),
         step_limit,
         shared,
+        sites,
     )
 }
 
@@ -1890,10 +1895,25 @@ fn query_incoming_edges_with_limit(
     let mut out = Vec::new();
     let sql_limit = if prod_first { 0 } else { step_limit };
     let mut tests = Vec::new();
-    let finish = |mut prod: Vec<EdgeHit>, tests: Vec<EdgeHit>, capped: bool| {
+    let finish = |mut prod: Vec<(EdgeHit, Vec<u32>)>, tests: Vec<_>, capped: bool| {
         prod.extend(tests.into_iter().take(step_limit - prod.len()));
-        (prod, capped)
+        let capped = capped || prod.len() >= step_limit;
+        let mut hits = Vec::new();
+        for (edge, lines) in prod {
+            hits.push(edge);
+            if !lines.is_empty() {
+                let first = hits.len() - 1;
+                for line in lines {
+                    hits.push(EdgeHit {
+                        line,
+                        ..hits[first].clone()
+                    });
+                }
+            }
+        }
+        (hits, capped)
     };
+    let site_column = crate::store::site_column(conn)?;
     let mut seen_ids = HashSet::new();
     let mut probe = |sql: &str,
                      args: &[&dyn rusqlite::ToSql],
@@ -1923,12 +1943,14 @@ fn query_incoming_edges_with_limit(
                 if remap {
                     hit.dst_symbol_id = Some(dst_symbol_id.to_owned());
                 }
-                if prod_first && crate::store::is_test_rel_path(&hit.src_rel_path) {
-                    if tests.len() < step_limit {
-                        tests.push(hit)
-                    }
+                let lines = crate::store::site_lines(r, r.as_ref().column_count() - 1)?;
+                let dest = if prod_first && crate::store::is_test_rel_path(&hit.src_rel_path) {
+                    &mut tests
                 } else {
-                    out.push(hit)
+                    &mut out
+                };
+                if dest.len() < step_limit {
+                    dest.push((hit, lines));
                 }
             }
             if (!prod_first && stmt_rows >= step_limit) || out.len() >= step_limit {
@@ -1959,6 +1981,7 @@ fn query_incoming_edges_with_limit(
                 None,
                 sql_limit,
                 !rebindings.shared_sources.is_empty(),
+                site_column,
             ),
             params![dst_name, wt],
             false,
@@ -1973,6 +1996,7 @@ fn query_incoming_edges_with_limit(
             None,
             sql_limit,
             !rebindings.shared_sources.is_empty(),
+            site_column,
         ),
         params![dst_symbol_id, wt],
         false,
@@ -1990,6 +2014,7 @@ fn query_incoming_edges_with_limit(
                         None,
                         sql_limit,
                         !rebindings.shared_sources.is_empty(),
+                        site_column,
                     ),
                     params![base_id, wt],
                     true,
@@ -2005,6 +2030,7 @@ fn query_incoming_edges_with_limit(
                 has_qualifier,
                 sql_limit,
                 !rebindings.shared_sources.is_empty(),
+                site_column,
             ),
             params![
                 meta.name,
@@ -2067,7 +2093,7 @@ fn edge_sources(shared: bool) -> &'static str {
         "VALUES (?2),('')"
     }
 }
-fn outgoing_sql(wt: &str, has_q: bool, shared: bool) -> String {
+fn outgoing_sql(wt: &str, has_q: bool, shared: bool, sites: &str) -> String {
     let external = if has_q {
         "AND NOT (e.edge_kind='calls' AND e.dst_symbol_id IS NULL AND e.dst_qualifier<>'' AND EXISTS(
             SELECT 1 FROM cg_edges imp WHERE imp.worktree_id=e.worktree_id AND imp.src_rel_path=e.src_rel_path
@@ -2079,6 +2105,11 @@ fn outgoing_sql(wt: &str, has_q: bool, shared: bool) -> String {
     } else {
         ""
     };
+    let dynamic = if has_q {
+        " OR (e.edge_kind='imports' AND e.dst_qualifier='@dynamic')"
+    } else {
+        ""
+    };
     let sources = format!("WITH wts(wt) AS ({})", edge_sources(shared));
     let (cte, driver, scope) = if wt.is_empty() {
         ("", "", "?2")
@@ -2087,10 +2118,10 @@ fn outgoing_sql(wt: &str, has_q: bool, shared: bool) -> String {
     };
     let limit = probe_limit(wt, 100);
     format!("{cte} SELECT e.id,e.edge_kind,e.src_symbol_id,COALESCE(s.qualified_name,e.src_rel_path),
-            e.src_rel_path,e.dst_name,e.dst_symbol_id,e.dst_rel_path,e.line,e.confidence,ds.qualified_name,e.worktree_id
+            e.src_rel_path,e.dst_name,e.dst_symbol_id,e.dst_rel_path,e.line,e.confidence,ds.qualified_name,e.worktree_id,{sites}
             FROM {driver} cg_edges e
             LEFT JOIN cg_symbols s ON s.id=e.src_symbol_id LEFT JOIN cg_symbols ds ON ds.id=e.dst_symbol_id
-            WHERE e.worktree_id={scope} AND e.src_symbol_id=?1 AND e.edge_kind NOT IN ('imports','type_ref') {external} {limit}")
+            WHERE e.worktree_id={scope} AND e.src_symbol_id=?1 AND (e.edge_kind NOT IN ('imports','type_ref'){dynamic}) {external} {limit}")
 }
 
 /// Production SQL for read-only query plan diagnostics.
@@ -2109,8 +2140,8 @@ pub fn edge_probe_sql(wt: &str, has_q: bool) -> [String; 6] {
         outgoing,
         resolved,
         lexical,
-        outgoing_sql(wt, has_q, false),
-        incoming_sql_with_limit(wt, "e.dst_symbol_id=?1", None, 100, false),
+        outgoing_sql(wt, has_q, false, "NULL"),
+        incoming_sql_with_limit(wt, "e.dst_symbol_id=?1", None, 100, false, "NULL"),
         incoming_unresolved_sql_with_limit(
             wt,
             EdgeFeatures {
@@ -2119,6 +2150,7 @@ pub fn edge_probe_sql(wt: &str, has_q: bool) -> [String; 6] {
             },
             100,
             false,
+            "NULL",
         ),
     ]
 }
@@ -2138,18 +2170,29 @@ fn query_outgoing_edges(
             wt,
             has_q,
             !rebindings.shared_sources.is_empty(),
+            crate::store::site_column(conn)?,
         ))
         .map_err(sqlite_err)?;
     let mut rows = stmt.query(params![src_symbol_id, wt]).map_err(sqlite_err)?;
     let mut raw_edges = Vec::new();
-    while raw_edges.len() < 100
+    let mut base_count = 0;
+    while base_count < 100
         && let Some(row) = rows.next().map_err(sqlite_err)?
     {
         if visible_row(row, 11, 4, wt, rebindings)? {
-            raw_edges.push((
-                edge_hit(row).map_err(sqlite_err)?,
-                row.get::<_, Option<String>>(10).map_err(sqlite_err)?,
-            ));
+            base_count += 1;
+            let hit = edge_hit(row).map_err(sqlite_err)?;
+            let canonical = row.get::<_, Option<String>>(10).map_err(sqlite_err)?;
+            let lines = crate::store::site_lines(row, 12)?;
+            for line in std::iter::once(hit.line).chain(lines) {
+                raw_edges.push((
+                    EdgeHit {
+                        line,
+                        ..hit.clone()
+                    },
+                    canonical.clone(),
+                ));
+            }
         }
     }
     let mut out = Vec::with_capacity(raw_edges.len());

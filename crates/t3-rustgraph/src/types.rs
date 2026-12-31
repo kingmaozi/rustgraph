@@ -196,6 +196,7 @@ pub enum SymbolKind {
     Table,
     Trigger,
     View,
+    Field,
 }
 
 impl SymbolKind {
@@ -216,6 +217,7 @@ impl SymbolKind {
             Self::Table => "table",
             Self::Trigger => "trigger",
             Self::View => "view",
+            Self::Field => "field",
         }
     }
 }

@@ -514,8 +514,12 @@ impl<'a> WalkCtx<'a> {
         let mut cursor = pat.walk();
         loop {
             let node = cursor.node();
-            if matches!(node.kind(), "identifier" | "shorthand_field_identifier")
-                && self.txt(node) == name
+            if matches!(
+                node.kind(),
+                "identifier"
+                    | "shorthand_field_identifier"
+                    | "shorthand_property_identifier_pattern"
+            ) && self.txt(node) == name
             {
                 return true;
             }
@@ -1586,6 +1590,17 @@ impl<'a> WalkCtx<'a> {
             let leaf = (mem.is_empty() && tgt.named_child_count() == 0).then(|| self.txt(tgt));
             let raw = self.f(tgt, mem).or(leaf).unwrap_or("");
             let is_js = matches!(self.lang, L::JavaScript | L::TypeScript | L::Tsx);
+            if is_js && f.kind() == "import" {
+                if let Some(arg) = n
+                    .child_by_field_name("arguments")
+                    .and_then(|a| a.named_child(0))
+                    .filter(|v| v.kind() == "string")
+                {
+                    let path = clean_ident(self.txt(arg));
+                    self.import(src, (&path, "@dynamic", &path), line, false);
+                }
+                break 'edge;
+            }
             if mem.is_empty() && raw == "require" && is_js {
                 self.js_require(n, src, line);
                 break 'edge;
@@ -1865,7 +1880,12 @@ impl<'a> WalkCtx<'a> {
                 Some("std" | "core" | "alloc")
             )
         };
-        let mut names: HashSet<_> = self.symbols.iter().map(|s| s.name.clone()).collect();
+        let mut names: HashSet<_> = self
+            .symbols
+            .iter()
+            .filter(|s| s.kind != K::Field)
+            .map(|s| s.name.clone())
+            .collect();
         let mut rust_std_imports = HashSet::new();
         let mut wildcard = false;
         let mut node_std_imports = HashSet::new();
@@ -1917,6 +1937,35 @@ impl<'a> WalkCtx<'a> {
         let mut indices = 0..;
         self.edges.retain(|e| {
             let binding = indices.next().and_then(|i| self.call_bindings.get(&i));
+            if self.lang == L::Rust && matches!(e.edge_kind, E::Calls | E::References) {
+                let head = e.dst_name.split("::").next().unwrap_or("");
+                let explicit_project =
+                    e.dst_scope_rel
+                        .strip_prefix("@factory:")
+                        .is_some_and(|path| {
+                            path.contains("::") && !path.starts_with(head) && !rust_std(path)
+                        });
+                let primitive = e.dst_name.contains("::")
+                    && has_word(
+                        "str usize isize u8 u16 u32 u64 u128 i8 i16 i32 i64 i128 char f32 f64 bool",
+                        head,
+                    );
+                if !names.contains(head)
+                    && !explicit_project
+                    && (rust_std_imports.contains(head)
+                        || rust_std(head)
+                        || primitive
+                        || (!wildcard && has_word("Vec String Default Option Result Box", head)))
+                {
+                    return false;
+                }
+            }
+            if e.edge_kind == E::References
+                && e.dst_qualifier == "@value"
+                && e.dst_scope_rel.is_empty()
+            {
+                return wildcard || names.contains(&e.dst_name);
+            }
             if e.edge_kind != E::Calls || (self.lang == L::Python && wildcard) {
                 return true;
             }
@@ -1985,5 +2034,202 @@ impl<'a> WalkCtx<'a> {
                 || names.contains(&e.dst_qualifier)
                 || (self.lang == L::Rust && !head.is_empty() && names.contains(head))
         });
+    }
+}
+
+impl WalkCtx<'_> {
+    // A var declared inside a nested block shadows imports throughout the
+    // enclosing function. Stop at child functions and cache one set per scope.
+    fn hoisted(&mut self, scope: Node<'_>, name: &str) -> bool {
+        if let Some(vars) = self.hoisted_vars.get(&scope.id()) {
+            return vars.contains(name);
+        }
+        let mut vars = HashSet::new();
+        let mut pending = vec![scope];
+        while let Some(node) = pending.pop() {
+            if node != scope
+                && (node.child_by_field_name("parameters").is_some()
+                    || node.kind() == "arrow_function")
+            {
+                continue;
+            }
+            if node.kind() == "variable_declaration" {
+                for decl in node.named_children(&mut node.walk()) {
+                    if let Some(pat) = decl.child_by_field_name("name") {
+                        let mut patterns = vec![pat];
+                        while let Some(p) = patterns.pop() {
+                            match p.kind() {
+                                "identifier" | "shorthand_property_identifier_pattern" => {
+                                    vars.insert(self.txt(p).to_owned());
+                                }
+                                "pair_pattern" => patterns.extend(p.child_by_field_name("value")),
+                                "assignment_pattern" | "object_assignment_pattern" => {
+                                    patterns.extend(p.child_by_field_name("left"))
+                                }
+                                _ => patterns.extend(p.named_children(&mut p.walk())),
+                            }
+                        }
+                    }
+                }
+            }
+            pending.extend(node.named_children(&mut node.walk()));
+        }
+        let shadow = vars.contains(name);
+        self.hoisted_vars.insert(scope.id(), vars);
+        shadow
+    }
+    fn value_shadowed(&mut self, n: Node<'_>, name: &str) -> bool {
+        if self.lang != L::Rust
+            && ancestors(n, |_, p| {
+                ((p.kind() == "arrow_function" || p.child_by_field_name("parameters").is_some())
+                    && self.hoisted(p, name))
+                .then_some(())
+            })
+            .is_some()
+        {
+            return true;
+        }
+        let binds = |d: Node<'_>| {
+            let pat = ["pattern", "name", "left", "parameter"]
+                .iter()
+                .find_map(|k| d.child_by_field_name(k))
+                .unwrap_or(d);
+            self.pattern_shadows(pat, name)
+        };
+        ancestors(n, |cur, p| {
+            let shadow = match p.kind() {
+                "block" | "statement_block" => {
+                    let mut found = false;
+                    let before = if self.lang == L::Rust {
+                        cur.start_byte()
+                    } else {
+                        usize::MAX
+                    };
+                    scan_block_decls(p, before, true, |d| {
+                        if matches!(d.kind(), "let_declaration" | "variable_declarator") && binds(d)
+                        {
+                            found = true;
+                        }
+                    });
+                    found
+                }
+                "for_expression" | "for_in_statement" | "catch_clause" | "match_arm" => binds(p),
+                "for_statement" => p
+                    .child_by_field_name("initializer")
+                    .is_some_and(|d| d.named_children(&mut d.walk()).any(binds)),
+                "if_expression" | "while_expression" => p
+                    .child_by_field_name("condition")
+                    .is_some_and(|c| c.kind() == "let_condition" && binds(c)),
+                _ => {
+                    p.child_by_field_name("parameter").is_some_and(binds)
+                        || p.child_by_field_name("parameters")
+                            .is_some_and(|ps| ps.named_children(&mut ps.walk()).any(binds))
+                }
+            };
+            shadow.then_some(())
+        })
+        .is_some()
+    }
+
+    pub(super) fn reference(&mut self, n: Node<'_>, owner: Option<&str>, src: &str) {
+        let js = matches!(self.lang, L::TypeScript | L::Tsx | L::JavaScript);
+        let Some(p) = n.parent() else { return };
+        let line = Self::line(n);
+        let (recv, key) = match n.kind() {
+            "field_expression" => ("value", "field"),
+            "member_expression" => ("object", "property"),
+            "selector_expression" => ("operand", "field"),
+            "attribute" => ("object", "attribute"),
+            "identifier" | "scoped_identifier" if js || self.lang == L::Rust => {
+                let value = match p.kind() {
+                    "arguments" | "array" | "array_expression" => true,
+                    "variable_declarator"
+                    | "let_declaration"
+                    | "const_item"
+                    | "static_item"
+                    | "field_initializer"
+                    | "required_parameter"
+                    | "optional_parameter"
+                    | "pair" => p.child_by_field_name("value") == Some(n),
+                    "assignment_pattern" => p.child_by_field_name("right") == Some(n),
+                    "export_specifier" => p.child_by_field_name("name") == Some(n),
+                    "ternary_expression" => p.child_by_field_name("condition") != Some(n),
+                    "binary_expression" if js => {
+                        matches!(self.f(p, "operator"), Some("||" | "??"))
+                            && p.child_by_field_name("right") == Some(n)
+                    }
+                    _ => false,
+                };
+                if !value {
+                    return;
+                }
+                let name = self.txt(n);
+                let scope = self.f(n, "path").unwrap_or("");
+                if (self.lang == L::Rust
+                    && name
+                        .rsplit("::")
+                        .next()
+                        .is_some_and(|leaf| leaf.starts_with(char::is_uppercase)))
+                    || !name.split("::").all(is_ident)
+                    || (scope.is_empty() && self.value_shadowed(n, name))
+                {
+                    return;
+                }
+                self.push_scoped(
+                    src,
+                    E::References,
+                    (name, "@value", scope),
+                    name,
+                    (line, 0.9),
+                );
+                return;
+            }
+            _ => return,
+        };
+        if ancestors(n, |cur, parent| {
+            (!matches!(
+                parent.kind(),
+                "generic_function" | "parenthesized_expression" | "instantiation_expression"
+            ))
+            .then(|| parent.child_by_field_name("function") == Some(cur))
+        }) == Some(true)
+        {
+            return;
+        }
+        let (Some(name), Some(r)) = (self.f(n, key), n.child_by_field_name(recv)) else {
+            return;
+        };
+        if name.len() < 4
+            || has_word("id name data type value len err ok ctx req res", name)
+            || !is_ident(name)
+        {
+            return;
+        }
+        let raw = self.txt(r);
+        let ty = self
+            .expression_type(r)
+            .or_else(|| {
+                self.owner(n, raw, owner, &mut None)
+                    .filter(|v| !v.1)
+                    .map(|v| v.0)
+            })
+            .filter(|t| !t.starts_with('@'));
+        // Without receiver evidence these generic names are frequent across unrelated types.
+        if ty.is_none()
+            && has_word(
+                "root path file kind line text body args item size node list info",
+                name,
+            )
+        {
+            return;
+        }
+        let qual = ty.map_or_else(|| "@field".to_owned(), |t| format!("@field:{t}"));
+        self.push_scoped(
+            src,
+            E::References,
+            (name, &qual, ""),
+            &format!("{qual}.{name}"),
+            (line, 0.85),
+        );
     }
 }

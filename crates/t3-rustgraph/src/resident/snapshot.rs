@@ -43,7 +43,7 @@ impl ResidentStamp {
                     coalesce(max(CASE WHEN key='base_sync_gen' THEN CAST(value AS INTEGER) END),0)
                     FROM cg_meta WHERE key IN
  ('schema_version','base_sync_gen','last_sync_ms','base_edge_count','base_git_head',?1,?2,?3,?4,?5,
- 'cochange_version','cochange_input','cochange_complete',?6,?7,?8)",
+ 'cochange_version','cochange_input','cochange_complete',?6,?7,?8,?9)",
                 )
                 .map_err(sqlite_err)?
                 .query_row(
@@ -56,6 +56,7 @@ impl ResidentStamp {
                         scope_key("cochange_version", &wt),
                         scope_key("cochange_input", &wt),
                         scope_key("cochange_complete", &wt),
+                        scope_key("extractor_rev", &wt),
                     ],
                     |r| Ok((r.get(0)?, r.get(1)?)),
                 )
@@ -791,7 +792,11 @@ impl GraphSnapshot {
                 truncated |= step_truncated;
                 edges
             };
-            for (id, reference) in step_edges {
+            for (id, reference, line) in step_edges.into_iter().flat_map(|(id, reference)| {
+                std::iter::once(c.edges[id as usize].line)
+                    .chain(c.sites.get(&id).into_iter().flat_map(|v| v.iter().copied()))
+                    .map(move |line| (id, reference, line))
+            }) {
                 let Some(e) = c.edges.get(id as usize) else {
                     continue;
                 };
@@ -832,7 +837,7 @@ impl GraphSnapshot {
                     .map(|s| s.id_str)
                     .or_else(|| c.anchors.get(&e.src_file).copied())
                     .unwrap_or(NONE);
-                if !seen.insert((src_id, e.dst_node_or_none, dst_name, kind, e.line)) {
+                if !seen.insert((src_id, e.dst_node_or_none, dst_name, kind, line)) {
                     continue;
                 }
                 let next = if incoming {
@@ -852,7 +857,7 @@ impl GraphSnapshot {
                         .get(e.dst_node_or_none as usize)
                         .map(|s| c.text(s.id_str).into()),
                     dst_rel_path: (e.dst_rel_str != NONE).then(|| c.text(e.dst_rel_str).into()),
-                    line: e.line,
+                    line,
                     confidence: f64::from(e.conf_x1000) / 1000.,
                 };
                 if incoming && impact.is_none() && file.flags & 1 != 0 {
@@ -947,12 +952,18 @@ impl Csr {
             .filter(move |&i| self.compatible(&self.edges[i as usize], n))
     }
     fn compatible(&self, e: &EdgeRecord, node: u32) -> bool {
-        if e.kind_bits & csr::VARIANT_SCOPE != 0 {
+        if e.kind_bits & csr::VARIANT_SCOPE != 0
+            || self.text(e.dst_qual_str) == "@value"
+            || self.text(e.dst_qual_str).starts_with("@field")
+        {
             return false;
         }
         let Some(s) = self.symbols.get(node as usize) else {
             return false;
         };
+        if self.text(s.kind_str) == "field" {
+            return false;
+        }
         let file = &self.files[s.file as usize];
         let source = &self.files[e.src_file as usize];
         let unqualified = self.text(e.dst_qual_str).is_empty();
@@ -1045,7 +1056,10 @@ impl Csr {
         let mut spelling = HashMap::new();
         for i in self.adjacency(n, false) {
             let e = &self.edges[i];
-            if matches!(e.kind(), "imports" | "type_ref") || e.kind_bits & EXTERNAL != 0 {
+            if (matches!(e.kind(), "imports" | "type_ref")
+                && self.text(e.dst_qual_str) != "@dynamic")
+                || e.kind_bits & EXTERNAL != 0
+            {
                 continue;
             }
             if e.kind() == "calls" && e.dst_node_or_none != NONE && e.kind_bits & REBOUND == 0 {

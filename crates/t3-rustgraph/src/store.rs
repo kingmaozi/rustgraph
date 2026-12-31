@@ -321,6 +321,10 @@ pub(crate) fn sync_database<T>(
     let mut staging_guard = StagingFileGuard::create(dir)?;
     let mut staging_conn = open_rw(&staging_guard.path)?;
     let value = sync(&mut staging_conn)?;
+    // Pack split index pages after all scopes and bindings are populated.
+    // Only the unpublished first build pays this cost.
+    staging_conn.execute_batch("REINDEX").map_err(sqlite_err)?;
+    crate::schema::reclaim_freelist(&staging_conn, 1024)?;
     drop(staging_conn);
     if !regular_db_exists(&staging_guard.path)? || regular_db_exists(&db_path)? {
         return Err(T3Error::Other(
@@ -1036,6 +1040,7 @@ fn base_needs_sync(conn: &Connection, base_root: &Path) -> T3Result<bool> {
         || !version_matches(conn, "filter_version", FILTER_VERSION)?
         || !version_matches(conn, "pagerank_version", PAGERANK_VERSION)?
         || !version_matches(conn, "extractor_version", EXTRACTOR_VERSION)?
+        || !version_matches(conn, "extractor_rev", EXTRACTOR_REV)?
     {
         return Ok(true);
     }
@@ -1055,7 +1060,8 @@ fn base_needs_sync(conn: &Connection, base_root: &Path) -> T3Result<bool> {
 
 /// Bumped whenever cross-file edge resolution rules change so existing `graph.sqlite`
 /// databases re-resolve edges in place on the next sync without re-parsing unchanged files.
-pub(crate) const EDGE_RESOLVER_VERSION: &str = "14";
+pub(crate) const EDGE_RESOLVER_VERSION: &str = "15";
+pub(crate) const EXTRACTOR_REV: &str = "1";
 // The same source hash can produce different symbols in different builds.
 // Preserve the historical marker for the complete grammar set.
 const fn extractor_version(systems: bool, apple: bool, jvm: bool) -> &'static str {
@@ -1213,7 +1219,7 @@ fn share_candidates(
     let mut result = HashMap::new();
     if !wt.is_empty() && filter.is_none_or(|paths| !paths.is_empty()) {
         let predicate = if filter.is_some() {
-            "AND f.rel_path IN (SELECT value FROM json_each(?3))"
+            "AND f.rel_path IN (SELECT value FROM json_each(?4))"
         } else {
             ""
         };
@@ -1221,14 +1227,20 @@ fn share_candidates(
             .prepare(&format!(
                 "SELECT f.rel_path,f.content_sha,f.worktree_id FROM cg_files f
             JOIN cg_meta m ON m.key='extractor_version:'||f.worktree_id AND m.value=?2
+            JOIN cg_meta rev ON rev.key='extractor_rev:'||f.worktree_id AND rev.value=?3
             WHERE (f.worktree_id GLOB 's[1-9]*' OR f.worktree_id GLOB 'w[1-9]*')
             AND f.worktree_id<>?1 AND f.deleted=0 {predicate} ORDER BY f.worktree_id"
             ))
             .map_err(sqlite_err)?;
         let mut rows = if let Some(paths) = filter {
-            q.query(params![wt, EXTRACTOR_VERSION, json!(paths).to_string()])
+            q.query(params![
+                wt,
+                EXTRACTOR_VERSION,
+                EXTRACTOR_REV,
+                json!(paths).to_string()
+            ])
         } else {
-            q.query([wt, EXTRACTOR_VERSION])
+            q.query([wt, EXTRACTOR_VERSION, EXTRACTOR_REV])
         }
         .map_err(sqlite_err)?;
         while let Some(r) = rows.next().map_err(sqlite_err)? {
@@ -1262,9 +1274,10 @@ fn promote_file(tx: &Connection, src: &str, path: &str) -> T3Result<String> {
         .query_row(
             "SELECT (SELECT substr(key,length('extractor_version:')+1) AS slot FROM cg_meta
         WHERE key GLOB 'extractor_version:s[1-9]*' AND value=?1
+        AND EXISTS(SELECT 1 FROM cg_meta rev WHERE rev.key='extractor_rev:'||substr(cg_meta.key,length('extractor_version:')+1) AND rev.value=?3)
         AND NOT EXISTS(SELECT 1 FROM cg_files WHERE worktree_id=substr(key,length('extractor_version:')+1) AND rel_path=?2)
         ORDER BY length(key),key LIMIT 1)",
-            [EXTRACTOR_VERSION, path],
+            [EXTRACTOR_VERSION, path,EXTRACTOR_REV],
             |r| r.get(0),
         )
         .map_err(sqlite_err)?;
@@ -1283,6 +1296,7 @@ fn promote_file(tx: &Connection, src: &str, path: &str) -> T3Result<String> {
             &scope_key("extractor_version", &slot),
             EXTRACTOR_VERSION,
         )?;
+        set_meta(tx, &scope_key("extractor_rev", &slot), EXTRACTOR_REV)?;
         slot
     };
     for table in [
@@ -1363,6 +1377,9 @@ fn preserve_borrowed_calls(tx: &Connection, orphans: &[(String, String)]) -> T3R
              WHERE sh.worktree_id=?1 AND sh.rel_path IN (SELECT value FROM json_each(?2)) ORDER BY e.id",
              params![wt,json!(paths).to_string(),json!(aliases.base_to_overlay).to_string(),json!(cleared).to_string()]
         ).map_err(sqlite_err)?;
+        for path in paths {
+            copy_sites(tx, &wt, aliases.shared_path(&path), &path)?;
+        }
     }
     // Every current borrower now has a private edge set. Retire only
     // dead bindings on the masked source rows, keeping lexical facts for
@@ -1473,7 +1490,9 @@ fn sync_tree_scope(
     let mut reused = HashSet::new();
     let mut nodes_added = false;
     let extractor_key = scope_key("extractor_version", worktree_id);
-    let reextract = !version_matches(conn, &extractor_key, EXTRACTOR_VERSION)?;
+    let rev_key = scope_key("extractor_rev", worktree_id);
+    let reextract = !version_matches(conn, &extractor_key, EXTRACTOR_VERSION)?
+        || !version_matches(conn, &rev_key, EXTRACTOR_REV)?;
 
     let resolver_key = scope_key("edge_resolver_version", worktree_id);
     let generation = meta_or(conn, "base_sync_gen", "0")?;
@@ -1813,6 +1832,7 @@ fn sync_tree_scope(
                 }
             }
         }
+        let sites = compact_sites(&mut extracted);
         let receivers: HashSet<_> = extracted
             .edges
             .iter()
@@ -1866,7 +1886,31 @@ fn sync_tree_scope(
             )
             .map_err(sqlite_err)?;
         }
-        insert_file(tx, worktree_id, file_info, &content_sha, &extracted, now_ms)?;
+        insert_file(
+            tx,
+            worktree_id,
+            file_info,
+            &content_sha,
+            &extracted,
+            now_ms,
+            &sites,
+        )?;
+        if reused.contains(rel_path) {
+            // same_edges verified the physical rows in extraction order.
+            tx.execute("DELETE FROM cg_edge_sites WHERE edge_id IN (SELECT id FROM cg_edges WHERE worktree_id=?1 AND src_rel_path=?2)",params![worktree_id,rel_path]).map_err(sqlite_err)?;
+            if !sites.is_empty() {
+                let mut q=tx.prepare_cached("SELECT id FROM cg_edges WHERE worktree_id=?1 AND src_rel_path=?2 ORDER BY id").map_err(sqlite_err)?;
+                for (pos, id) in q
+                    .query_map(params![worktree_id, rel_path], |r| r.get::<_, i64>(0))
+                    .map_err(sqlite_err)?
+                    .enumerate()
+                {
+                    if let Some(lines) = sites.get(&pos) {
+                        insert_sites(tx, id.map_err(sqlite_err)?, lines)?;
+                    }
+                }
+            }
+        }
         side.insert(tx, worktree_id, rel_path)?;
         insert_type_facts(tx, worktree_id, rel_path, facts)?;
         for source in receivers {
@@ -2032,6 +2076,7 @@ fn sync_tree_scope(
         }
         if reextract && complete {
             set_meta(tx, &extractor_key, EXTRACTOR_VERSION)?;
+            set_meta(tx, &rev_key, EXTRACTOR_REV)?;
         }
         set_meta(tx, &resolver_key, EDGE_RESOLVER_VERSION)?;
     }
@@ -2039,6 +2084,19 @@ fn sync_tree_scope(
     if resolve_needed || nodes_added || rank_stale {
         rank::compute_and_store_pagerank(tx, worktree_id, now_ms, full || rank_stale, &aliases)?;
         if cold {
+            // Resolution grows variable-width destination columns in place. Pack
+            // rows in ID order before building secondary indexes on a cold sync.
+            tx.execute_batch(
+                "CREATE TEMP TABLE packed_edges AS SELECT * FROM cg_edges ORDER BY id;
+                CREATE TEMP TABLE packed_sites AS SELECT * FROM cg_edge_sites;
+                DELETE FROM cg_edges;
+                INSERT INTO cg_edges SELECT * FROM packed_edges ORDER BY id;
+                DROP TABLE packed_edges;
+                INSERT INTO cg_edge_sites SELECT * FROM packed_sites; DROP TABLE packed_sites;
+                INSERT INTO cg_symbols_fts(cg_symbols_fts) VALUES('optimize');
+                INSERT INTO cg_symbols_fts_tokens(cg_symbols_fts_tokens) VALUES('optimize');",
+            )
+            .map_err(sqlite_err)?;
             tx.execute_batch(crate::schema::SECONDARY_INDEXES_SQL)
                 .map_err(sqlite_err)?;
         }
@@ -2169,7 +2227,7 @@ fn materialize_empty_overlay_file(
         [wt, path],
     )
     .map_err(sqlite_err)?;
-    insert_file(tx, wt, &info, &sha, &output, stamp)?;
+    insert_file(tx, wt, &info, &sha, &output, stamp, &HashMap::new())?;
     side.insert(tx, wt, path)?;
     insert_type_facts(tx, wt, path, facts)?;
     tx.execute("UPDATE cg_edges AS e SET dst_symbol_id=new.id FROM cg_symbols old JOIN cg_symbols new
@@ -2182,6 +2240,80 @@ fn materialize_empty_overlay_file(
     Ok(())
 }
 
+// Compact by complete binding identity, retaining the ordinal of the base row.
+fn compact_sites(output: &mut crate::extract::FileExtraction) -> HashMap<usize, Vec<u32>> {
+    let mut first = HashMap::new();
+    let mut sites = HashMap::<usize, Vec<u32>>::new();
+    let mut kept = 0;
+    let mut keep = Vec::with_capacity(output.edges.len());
+    for e in &output.edges {
+        let kind = e.edge_kind.as_str();
+        let compact = matches!(kind, "calls" | "references")
+            && !e.dst_qualifier.starts_with("@field")
+            && !resolve::prelude_receiver(kind, &e.dst_qualifier)
+            && e.dst_scope_rel != "@macro";
+        let mut retain = true;
+        if compact {
+            let key = (
+                &e.src_symbol_id,
+                kind,
+                &e.dst_name,
+                &e.dst_qualifier,
+                &e.dst_scope_rel,
+            );
+            let (pos, line) = *first.entry(key).or_insert((kept, e.line));
+            if line != e.line {
+                sites.entry(pos).or_default().push(e.line);
+                retain = false;
+            }
+        }
+        keep.push(retain);
+        kept += usize::from(retain);
+    }
+    let mut keep = keep.into_iter();
+    output.edges.retain(|_| keep.next().unwrap_or(true));
+    sites
+}
+
+// Overlay copies retain physical source IDs and lexical binding, even when
+// the destination is rebound in another worktree.
+fn copy_sites(tx: &Connection, wt: &str, source: &str, path: &str) -> T3Result<()> {
+    tx.prepare_cached("INSERT INTO cg_edge_sites(edge_id,lines)
+        SELECT dst.id,s.lines FROM cg_edges src JOIN cg_edge_sites s ON s.edge_id=src.id
+        JOIN cg_edges dst ON dst.worktree_id=?1 AND dst.src_symbol_id=src.src_symbol_id
+        AND dst.src_rel_path=src.src_rel_path AND dst.line=src.line AND dst.edge_kind=src.edge_kind
+        AND dst.dst_name=src.dst_name AND dst.dst_qualifier=src.dst_qualifier AND dst.dst_scope_rel=src.dst_scope_rel
+        WHERE src.worktree_id=?2 AND src.src_rel_path=?3")
+        .and_then(|mut q|q.execute([wt,source,path])).map_err(sqlite_err)?;
+    Ok(())
+}
+
+pub(crate) fn site_column(conn: &Connection) -> T3Result<&'static str> {
+    Ok(if !has_table(conn, "cg_edge_sites")? {
+        "NULL"
+    } else if conn
+        .prepare_cached("SELECT edge_id FROM cg_edge_sites LIMIT 0")
+        .is_ok()
+    {
+        "(SELECT lines FROM cg_edge_sites WHERE edge_id=e.id)"
+    } else {
+        "(SELECT lines FROM cg_edge_sites WHERE src=e.src_symbol_id AND first_line=e.line AND name=e.dst_name AND kind=e.edge_kind)"
+    })
+}
+pub(crate) fn site_lines(row: &rusqlite::Row<'_>, index: usize) -> T3Result<Vec<u32>> {
+    match row.get_ref(index).map_err(sqlite_err)?.as_str() {
+        Ok(raw) => serde_json::from_str(raw).map_err(|e| T3Error::Sqlite(e.to_string())),
+        Err(_) => Ok(Vec::new()),
+    }
+}
+
+fn insert_sites(tx: &Connection, edge: i64, lines: &[u32]) -> T3Result<()> {
+    tx.prepare_cached("INSERT INTO cg_edge_sites(edge_id,lines) VALUES(?1,?2)")
+        .and_then(|mut q| q.execute(params![edge, json!(lines).to_string()]))
+        .map_err(sqlite_err)?;
+    Ok(())
+}
+
 fn insert_file(
     tx: &Connection,
     worktree_id: &str,
@@ -2189,6 +2321,7 @@ fn insert_file(
     content_sha: &str,
     extracted: &crate::extract::FileExtraction,
     now_ms: i64,
+    sites: &HashMap<usize, Vec<u32>>,
 ) -> T3Result<()> {
     let rel_path = &file_info.rel_path;
     tx.prepare_cached("INSERT INTO cg_files \
@@ -2283,7 +2416,7 @@ fn insert_file(
     let mut insert_edge=tx.prepare_cached("INSERT INTO cg_edges \
                  (worktree_id, src_symbol_id, src_rel_path, dst_name, dst_symbol_id, dst_rel_path, edge_kind, line, confidence,dst_qualifier,dst_scope_rel) \
                  VALUES (?1, ?2, ?3, ?4, NULL, NULL, ?5, ?6, ?7, ?8, ?9)").map_err(sqlite_err)?;
-    for edge in &extracted.edges {
+    for (pos, edge) in extracted.edges.iter().enumerate() {
         insert_edge
             .execute(params![
                 worktree_id,
@@ -2297,6 +2430,9 @@ fn insert_file(
                 edge.dst_scope_rel
             ])
             .map_err(sqlite_err)?;
+        if let Some(lines) = sites.get(&pos) {
+            insert_sites(tx, tx.last_insert_rowid(), lines)?;
+        }
     }
 
     Ok(())

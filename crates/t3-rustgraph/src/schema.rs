@@ -114,6 +114,11 @@ CREATE VIRTUAL TABLE IF NOT EXISTS cg_symbols_fts_tokens USING fts5(
     tokenize="unicode61"
 );
 
+CREATE TABLE IF NOT EXISTS cg_edge_sites (
+    edge_id INTEGER PRIMARY KEY REFERENCES cg_edges(id) ON DELETE CASCADE,
+    lines TEXT NOT NULL
+) STRICT;
+
 CREATE TABLE IF NOT EXISTS cg_cochange (
     worktree_id TEXT NOT NULL,
     file_a TEXT NOT NULL,
@@ -398,7 +403,9 @@ pub fn open_rw(db_path: &Path) -> T3Result<Connection> {
     let facts = !missing.iter().any(|m| m.0 == "cg_type_facts");
     let fan_in = !missing.iter().any(|m| m.0 == "cg_pagerank");
     let cochange = has("cg_cochange") && has("idx_cg_cochange_a") && has("idx_cg_cochange_b");
+    let sites = has("cg_edge_sites") && has_column("cg_edge_sites", "edge_id")?;
     if cochange
+        && sites
         && complete
         && rebuild.is_empty()
         && has("cg_worktrees")
@@ -423,6 +430,10 @@ pub fn open_rw(db_path: &Path) -> T3Result<Connection> {
     }
     if !contentless {
         tx.execute_batch("DROP TABLE IF EXISTS cg_symbols_fts_tokens")
+            .map_err(sqlite_err)?;
+    }
+    if !sites && has("cg_edge_sites") {
+        conn.execute_batch("DROP TABLE cg_edge_sites")
             .map_err(sqlite_err)?;
     }
     conn.execute_batch(SCHEMA_SQL).map_err(sqlite_err)?;
@@ -494,9 +505,9 @@ pub fn open_rw(db_path: &Path) -> T3Result<Connection> {
         conn.execute_batch("DELETE FROM cg_hook_summary; DELETE FROM cg_arch_slice;")
             .map_err(sqlite_err)?;
     }
-    if upgraded || !side_facts || !facts || !tokens || !keys {
+    if upgraded || !side_facts || !facts || !tokens || !keys || !sites {
         conn.execute(
-            "DELETE FROM cg_meta WHERE key='extractor_version' OR key GLOB 'extractor_version:*'",
+            "DELETE FROM cg_meta WHERE key='extractor_version' OR key GLOB 'extractor_version:*' OR key='extractor_rev' OR key GLOB 'extractor_rev:*'",
             [],
         )
         .map_err(sqlite_err)?;
@@ -608,6 +619,15 @@ fn reclaim(conn: &Connection, minimum: i64, legacy: i64) -> T3Result<bool> {
     match run() {
         Ok(true) if mode == 0 => {
             rebuild_after_vacuum(conn).map_err(sqlite_err)?;
+            // Rebuilding the FTS segments may free more pages after the
+            // full vacuum. The database now supports incremental reclamation.
+            if free().map_err(sqlite_err)? > 0 {
+                let mut stmt = conn
+                    .prepare("PRAGMA incremental_vacuum")
+                    .map_err(sqlite_err)?;
+                let mut rows = stmt.query([]).map_err(sqlite_err)?;
+                while rows.next().map_err(sqlite_err)?.is_some() {}
+            }
             Ok(true)
         }
         Err(e)

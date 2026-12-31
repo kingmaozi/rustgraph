@@ -44,6 +44,7 @@ pub struct FileExtraction {
 }
 
 mod bindings;
+mod members;
 mod side;
 pub use side::DECL_FP_VERSION;
 pub(crate) use side::SideFacts;
@@ -184,7 +185,12 @@ pub(crate) fn id_scope<'a>(wt: &'a str, sha: &str) -> std::borrow::Cow<'a, str> 
     if wt.is_empty() {
         wt.into()
     } else {
-        format!("{wt}\0{sha}\0{}", crate::store::EXTRACTOR_VERSION).into()
+        format!(
+            "{wt}\0{sha}\0{}\0{}",
+            crate::store::EXTRACTOR_VERSION,
+            crate::store::EXTRACTOR_REV
+        )
+        .into()
     }
 }
 
@@ -302,6 +308,7 @@ pub(crate) fn extract_with_facts(
         object_owners: HashMap::new(),
         import_names: HashSet::new(),
         call_bindings: HashMap::new(),
+        hoisted_vars: HashMap::new(),
         seen_edges: HashSet::new(),
     };
     #[cfg(any(feature = "lang-systems", feature = "lang-apple", feature = "lang-jvm"))]
@@ -343,7 +350,8 @@ struct WalkCtx<'a> {
     import_names: HashSet<String>,
     // Transient lexical evidence, never serialized as a project qualifier.
     call_bindings: HashMap<usize, (String, bool)>,
-    seen_edges: HashSet<(String, &'static str, String)>,
+    hoisted_vars: HashMap<usize, HashSet<String>>,
+    seen_edges: HashSet<(String, &'static str, String, u32)>,
 }
 
 impl<'a> WalkCtx<'a> {
@@ -363,10 +371,16 @@ impl<'a> WalkCtx<'a> {
     }
 
     fn push_scoped(&mut self, src: &str, k: E, dst: (&str, &str, &str), key: &str, at: (u32, f64)) {
-        if self
-            .seen_edges
-            .insert((src.to_owned(), k.as_str(), key.to_owned()))
-        {
+        if self.seen_edges.insert((
+            src.to_owned(),
+            k.as_str(),
+            key.to_owned(),
+            if k == E::Calls || (k == E::References && !dst.1.starts_with("@field")) {
+                at.0
+            } else {
+                0
+            },
+        )) {
             self.edges.push(make_edge(src, k, dst, at.0, at.1));
         }
     }
@@ -398,6 +412,46 @@ impl<'a> WalkCtx<'a> {
                     let text: String = self.txt(attr).split_whitespace().collect();
                     if wanted.contains(&text.as_str()) {
                         return Some(text);
+                    }
+                }
+                "line_comment" | "block_comment" => {}
+                _ => break,
+            }
+            prev = attr.prev_named_sibling();
+        }
+        None
+    }
+
+    fn rust_test_attr(&self, node: Node<'_>) -> Option<&'static str> {
+        let mut prev = node.prev_named_sibling();
+        while let Some(attr) = prev {
+            match attr.kind() {
+                "attribute_item" => {
+                    let text: String = self.txt(attr).split_whitespace().collect();
+                    let norm = if text == "#[test]" {
+                        Some("#[test]")
+                    } else if text == "#[tokio::test]" || text.starts_with("#[tokio::test(") {
+                        Some("#[tokio::test]")
+                    } else if text == "#[rstest]"
+                        || text.starts_with("#[rstest(")
+                        || text.starts_with("#[rstest::rstest")
+                    {
+                        Some("#[rstest]")
+                    } else if text.starts_with("#[async_std::test") {
+                        Some("#[async_std::test]")
+                    } else if text.starts_with("#[actix_rt::test") {
+                        Some("#[actix_rt::test]")
+                    } else if text.starts_with("#[sqlx::test") {
+                        Some("#[sqlx::test]")
+                    } else if text.starts_with("#[wasm_bindgen_test") {
+                        Some("#[wasm_bindgen_test]")
+                    } else if text.starts_with("#[test_case(") {
+                        Some("#[test_case]")
+                    } else {
+                        None
+                    };
+                    if norm.is_some() {
+                        return norm;
                     }
                 }
                 "line_comment" | "block_comment" => {}
@@ -482,16 +536,21 @@ impl<'a> WalkCtx<'a> {
             .map_or(0, count_params);
         let body = fn_n.child_by_field_name("body");
         let hash = body.map_or_else(String::new, |x| normalized_body_hash(self.txt(x), b.2));
-        let attr = if self.lang == L::Rust {
-            self.rust_attr(sig_n, &["#[inline]", "#[inline(always)]"])
-        } else {
-            None
-        };
-        let limit = if m.3.1 { 320 } else { 180 };
-        let prefix = attr.map_or_else(String::new, |a| format!("{a} "));
+        let mut prefix = String::new();
+        if self.lang == L::Rust {
+            if let Some(test_attr) = self.rust_test_attr(sig_n) {
+                prefix.push_str(test_attr);
+                prefix.push(' ');
+            }
+            if let Some(inline_attr) = self.rust_attr(sig_n, &["#[inline]", "#[inline(always)]"]) {
+                prefix.push_str(&inline_attr);
+                prefix.push(' ');
+            }
+        }
+        let limit: usize = if m.3.1 { 320 } else { 180 };
         let id = self.push_sym(
             m,
-            (self.txt(sig_n), limit - prefix.len()),
+            (self.txt(sig_n), limit.saturating_sub(prefix.len())),
             b,
             (params, hash),
         );
@@ -581,6 +640,7 @@ impl<'a> WalkCtx<'a> {
             self.contract_call(node, src);
             return self.call(node, owner, src, depth);
         }
+        self.reference(node, owner, src);
         if self.type_node(node, src) {
             return;
         }
@@ -825,6 +885,16 @@ impl<'a> WalkCtx<'a> {
                 self.push_edge(src, E::Contains, q.clone(), line, 1.0);
             }
             let id = self.push_fn((node, fn_n), (name, &q, sk, vis));
+            if is_js && let Some(params) = fn_n.child_by_field_name("parameters") {
+                for p in params.named_children(&mut params.walk()) {
+                    if let Some(v) = p
+                        .child_by_field_name("value")
+                        .or_else(|| p.child_by_field_name("right"))
+                    {
+                        self.walk(v, owner, Some(&id), false, depth + 1);
+                    }
+                }
+            }
             if let Some(body) = fn_n.child_by_field_name("body") {
                 if self.lang == L::Python {
                     self.python_decorators(node, &id, owner, depth);
@@ -914,6 +984,12 @@ impl<'a> WalkCtx<'a> {
             });
         }
         self.record_decl(node, node.child_by_field_name("body"));
+        if matches!(
+            sk,
+            K::Struct | K::Enum | K::Class | K::Interface | K::TypeAlias
+        ) {
+            self.members(node, &q, m.3.1);
+        }
         match self.lang {
             _ if sk == K::Constant => {
                 self.signature_types(node, &id, depth);
@@ -949,6 +1025,7 @@ impl<'a> WalkCtx<'a> {
                 (K::Struct, Some(ty)) => {
                     if let Some(fs) = ty.named_child(0) {
                         for f in fs.named_children(&mut fs.walk()) {
+                            self.member(f, name, m.3.1);
                             if f.child_by_field_name("name").is_none()
                                 && let Some(t) = field(f, "type", s)
                             {

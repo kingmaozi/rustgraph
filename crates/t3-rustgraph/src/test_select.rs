@@ -39,6 +39,16 @@ pub struct ObligationTestPlan {
 }
 
 type Key = (String, Option<String>);
+#[derive(Clone, Copy)]
+enum Signal {
+    Direct,
+    Transitive,
+    Profile,
+    Import,
+    InFile,
+    Cochange,
+    Fallback,
+}
 struct Candidate {
     bits: Vec<u64>,
     rank: u8,
@@ -46,6 +56,8 @@ struct Candidate {
     transitive: Vec<u64>,
     import: Vec<u64>,
     profile: Vec<u64>,
+    in_file: Vec<u64>,
+    cochange: Vec<u64>,
     cost: u32,
     failures: u32,
 }
@@ -58,22 +70,60 @@ impl Candidate {
             transitive: bits.clone(),
             import: bits.clone(),
             profile: bits.clone(),
+            in_file: bits.clone(),
+            cochange: bits.clone(),
             bits,
             cost: 100,
             failures: 0,
         }
     }
-    fn mark(&mut self, i: usize, strength: u8) {
+    fn mark(&mut self, i: usize, signal: Signal) {
         let mask = 1u64 << (i % 64);
         self.bits[i / 64] |= mask;
-        let signal = match strength {
-            10 => &mut self.direct,
-            6 => &mut self.transitive,
-            5 => &mut self.profile,
-            4 => &mut self.import,
-            _ => return,
+        let dst = match signal {
+            Signal::Direct => &mut self.direct,
+            Signal::Transitive => &mut self.transitive,
+            Signal::Profile => &mut self.profile,
+            Signal::Import => &mut self.import,
+            Signal::InFile => &mut self.in_file,
+            Signal::Cochange => &mut self.cochange,
+            Signal::Fallback => return,
         };
-        signal[i / 64] |= mask;
+        dst[i / 64] |= mask;
+    }
+    fn max_strength(&self) -> u8 {
+        if self.direct.iter().any(|&v| v != 0) {
+            10
+        } else if self.transitive.iter().any(|&v| v != 0) {
+            6
+        } else if self.profile.iter().any(|&v| v != 0) {
+            5
+        } else if self.import.iter().any(|&v| v != 0) {
+            4
+        } else if self.in_file.iter().any(|&v| v != 0) {
+            3
+        } else if self.cochange.iter().any(|&v| v != 0) {
+            2
+        } else {
+            1
+        }
+    }
+    fn reason(&self) -> &'static str {
+        if self.direct.iter().any(|&v| v != 0) {
+            "direct_call"
+        } else if self.transitive.iter().any(|&v| v != 0) {
+            "transitive_call"
+        } else if self.profile.iter().any(|&v| v != 0) {
+            "profile_coverage"
+        } else if self.import.iter().any(|&v| v != 0) {
+            "test_import"
+        } else if self.in_file.iter().any(|&v| v != 0) {
+            "in_file_test"
+        } else if self.cochange.iter().any(|&v| v != 0) {
+            "cochange_test"
+        } else {
+            "module_or_stem"
+        }
     }
     fn gain(&self, covered: &[u64], obs: &[ChangeObligation]) -> u128 {
         let mut gain = 0u128;
@@ -90,6 +140,8 @@ impl Candidate {
                     5
                 } else if self.import[j] & bit != 0 {
                     4
+                } else if self.in_file[j] & bit != 0 || self.cochange[j] & bit != 0 {
+                    3
                 } else {
                     1
                 };
@@ -139,9 +191,21 @@ pub(crate) fn is_test_path(path: &str) -> bool {
                     .any(|s| lower_stem.ends_with(s))
         }
         "js" | "ts" | "tsx" | "jsx" | "cjs" | "mjs" | "mts" | "cts" => {
+            let lower_path = path.to_ascii_lowercase();
+            let has_test_dir = lower_path
+                .rsplit('/')
+                .skip(1)
+                .any(|seg| matches!(seg, "scripts" | "test" | "tests" | "__tests__"));
+            let has_contract_dir = lower_path
+                .rsplit('/')
+                .skip(1)
+                .any(|seg| matches!(seg, "scripts" | "test" | "tests"));
             ["-test", "-tests", "_tests", ".tests"]
                 .iter()
                 .any(|s| lower_stem.ends_with(s))
+                || ((lower_stem.starts_with("test-") || lower_stem.starts_with("test_"))
+                    && (has_test_dir || !path.contains('/')))
+                || (lower_stem.contains("contract") && has_contract_dir)
         }
         _ => false,
     }
@@ -265,9 +329,23 @@ fn test_name_rank(path: &str, name: &str) -> u8 {
 }
 
 pub(crate) fn test_attribute(signature: &str) -> bool {
-    ["#[test]", "#[tokio::test]", "#[rstest]", "@Test"]
-        .iter()
-        .any(|attr| signature.contains(attr))
+    [
+        "#[test]",
+        "#[tokio::test]",
+        "#[tokio::test(",
+        "#[rstest]",
+        "#[rstest(",
+        "#[rstest::rstest",
+        "#[async_std::test",
+        "#[actix_rt::test",
+        "#[sqlx::test",
+        "#[wasm_bindgen_test",
+        "#[test_case(",
+        "#[test_case]",
+        "@Test",
+    ]
+    .iter()
+    .any(|attr| signature.contains(attr))
 }
 #[derive(Default)]
 struct TestRanks {
@@ -401,7 +479,7 @@ pub(super) fn select(
                         .entry((test.clone(), None))
                         .or_insert_with(|| Candidate::new(n));
                     for &i in indices {
-                        c.mark(i, 1);
+                        c.mark(i, Signal::Fallback);
                     }
                 }
             }
@@ -434,8 +512,8 @@ pub(super) fn select(
             // BFS appends layers in order. Walk back from real tests before scoring
             // their helpers, keeping witnesses separate for each originating seed.
             let mut by_symbol = HashMap::new();
-            let mut reached = HashSet::new();
-            let mut unresolved = HashSet::new();
+            let mut reached_rank = HashMap::<_, u8>::new();
+            let mut unresolved_rank = HashMap::<_, u8>::new();
             for w in bfs.evidence_edges.iter().rev().filter(|w| w.depth >= 1) {
                 let e = &w.edge;
                 let Some(indices) = targets.get(&bfs.seeds[w.seed_index as usize].id) else {
@@ -448,22 +526,29 @@ pub(super) fn select(
                 let Some(rank) = rank else {
                     continue;
                 };
-                let helper = rank == 0
-                    && (reached.contains(&(w.seed_index, e.src_symbol_id.as_str()))
-                        || unresolved.contains(&(
-                            w.seed_index,
-                            e.src_rel_path.as_str(),
-                            e.src_name.as_str(),
-                        )));
-                if w.depth >= 2 && (rank > 0 || helper) {
+                let reached = reached_rank
+                    .get(&(w.seed_index, e.src_symbol_id.as_str()))
+                    .copied()
+                    .unwrap_or(0)
+                    .max(
+                        unresolved_rank
+                            .get(&(w.seed_index, e.src_rel_path.as_str(), e.src_name.as_str()))
+                            .copied()
+                            .unwrap_or(0),
+                    );
+                let helper = rank < 2 && ((rank == 0 && reached >= 1) || reached == 2);
+                let propagated = rank.max(reached);
+                if w.depth >= 2 && propagated > 0 {
                     if let Some(dst) = &e.dst_symbol_id {
-                        reached.insert((w.seed_index, dst.as_str()));
+                        let entry = reached_rank
+                            .entry((w.seed_index, dst.as_str()))
+                            .or_insert(0);
+                        *entry = (*entry).max(propagated);
                     } else {
-                        unresolved.insert((
-                            w.seed_index,
-                            e.src_rel_path.as_str(),
-                            e.dst_name.as_str(),
-                        ));
+                        let entry = unresolved_rank
+                            .entry((w.seed_index, e.src_rel_path.as_str(), e.dst_name.as_str()))
+                            .or_insert(0);
+                        *entry = (*entry).max(propagated);
                     }
                 }
                 if helper {
@@ -474,7 +559,14 @@ pub(super) fn select(
                     .or_insert_with(|| Candidate::new(n));
                 c.rank = c.rank.max(rank);
                 for &i in indices {
-                    c.mark(i, if w.depth == 1 { 10 } else { 6 });
+                    c.mark(
+                        i,
+                        if w.depth == 1 {
+                            Signal::Direct
+                        } else {
+                            Signal::Transitive
+                        },
+                    );
                 }
             }
             Ok(())
@@ -488,11 +580,31 @@ pub(super) fn select(
                     &MultiSeedRequest {
                         targets: chunk.to_vec(),
                         incoming: true,
-                        max_depth: 3,
+                        max_depth: 4,
                         max_nodes: 16384,
                         include_contract_peers: false,
                     },
                 )?)?;
+            }
+        }
+        for (&path, indices) in &paths {
+            if is_test_path(path) {
+                continue;
+            }
+            let annotated = a.annotated_tests(path)?;
+            if annotated.is_empty() {
+                continue;
+            }
+            for s in a.symbols_in_file(path)? {
+                if annotated.contains(&s.id) {
+                    let c = candidates
+                        .entry((path.to_owned(), Some(s.qualified_name)))
+                        .or_insert_with(|| Candidate::new(n));
+                    c.rank = c.rank.max(2);
+                    for &i in indices {
+                        c.mark(i, Signal::InFile);
+                    }
+                }
             }
         }
         for (path, dst) in
@@ -502,11 +614,25 @@ pub(super) fn select(
                 .entry((path, None))
                 .or_insert_with(|| Candidate::new(n));
             for &i in &imports[&dst] {
-                c.mark(i, 4);
+                c.mark(i, Signal::Import);
             }
         }
         Ok(())
     })?;
+    let seed_paths: Vec<String> = paths.keys().map(|&p| p.to_owned()).collect();
+    for hit in cochange_peers(view, &seed_paths, 16)? {
+        if hit.co_commits >= 3
+            && is_test_path(&hit.peer_path)
+            && let Some(indices) = paths.get(hit.rel_path.as_str())
+        {
+            let c = candidates
+                .entry((hit.peer_path, None))
+                .or_insert_with(|| Candidate::new(n));
+            for &i in indices {
+                c.mark(i, Signal::Cochange);
+            }
+        }
+    }
     for entry in profile.into_iter().flat_map(|p| &p.entries) {
         let rel = normalize_rel_path(&entry.rel_path);
         if rel.is_empty() {
@@ -527,18 +653,33 @@ pub(super) fn select(
                 && let Some(indices) = paths.get(path.as_str())
             {
                 for &i in indices {
-                    c.mark(i, 5);
+                    c.mark(i, Signal::Profile);
                 }
             }
         }
     }
-    let mut covered = vec![0u64; n.div_ceil(64)];
-    let mut plan = ObligationTestPlan::default();
-    for _ in 0..if max_tests == 0 {
+    let cap = if max_tests == 0 {
         10
     } else {
         max_tests.min(30)
-    } {
+    };
+    let mut covered = vec![0u64; n.div_ceil(64)];
+    let mut plan = ObligationTestPlan::default();
+    let mut selected_keys = HashSet::<Key>::new();
+    let mut selected_paths = HashSet::<String>::new();
+    let make_selected = |path: &String, name: &Option<String>, c: &Candidate| SelectedTest {
+        rel_path: path.clone(),
+        test_symbol: name.clone(),
+        covered_obligation_ids: obligations
+            .iter()
+            .enumerate()
+            .filter(|(i, _)| set(&c.bits, *i))
+            .map(|(_, o)| o.id.clone())
+            .collect(),
+        evidence_reason: c.reason().into(),
+        estimated_ms: c.cost,
+    };
+    for _ in 0..cap {
         let mut best = None;
         let mut top = 0;
         let mut denom = 1;
@@ -556,33 +697,46 @@ pub(super) fn select(
                 best = Some((key, c));
             }
         }
-        let Some(((path, name), c)) = best else { break };
-        let ids = obligations
-            .iter()
-            .enumerate()
-            .filter(|(i, _)| set(&c.bits, *i))
-            .map(|(_, o)| o.id.clone())
-            .collect();
-        let reason = if c.direct.iter().any(|&v| v != 0) {
-            "direct_call"
-        } else if c.transitive.iter().any(|&v| v != 0) {
-            "transitive_call"
-        } else if c.profile.iter().any(|&v| v != 0) {
-            "profile_coverage"
-        } else if c.import.iter().any(|&v| v != 0) {
-            "test_import"
-        } else {
-            "module_or_stem"
+        let Some((key @ (path, name), c)) = best else {
+            break;
         };
-        plan.selected_tests.push(SelectedTest {
-            rel_path: path.clone(),
-            test_symbol: name.clone(),
-            covered_obligation_ids: ids,
-            evidence_reason: reason.into(),
-            estimated_ms: c.cost,
-        });
+        selected_keys.insert(key.clone());
+        selected_paths.insert(path.clone());
+        plan.selected_tests.push(make_selected(path, name, c));
         for (dst, src) in covered.iter_mut().zip(&c.bits) {
             *dst |= src;
+        }
+    }
+    if plan.selected_tests.len() < cap {
+        let mut extra: Vec<_> = candidates
+            .iter()
+            .filter(|(key, c)| !selected_keys.contains(*key) && c.max_strength() > 1)
+            .collect();
+        extra.sort_by(|(ka, ca), (kb, cb)| {
+            cb.max_strength()
+                .cmp(&ca.max_strength())
+                .then_with(|| cb.rank.cmp(&ca.rank))
+                .then_with(|| ca.cost.cmp(&cb.cost))
+                .then_with(|| ka.cmp(kb))
+        });
+        for &(key @ (path, name), c) in &extra {
+            if plan.selected_tests.len() >= cap {
+                break;
+            }
+            if !selected_paths.contains(path) {
+                selected_keys.insert(key.clone());
+                selected_paths.insert(path.clone());
+                plan.selected_tests.push(make_selected(path, name, c));
+            }
+        }
+        for &(key @ (path, name), c) in &extra {
+            if plan.selected_tests.len() >= cap {
+                break;
+            }
+            if name.is_some() && c.rank >= 2 && !selected_keys.contains(key) {
+                selected_keys.insert(key.clone());
+                plan.selected_tests.push(make_selected(path, name, c));
+            }
         }
     }
     let mut critical = false;

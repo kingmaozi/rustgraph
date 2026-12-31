@@ -3,9 +3,9 @@ use super::*;
 use crate::census::is_ignored_rel_path;
 use std::{cmp::Reverse, io::Read, process::Stdio, rc::Rc, sync::mpsc, thread, time::Duration};
 
-const COCHANGE_VERSION: &str = "1";
+const COCHANGE_VERSION: &str = "2";
 const MAX_COCHANGE_COMMITS: usize = 300;
-const MAX_FILES_PER_COMMIT: usize = 30;
+const MAX_FILES_PER_COMMIT: usize = 150;
 const MIN_COCHANGE_COMMITS: u32 = 3;
 const MIN_COCHANGE_JACCARD: f64 = 0.25;
 const MAX_PEERS_PER_FILE: usize = 16;
@@ -119,6 +119,7 @@ struct Pair {
     b: Rc<str>,
     count: u32,
     weight_x10000: u16,
+    live_endpoints: u8,
 }
 pub(crate) fn quantize(weight: f64) -> u16 {
     (weight * 10_000.0).round().clamp(0.0, 10_000.0) as u16
@@ -161,11 +162,14 @@ fn compute(root: &Path, live_files: &HashSet<String>) -> Option<Vec<Pair>> {
     }
     let mut cache = HashMap::new();
     let mut singles = HashMap::new();
+    let mut singles_w = HashMap::<_, f64>::new();
     let mut pairs = HashMap::<_, u32>::new();
+    let mut pairs_w = HashMap::<_, f64>::new();
     commits(&bytes, |raw| {
         if raw.is_empty() || raw.len() > MAX_FILES_PER_COMMIT {
             return;
         }
+        let commit_w = 1.0 / (raw.len() as f64);
         let mut files = Vec::new();
         for name in raw {
             let Ok(name) = std::str::from_utf8(name) else {
@@ -188,8 +192,10 @@ fn compute(root: &Path, live_files: &HashSet<String>) -> Option<Vec<Pair>> {
         files.dedup();
         for (i, &a) in files.iter().enumerate() {
             *singles.entry(a).or_insert(0u32) += 1;
+            *singles_w.entry(a).or_insert(0.0) += commit_w;
             for &b in &files[i + 1..] {
                 *pairs.entry((a, b)).or_default() += 1;
+                *pairs_w.entry((a, b)).or_insert(0.0) += commit_w;
             }
         }
     });
@@ -201,17 +207,30 @@ fn compute(root: &Path, live_files: &HashSet<String>) -> Option<Vec<Pair>> {
             if count < MIN_COCHANGE_COMMITS {
                 return None;
             }
-            let w = f64::from(count) / f64::from(singles[&a] + singles[&b] - count);
-            (w >= MIN_COCHANGE_JACCARD).then(|| Pair {
+            let raw_jaccard = f64::from(count) / f64::from(singles[&a] + singles[&b] - count);
+            let pw = pairs_w[&(a, b)];
+            let decayed_jaccard = pw / (singles_w[&a] + singles_w[&b] - pw).max(f64::EPSILON);
+            let decayed_bonus = (2.0 * pw / f64::from(count)).min(1.0);
+            let w = (0.7 * raw_jaccard + 0.3 * decayed_jaccard) * (0.7 + 0.3 * decayed_bonus);
+            let keep = w >= MIN_COCHANGE_JACCARD
+                || (count >= 5 && raw_jaccard >= 0.20 && pw >= 0.05 && w >= 0.15);
+            keep.then(|| Pair {
                 a: paths.entry(a).or_insert_with(|| a.into()).clone(),
                 b: paths.entry(b).or_insert_with(|| b.into()).clone(),
                 count,
                 weight_x10000: quantize(w),
+                live_endpoints: u8::from(live_files.contains(a)) + u8::from(live_files.contains(b)),
             })
         })
         .collect();
     rows.sort_unstable_by(|a, b| {
-        let score = |p: &Pair| (Reverse(p.weight_x10000), Reverse(p.count));
+        let score = |p: &Pair| {
+            (
+                Reverse(p.weight_x10000),
+                Reverse(p.count),
+                Reverse(p.live_endpoints),
+            )
+        };
         score(a)
             .cmp(&score(b))
             .then_with(|| (&a.a, &a.b).cmp(&(&b.a, &b.b)))
@@ -319,8 +338,10 @@ pub(crate) fn scan(
     {
         wt = "";
     }
-    if !version_matches(conn, &scope_key("cochange_version", wt), COCHANGE_VERSION)?
-        || !version_matches(conn, &scope_key("cochange_complete", wt), "1")?
+    if !matches!(
+        meta_or(conn, &scope_key("cochange_version", wt), "")?.as_str(),
+        "1" | COCHANGE_VERSION
+    ) || !version_matches(conn, &scope_key("cochange_complete", wt), "1")?
     {
         return Ok(true);
     }

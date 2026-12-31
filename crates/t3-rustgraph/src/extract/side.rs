@@ -66,6 +66,13 @@ fn source_span(source: &str, part: &str) -> Option<(usize, usize)> {
     Some((ptr - base, end - base))
 }
 impl SideFacts {
+    // Go may declare multiple names in a single field declaration. Their
+    // signatures share a type but their storage keys need distinct offsets.
+    pub(super) fn member_start(&mut self, start: usize) {
+        if let Some(d) = self.decls.last_mut() {
+            d.start = start;
+        }
+    }
     pub(crate) fn insert(self, tx: &Connection, wt: &str, path: &str) -> T3Result<()> {
         let mut d=tx.prepare_cached(
             "INSERT OR REPLACE INTO cg_decl_facts

@@ -75,29 +75,49 @@ pub fn format_search_markdown(items: &[SymbolHit], max_bytes: usize) -> String {
     bounded(rows(items, "No symbols found.", symbol), max_bytes)
 }
 
-fn edge(e: &EdgeHit) -> String {
-    format!(
-        "d{} {} -> {} @ {}:{} [{}]",
-        e.depth, e.src_name, e.dst_name, e.src_rel_path, e.line, e.edge_kind
-    )
+fn edge_rows(items: &[EdgeHit], empty: &str, outgoing: bool) -> String {
+    let mut indices = std::collections::HashMap::new();
+    let mut groups: Vec<(&EdgeHit, std::collections::BTreeSet<u32>)> = Vec::new();
+    for e in items {
+        let key = (
+            e.depth,
+            &e.src_name,
+            &e.dst_name,
+            &e.src_rel_path,
+            &e.edge_kind,
+            &e.dst_rel_path,
+        );
+        let i = *indices.entry(key).or_insert_with(|| {
+            groups.push((e, Default::default()));
+            groups.len() - 1
+        });
+        groups[i].1.insert(e.line);
+    }
+    rows(&groups, empty, |(e, lines)| {
+        let sites = lines
+            .iter()
+            .map(u32::to_string)
+            .collect::<Vec<_>>()
+            .join(",");
+        let mut row = format!(
+            "d{} {} -> {} @ {}:{} [{}]",
+            e.depth, e.src_name, e.dst_name, e.src_rel_path, sites, e.edge_kind
+        );
+        if outgoing
+            && let Some(path) = &e.dst_rel_path
+            && path != &e.src_rel_path
+        {
+            row.push_str(" -> ");
+            row.push_str(path);
+        }
+        row
+    })
 }
 pub fn format_callers_markdown(items: &[EdgeHit], max_bytes: usize) -> String {
-    bounded(rows(items, "No callers found.", edge), max_bytes)
+    bounded(edge_rows(items, "No callers found.", false), max_bytes)
 }
 pub fn format_callees_markdown(items: &[EdgeHit], max_bytes: usize) -> String {
-    bounded(
-        rows(items, "No callees found.", |e| {
-            let mut line = edge(e);
-            if let Some(path) = &e.dst_rel_path
-                && path != &e.src_rel_path
-            {
-                line.push_str(" -> ");
-                line.push_str(path);
-            }
-            line
-        }),
-        max_bytes,
-    )
+    bounded(edge_rows(items, "No callees found.", true), max_bytes)
 }
 fn counted(label: &str, len: usize, total: Option<usize>) -> String {
     match total {
@@ -128,7 +148,7 @@ fn affected(
     section(
         lines,
         &counted("Affected Symbols", symbols.len(), total_symbols),
-        rows(symbols, "", edge),
+        edge_rows(symbols, "", false),
     );
 }
 pub fn format_impact_markdown(r: &ImpactReport, max_bytes: usize) -> String {

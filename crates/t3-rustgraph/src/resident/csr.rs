@@ -292,6 +292,7 @@ pub(super) struct Csr {
     pub files: Box<[FileRecord]>,
     pub symbols: Box<[SymbolRecord]>,
     pub edges: Box<[EdgeRecord]>,
+    pub sites: HashMap<u32, Box<[u32]>>,
     outgoing_offsets: Box<[u32]>,
     incoming_offsets: Box<[u32]>,
     incoming_edge_ids: Box<[u32]>,
@@ -333,6 +334,12 @@ impl Csr {
             + size_of_val(&*self.files)
             + size_of_val(&*self.symbols)
             + size_of_val(&*self.edges)
+            + map_bytes(&self.sites)
+            + self
+                .sites
+                .values()
+                .map(|v| size_of_val(&**v))
+                .sum::<usize>()
             + size_of_val(&*self.decl_fps)
             + size_of_val(&*self.contract_sites)
             + size_of_val(&*self.cochange)
@@ -813,9 +820,11 @@ pub(super) fn load(
     } else {
         "''"
     };
+    let site_column = crate::store::site_column(c)?;
+    let mut extra = HashMap::new();
     let sql = format!(
         "SELECT e.src_symbol_id,e.src_rel_path,e.dst_symbol_id,e.dst_name,
-        e.dst_rel_path,{qualifier},e.edge_kind,e.line,e.confidence,{scope_rel},e.id,e.worktree_id
+        e.dst_rel_path,{qualifier},e.edge_kind,e.line,e.confidence,{scope_rel},e.id,e.worktree_id,{site_column}
         FROM cg_edges e WHERE e.worktree_id=?1"
     );
     let mut stmt = c.prepare(&sql).map_err(sqlite_err)?;
@@ -954,6 +963,13 @@ pub(super) fn load(
             let dst_qname_str = symbols
                 .get(node as usize)
                 .map_or(dst_name_str, |s| s.qname_str);
+            let lines = crate::store::site_lines(r, 12)?;
+            if !lines.is_empty() {
+                extra.insert(
+                    r.get::<_, i64>(10).map_err(sqlite_err)?,
+                    lines.into_boxed_slice(),
+                );
+            }
             ordered.push((
                 r.get::<_, i64>(10).map_err(sqlite_err)?,
                 EdgeRecord {
@@ -1066,12 +1082,16 @@ pub(super) fn load(
     incoming_offsets.push(total_in);
     let mut incoming_edge_ids = vec![0; total_in as usize];
     let mut edges = vec![EdgeRecord::ZERO; ordered.len()];
-    for (_, record) in ordered {
+    let mut sites = HashMap::new();
+    for (row_id, record) in ordered {
         let Some(next) = cursor.get_mut((record.src_node as usize).min(symbols.len())) else {
             return Ok(None);
         };
         let id = *next;
         *next += 1;
+        if let Some(lines) = extra.remove(&row_id) {
+            sites.insert(id, lines);
+        }
         edges[id as usize] = record;
         let e = &mut edges[id as usize];
         if e.kind() == "imports" && export_names.contains(&e.dst_name_str) {
@@ -1207,6 +1227,7 @@ pub(super) fn load(
         files: files.into(),
         symbols: symbols.into(),
         edges: edges.into(),
+        sites,
         outgoing_offsets,
         incoming_offsets: incoming_offsets.into(),
         incoming_edge_ids: incoming_edge_ids.into(),

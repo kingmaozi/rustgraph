@@ -496,7 +496,7 @@ fn upgrade_and_offline_are_separate() -> Result {
     assert_eq!(
         count(
             &g,
-            "cg_meta WHERE (key='extractor_version' AND value GLOB '17*') OR (key='edge_resolver_version' AND value='14') OR (key='schema_version' AND value='3')"
+            "cg_meta WHERE (key='extractor_version' AND value GLOB '17*') OR (key='edge_resolver_version' AND value='15') OR (key='schema_version' AND value='3')"
         )?,
         3
     );
