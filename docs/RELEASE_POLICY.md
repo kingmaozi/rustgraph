@@ -17,14 +17,16 @@ Any breaking change to the `t3-rustgraph` crate ABI, Rust edition, toolchain cha
 
 ## 2. Release Trigger Thresholds
 
-Not every commit warrants a public release tag. RustGraph enforces a strict **Significant-Improvement Gate (No Significant Improvement, No Release)**: every new release `vX.Y.Z` must deliver a reproducible, quantifiable net improvement over the previous formal SemVer release tag (`vPrev`) on at least one core North Star dimension, with **zero regression** on all hard redlines (zero intelligence/accuracy degradation, zero relaxation of `frozenPaths` or gate thresholds, `<5 ms` strict readonly zero-write Hook, and zero drift in `t3-rustgraph` `0.1.0` ABI or `schema_version = 3`):
+Not every commit warrants a public release tag. RustGraph enforces a strict **Significant-Improvement Gate (No Significant Improvement, No Release)**: every new release `vX.Y.Z` must deliver a reproducible, quantifiable net improvement over the previous formal SemVer release tag (`vPrev`) on at least one core North Star dimension, with **zero regression** on all hard redlines (zero intelligence/accuracy degradation, zero relaxation of `frozenPaths` or gate thresholds, `<5 ms` strict readonly zero-write Hook, and zero drift in `t3-rustgraph` `0.1.0` ABI or `schema_version = 3`). Any single core North Star dimension with a measured net improvement of **≥5%** (with all hard redlines at zero regression), or a quantified bug/defect/false-positive/flake reduction under criterion (5), qualifies to trigger a formal release through the 9 gates:
 
-1. **Latency / startup speedup ≥15%**: Cold or incremental indexing, resident CSR build or P50/P95 queries, readonly Hook, or MCP cold start.
-2. **Disk DB size or resident memory reduction ≥10%**: Measurable reduction in `graph.sqlite` size or resident RAM with zero drop in symbol or edge coverage.
-3. **Agent token / payload reduction ≥15%**: Smaller MCP/CLI responses with zero intelligence loss and zero dropped real callers or contract edges.
-4. **Quantifiable precision leap**: Reproducible fixed-fixture Before → After precision jump in multi-language call graph resolution, bug catching, diff impact, or architecture audit.
+1. **Latency / startup speedup ≥5%**: Cold or incremental indexing, resident CSR build or P50/P95 queries, readonly Hook, or MCP cold start.
+2. **Disk DB size or resident memory reduction ≥5%**: Measurable reduction in `graph.sqlite` size or resident RAM with zero drop in symbol or edge coverage.
+3. **Agent token / payload reduction ≥5%**: Smaller MCP/CLI responses with zero intelligence loss and zero dropped real callers or contract edges.
+4. **Quantifiable precision or capability leap ≥5%**: Reproducible fixed-fixture Before → After precision jump of ≥5% in multi-language call graph resolution, type/contract resolution, retrieval, bug catching, diff impact, or architecture audit, or an equivalently quantifiable key-capability leap.
 5. **Verified Bug, defect, false-positive, or flake reduction**: Explicit Before → After quantitative regression evidence (for example, `6 FP -> 0 FP`, `3 bugs -> 0`, `1/20 fail -> 20/20 pass`, or escaped-bug recall `0% -> 100%`). This criterion stands formally on par with performance, size, token, and precision leaps and is not restricted to P0/P1 emergency hotfixes.
 6. **P0/P1 critical hotfix**: Immediate correctness, security, data-integrity, or cross-platform CI blocker fix (Hotfix Patch), which must explicitly document the pre-fix failure state vs. post-fix regression metric in its comparison section.
+
+**Real Large-Scale Multi-Loop Proof Gate**: Any ≥5% single-dimension net improvement (or bug/defect/false-positive/flake reduction under criterion 5) must be proven by a real large-scale multi-loop A/B measurement, not by a single sample: the previous and next formal Release binaries (for example, `vPrev` vs `vNext` built from their release commits) run alternately in the same environment on the same file set — a real repository or a large-scale multi-language / multi-worktree fixture — for `N >= 10–30` loops per measurement, reporting P50/P95/Mean statistics, exact storage/row/coverage reconciliation, and zero regression on all hard redlines. Any measurable trade-off or degradation found by the loops (for example, slower cold indexing or a larger single-worktree DB paid for extra resolved edges) must be disclosed as-is in the `### Measured Improvement vs <vPrev>` table instead of being hidden behind a headline gain. Single-run jitter, micro toy examples, and figures stitched together from different environments or different file sets never satisfy this gate and must not be presented as release evidence; in-repo controlled regression fixtures keep their own clearly labelled scope and complement, but never replace, the direct Release-binary multi-loop proof.
 
 **No-fluff / no-water-version rule**: Even if a time cadence has elapsed or routine commits/batches have accumulated, do **not** cut a new release tag if none of the Significant-Improvement Gate thresholds above have been met relative to `vPrev`. Continue accumulating optimization or fix rounds until at least one threshold is measurably satisfied.
 
@@ -65,7 +67,7 @@ Every release must pass all 9 fail-closed gates. Gates G1 through G8 run locally
 Before creating a release tag on a clean `main` checkout, run all local gates including the remote CI check:
 
 ```bash
-./scripts/release-check.sh --version v0.3.0 --check-ci
+./scripts/release-check.sh --version v0.4.0 --check-ci
 ```
 
 ### Self-Test Flags (Not for Formal Release)
