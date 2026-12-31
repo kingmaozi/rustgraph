@@ -17,6 +17,7 @@ pub(super) const HIDDEN: u16 = 512;
 pub(super) const REBOUND: u16 = 1024;
 pub(super) const METHOD_SCOPE: u16 = 2048;
 pub(super) const METHOD_GENERIC_SCOPE: u16 = 4096;
+pub(super) const VARIANT_SCOPE: u16 = 8192;
 const KINDS: [&str; 10] = [
     "calls",
     "imports",
@@ -624,6 +625,7 @@ pub(super) fn load(
                 {
                     "@method" => METHOD_SCOPE,
                     "@method:generic" => METHOD_GENERIC_SCOPE,
+                    s if s.starts_with("@variant:") => VARIANT_SCOPE,
                     _ => 0,
                 };
             }

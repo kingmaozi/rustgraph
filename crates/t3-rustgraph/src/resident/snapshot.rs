@@ -725,6 +725,9 @@ impl Csr {
             .filter(move |&i| self.compatible(&self.edges[i as usize], n))
     }
     fn compatible(&self, e: &EdgeRecord, node: u32) -> bool {
+        if e.kind_bits & csr::VARIANT_SCOPE != 0 {
+            return false;
+        }
         let Some(s) = self.symbols.get(node as usize) else {
             return false;
         };
@@ -1280,7 +1283,7 @@ impl GraphSnapshot {
             .filter_map(|&id| {
                 let e = &c.edges[id as usize];
                 if e.dst_node_or_none != NONE
-                    || e.kind_bits & csr::HIDDEN != 0
+                    || e.kind_bits & (csr::HIDDEN | csr::VARIANT_SCOPE) != 0
                     || !matches!(e.kind(), "calls" | "call" | "implements" | "extends")
                 {
                     return None;

@@ -986,20 +986,20 @@ fn base_needs_sync(conn: &Connection, base_root: &Path) -> T3Result<bool> {
 
 /// Bumped whenever cross-file edge resolution rules change so existing `graph.sqlite`
 /// databases re-resolve edges in place on the next sync without re-parsing unchanged files.
-pub(crate) const EDGE_RESOLVER_VERSION: &str = "10";
+pub(crate) const EDGE_RESOLVER_VERSION: &str = "11";
 // The same source hash can produce different symbols in different builds.
 // Preserve the historical marker for the complete grammar set.
 const fn extractor_version(systems: bool, apple: bool, jvm: bool) -> &'static str {
     match (systems, apple, jvm) {
-        (true, true, true) => "13",
-        (false, false, false) => "13:core",
+        (true, true, true) => "14",
+        (false, false, false) => "14:core",
         // Earlier builds without ObjC cached empty extractions for shared headers.
-        (true, false, false) => "13:systems",
-        (false, true, false) => "13:apple",
-        (false, false, true) => "13:jvm",
-        (true, true, false) => "13:systems+apple",
-        (true, false, true) => "13:systems+jvm",
-        (false, true, true) => "13:apple+jvm",
+        (true, false, false) => "14:systems",
+        (false, true, false) => "14:apple",
+        (false, false, true) => "14:jvm",
+        (true, true, false) => "14:systems+apple",
+        (true, false, true) => "14:systems+jvm",
+        (false, true, true) => "14:apple+jvm",
     }
 }
 
@@ -1015,7 +1015,7 @@ fn extractor_versions_distinguish_all_grammar_sets() {
         .map(|bits| extractor_version(bits & 1 != 0, bits & 2 != 0, bits & 4 != 0))
         .collect();
     assert_eq!(versions.len(), 8);
-    assert_eq!(extractor_version(true, true, true), "13");
+    assert_eq!(extractor_version(true, true, true), "14");
 }
 const PAGERANK_VERSION: &str = "2";
 pub(crate) mod scope;
@@ -1386,7 +1386,9 @@ fn sync_tree_scope(
         let receivers: HashSet<_> = extracted
             .edges
             .iter()
-            .filter(|e| e.dst_scope_rel.starts_with("@factory:"))
+            .filter(|e| {
+                e.dst_scope_rel.starts_with("@factory:") || e.dst_scope_rel.starts_with("@variant:")
+            })
             .map(|e| e.src_symbol_id.clone())
             .collect();
         if existing.contains_key(rel_path) {

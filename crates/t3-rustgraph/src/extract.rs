@@ -286,6 +286,7 @@ pub(crate) fn extract_with_facts(
         cjs_exports: Vec::new(),
         object_owners: HashMap::new(),
         import_names: HashSet::new(),
+        call_bindings: HashMap::new(),
         seen_edges: HashSet::new(),
     };
     #[cfg(any(feature = "lang-systems", feature = "lang-apple", feature = "lang-jvm"))]
@@ -322,6 +323,8 @@ struct WalkCtx<'a> {
     cjs_exports: Vec<(&'a str, &'a str, u32)>,
     object_owners: HashMap<usize, String>,
     import_names: HashSet<String>,
+    // Transient lexical evidence, never serialized as a project qualifier.
+    call_bindings: HashMap<usize, (String, bool)>,
     seen_edges: HashSet<(String, &'static str, String)>,
 }
 
@@ -722,9 +725,12 @@ impl<'a> WalkCtx<'a> {
             Self::line_bounds(node),
             (0, String::new()),
         );
+        if kind == "enum_item" {
+            self.variant_facts(node, &id);
+        }
         if kind == "type_item"
             && let Some(ty) = self.f(node, "type")
-            && ty.chars().all(|c| c.is_alphanumeric() || c == '_')
+            && ty.split("::").all(bindings::is_ident)
         {
             self.facts.push(TypeFact {
                 symbol_id: id.clone(),

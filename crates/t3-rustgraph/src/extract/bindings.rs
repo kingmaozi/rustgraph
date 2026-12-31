@@ -1,7 +1,7 @@
 //! Language-specific import bindings and lexical receiver resolution.
 use super::*;
 
-fn is_ident(s: &str) -> bool {
+pub(super) fn is_ident(s: &str) -> bool {
     !s.is_empty() && s.chars().all(|c| c.is_alphanumeric() || c == '_')
 }
 
@@ -125,7 +125,10 @@ fn scan_block_decls<'t>(p: Node<'t>, before: usize, all: bool, mut f: impl FnMut
     }
 }
 
-fn ancestors<T>(mut n: Node<'_>, mut f: impl FnMut(Node<'_>, Node<'_>) -> Option<T>) -> Option<T> {
+fn ancestors<'t, T>(
+    mut n: Node<'t>,
+    mut f: impl FnMut(Node<'t>, Node<'t>) -> Option<T>,
+) -> Option<T> {
     while let Some(p) = n.parent() {
         if let Some(res) = f(n, p) {
             return Some(res);
@@ -428,13 +431,27 @@ impl<'a> WalkCtx<'a> {
     }
 
     fn closure_factory(&self, d: Node<'_>, name: &str) -> Option<&'a str> {
-        let mut found = None;
-        scan_block_decls(d.parent()?, d.start_byte(), true, |decl| {
-            if self.binds(decl, name) {
-                found = Some(decl);
+        let decl = ancestors(d, |cur, parent| {
+            if parent.kind() == "function_item"
+                || parent.child_by_field_name("parameters").is_some_and(|ps| {
+                    ps.named_children(&mut ps.walk())
+                        .any(|p| self.binds(p, name) || self.txt(p) == name)
+                })
+            {
+                return Some(None);
             }
-        });
-        let closure = found?.child_by_field_name("value")?;
+            if parent.kind() != "block" {
+                return None;
+            }
+            let mut found = None;
+            scan_block_decls(parent, cur.start_byte(), true, |decl| {
+                if self.binds(decl, name) {
+                    found = Some(decl);
+                }
+            });
+            found.map(Some)
+        })??;
+        let closure = decl.child_by_field_name("value")?;
         if closure.kind() != "closure_expression" || self.f(closure, "parameters")? != "||" {
             return None;
         }
@@ -658,6 +675,98 @@ impl<'a> WalkCtx<'a> {
         None
     }
 
+    fn self_field(&self, val: Node<'_>, unpack: bool) -> Option<&'a str> {
+        if val.kind() != "field_expression" || self.f(val, "value") != Some("self") {
+            return None;
+        }
+        let owner = ancestors(val, |_, p| {
+            (p.kind() == "impl_item").then(|| self.f(p, "type"))
+        })
+        .flatten()?;
+        let field = self.f(val, "field")?;
+        let mut root = val;
+        while let Some(parent) = root.parent() {
+            root = parent;
+        }
+        let item = root
+            .named_children(&mut root.walk())
+            .find(|x| x.kind() == "struct_item" && self.f(*x, "name") == Some(owner))?;
+        let body = item.child_by_field_name("body")?;
+        let decl = body
+            .named_children(&mut body.walk())
+            .find(|x| self.f(*x, "name") == Some(field))?;
+
+        let ty = decl.child_by_field_name("type")?;
+        // A generic container is not evidence for the type of its payload.
+        if !unpack && ty.kind() == "generic_type" {
+            return None;
+        }
+        self.rust_annotation(ty, unpack)
+    }
+
+    // Only a single, named payload has an unambiguous match binding.
+    pub(super) fn variant_facts(&mut self, node: Node<'_>, id: &str) {
+        let Some(body) = node.child_by_field_name("body") else {
+            return;
+        };
+        let variants = body
+            .named_children(&mut body.walk())
+            .filter_map(|v| {
+                let fields = v.child_by_field_name("body")?;
+                if fields.kind() != "ordered_field_declaration_list"
+                    || fields.named_child_count() != 1
+                {
+                    return None;
+                }
+                let ty = self.rust_annotation(fields.named_child(0)?, false)?;
+                if !ty.split("::").all(is_ident) {
+                    return None;
+                }
+                Some(format!("{}={ty}", self.f(v, "name")?))
+            })
+            .collect::<Vec<_>>();
+        if !variants.is_empty() {
+            self.facts.push(TypeFact {
+                symbol_id: id.to_owned(),
+                target: format!("@variants:{}", variants.join(",")),
+                factory: false,
+            });
+        }
+    }
+
+    fn match_variant(&self, n: Node<'_>, name: &str) -> Option<&'a str> {
+        ancestors(n, |cur, p| {
+            if p.kind() == "block" {
+                let mut shadow = false;
+                scan_block_decls(p, cur.start_byte(), true, |d| shadow |= self.binds(d, name));
+                if shadow {
+                    return Some(None);
+                }
+            }
+            if matches!(p.kind(), "function_item" | "closure_expression") {
+                return Some(None);
+            }
+            if p.kind() != "match_arm" {
+                return None;
+            }
+            let pat = p.child_by_field_name("pattern")?.named_child(0)?;
+            if !self.pattern_shadows(pat, name) {
+                return None;
+            }
+            Some(
+                (pat.kind() == "tuple_struct_pattern"
+                    && pat.named_child_count() == 2
+                    && self.txt(pat.named_child(1)?) == name)
+                    .then(|| self.f(pat, "type"))
+                    .flatten()
+                    .filter(|s| {
+                        !s.starts_with("Self::") && s.contains("::") && s.split("::").all(is_ident)
+                    }),
+            )
+        })
+        .flatten()
+    }
+
     fn binding_type(
         &self,
         d: Node<'_>,
@@ -729,28 +838,8 @@ impl<'a> WalkCtx<'a> {
                 // Resolve a cloned binding at its declaration, before any shadowing.
                 return self.owner_at(d, self.txt(val), None, slot, depth + 1, unpack);
             }
-            if val.kind() == "field_expression" && self.f(val, "value") == Some("self") && val != v
-            {
-                let owner = ancestors(d, |_, p| {
-                    (p.kind() == "impl_item").then(|| self.f(p, "type"))
-                })
-                .flatten()?;
-                let field = self.f(val, "field")?;
-                let mut root = d;
-                while let Some(parent) = root.parent() {
-                    root = parent;
-                }
-                let item = root
-                    .named_children(&mut root.walk())
-                    .find(|x| x.kind() == "struct_item" && self.f(*x, "name") == Some(owner))?;
-                let body = item.child_by_field_name("body")?;
-                let decl = body
-                    .named_children(&mut body.walk())
-                    .find(|x| self.f(*x, "name") == Some(field))?;
-
-                return self
-                    .rust_annotation(decl.child_by_field_name("type")?, unpack)
-                    .map(|t| (t, false));
+            if let Some(ty) = self.self_field(val, unpack) {
+                return Some((ty, false));
             }
             let (path, factory) = self.expr_receiver(val, true)?;
             if factory
@@ -1141,6 +1230,34 @@ impl<'a> WalkCtx<'a> {
         }
     }
 
+    fn shadows_import(&self, n: Node<'_>, name: &str) -> bool {
+        ancestors(n, |cur, p| {
+            if self.f(p, "parameter") == Some(name)
+                || p.child_by_field_name("parameters").is_some_and(|ps| {
+                    ps.named_children(&mut ps.walk())
+                        .any(|d| self.txt(d) == name || self.binds(d, name))
+                })
+            {
+                return Some(());
+            }
+            if matches!(p.kind(), "module" | "block" | "statement_block" | "program") {
+                let mut shadow = false;
+                scan_block_decls(p, cur.start_byte(), true, |d| {
+                    if self.binds(d, name)
+                        && !d
+                            .child_by_field_name("value")
+                            .is_some_and(|v| self.f(v, "function") == Some("require"))
+                    {
+                        shadow = true;
+                    }
+                });
+                return shadow.then_some(());
+            }
+            None
+        })
+        .is_some()
+    }
+
     pub(super) fn call(&mut self, n: Node<'_>, owner: Option<&str>, src: &str, depth: usize) {
         const WRAP_T: &str =
             "generic_function parenthesized_expression instantiation_expression await_expression";
@@ -1193,7 +1310,20 @@ impl<'a> WalkCtx<'a> {
                     raw,
                     receiver
                         .and_then(|v| self.rust_expr(v, &mut slot))
-                        .and_then(|v| self.expr_receiver(v, true)),
+                        .and_then(|v| {
+                            if let Some(ty) = self.self_field(v, false) {
+                                return Some((ty, false));
+                            }
+                            let (path, factory) = self.expr_receiver(v, true)?;
+                            if factory
+                                && is_ident(path)
+                                && self.f(v, "arguments") == Some("()")
+                                && let Some(inner) = self.closure_factory(n, path)
+                            {
+                                return Some((inner, true));
+                            }
+                            Some((path, factory))
+                        }),
                 ),
                 None if is_js || self.lang == L::Python => {
                     (raw, receiver.and_then(|r| self.expr_receiver(r, true)))
@@ -1259,6 +1389,14 @@ impl<'a> WalkCtx<'a> {
                     .unwrap_or_default(),
                 None => String::new(),
             };
+            if self.lang == L::Rust
+                && simple
+                && !static_p
+                && inferred.is_none()
+                && let Some(path) = self.match_variant(n, prefix)
+            {
+                scope = format!("@variant:{path}");
+            }
             if qual == "@pattern" {
                 scope = "@pattern".into();
                 qual = "";
@@ -1292,8 +1430,41 @@ impl<'a> WalkCtx<'a> {
                     self.type_ref(src, raw, line);
                 }
                 _ if !q.is_empty() => {
-                    let key = format!("{scope}\0{q}");
+                    let mut key = format!("{scope}\0{q}");
+                    // Distinguish imported properties before @method deduplication.
+                    let mut binding = None;
+                    if (is_js || self.lang == L::Python) && scope != "@method:generic" {
+                        let bound = if !qual.is_empty() {
+                            qual
+                        } else if receiver.is_none() {
+                            raw
+                        } else if scope == "@method" && prefix.split('.').all(is_ident) {
+                            prefix
+                        } else {
+                            ""
+                        };
+                        let root = bound.split('.').next().unwrap_or_default();
+                        if !root.is_empty()
+                            && (self.import_names.contains(root)
+                                || self.lang == L::Python
+                                    && self
+                                        .import_names
+                                        .iter()
+                                        .any(|i| i.split('.').next() == Some(root))
+                                || receiver.is_none() && self.shadows_import(n, root))
+                        {
+                            let shadow = self.shadows_import(n, root);
+                            key.push_str(&format!("\0{root}:{shadow}"));
+                            binding = Some((root.to_owned(), shadow));
+                        }
+                    }
+                    let idx = self.edges.len();
                     self.push_scoped(src, E::Calls, (&q, qual, &scope), &key, (line, 0.85));
+                    if idx < self.edges.len()
+                        && let Some(binding) = binding
+                    {
+                        self.call_bindings.insert(idx, binding);
+                    }
                 }
                 _ => {}
             }
@@ -1322,7 +1493,11 @@ impl<'a> WalkCtx<'a> {
             assign has get delete clear add replace replaceall split trim startswith endswith \
             match test exec tostring valueof hasownproperty then catch finally resolve reject \
             all log warn info debug getelementbyid queryselector queryselectorall \
-            addeventlistener removeeventlistener createelement appendchild stringify parse";
+            addeventlistener removeeventlistener createelement appendchild stringify parse \
+            structuredclone tolowercase touppercase tolocalelowercase tolocaleuppercase trimstart \
+            trimend padstart padend repeat charat charcodeat codepointat lastindexof isarray isnan \
+            isfinite isinteger encodeuricomponent decodeuricomponent encodeuri decodeuri setinterval \
+            clearinterval queuemicrotask atob btoa freeze fromentries";
         if self.lang == L::Rust {
             for e in self
                 .edges
@@ -1368,6 +1543,18 @@ impl<'a> WalkCtx<'a> {
         const GO_PACKAGES: &str = "fmt strings strconv bytes errors sort slices maps math time context sync os io \
             bufio path/filepath log encoding/json path regexp unicode reflect net/url \
             sync/atomic io/fs";
+        const NODE: &str = "fs fs/promises path path/posix path/win32 os crypto assert assert/strict \
+            url http https http2 net stream stream/promises stream/web util util/types events buffer \
+            child_process zlib readline readline/promises worker_threads perf_hooks dns dns/promises tls \
+            vm timers timers/promises querystring string_decoder tty dgram cluster v8 inspector async_hooks \
+            diagnostics_channel module process constants domain punycode sqlite wasi";
+        const PY: &str = "os sys json re math time datetime pathlib tempfile unittest typing collections \
+            itertools functools subprocess shutil hashlib logging asyncio io copy csv enum glob hmac http \
+            inspect operator pickle platform pprint queue random secrets signal socket sqlite3 ssl statistics \
+            string struct textwrap threading traceback types urllib uuid warnings weakref xml zipfile zlib \
+            argparse base64 bisect codecs contextlib dataclasses decimal difflib errno fnmatch fractions gc \
+            gzip heapq html importlib ipaddress locale mimetypes multiprocessing numbers shlex stat tarfile \
+            tomllib unicodedata abc atexit builtins cmath concurrent ctypes email lzma mmap select selectors zoneinfo";
         let rust_std = |path: &str| {
             matches!(
                 path.trim_start_matches("::").split("::").next(),
@@ -1377,13 +1564,39 @@ impl<'a> WalkCtx<'a> {
         let mut names: HashSet<_> = self.symbols.iter().map(|s| s.name.clone()).collect();
         let mut rust_std_imports = HashSet::new();
         let mut wildcard = false;
+        let mut node_std_imports = HashSet::new();
+        let mut py_std_imports = HashSet::new();
         let mut go_std = HashSet::new();
         for e in self.edges.iter().filter(|e| e.edge_kind == E::Imports) {
+            let path = e.dst_scope_rel.as_str();
             if e.dst_qualifier.is_empty() {
+                wildcard |=
+                    self.lang == L::Python && e.dst_name.trim_start_matches("export:") == "*";
                 wildcard |= self.lang == L::Rust && !rust_std(&e.dst_scope_rel);
                 continue;
             }
             match self.lang {
+                L::JavaScript | L::TypeScript | L::Tsx
+                    if !e.dst_name.starts_with("export:")
+                        && (path.starts_with("node:") || has_word(NODE, path)) =>
+                {
+                    node_std_imports.insert(e.dst_qualifier.clone());
+                }
+                L::Python => {
+                    let local = e
+                        .dst_qualifier
+                        .split('.')
+                        .next()
+                        .unwrap_or_default()
+                        .to_owned();
+                    if !path.starts_with('.')
+                        && has_word(PY, path.split('.').next().unwrap_or_default())
+                    {
+                        py_std_imports.insert(local);
+                    } else {
+                        names.insert(local);
+                    }
+                }
                 L::Rust if rust_std(&e.dst_scope_rel) => {
                     if e.dst_qualifier != "HashMap" {
                         rust_std_imports.insert(e.dst_qualifier.clone());
@@ -1397,7 +1610,20 @@ impl<'a> WalkCtx<'a> {
                 }
             }
         }
+        let mut indices = 0..;
         self.edges.retain(|e| {
+            let binding = indices.next().and_then(|i| self.call_bindings.get(&i));
+            if e.edge_kind != E::Calls || (self.lang == L::Python && wildcard) {
+                return true;
+            }
+            if let Some((root, shadow)) = binding {
+                if *shadow || names.contains(root) {
+                    return true;
+                }
+                if node_std_imports.contains(root) || py_std_imports.contains(root) {
+                    return false;
+                }
+            }
             let tail = tail_ident(&e.dst_name);
             let (tl, ql) = (
                 tail.to_ascii_lowercase(),
@@ -1450,8 +1676,7 @@ impl<'a> WalkCtx<'a> {
                 }
                 _ => false,
             };
-            e.edge_kind != E::Calls
-                || !noise
+            !noise
                 || names.contains(&tail)
                 || names.contains(&e.dst_qualifier)
                 || (self.lang == L::Rust && !head.is_empty() && names.contains(head))

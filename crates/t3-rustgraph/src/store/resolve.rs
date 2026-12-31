@@ -818,22 +818,108 @@ impl Index {
         }
         None
     }
+    fn rust_module_member(&self, binding: &Binding, rest: &str) -> Option<(String, String)> {
+        let file = unique(binding.files.iter())?;
+        self.rust_descend(
+            self.module_dir(file),
+            Some(file),
+            &rest.split("::").collect::<Vec<_>>(),
+            false,
+        )
+    }
+    // Keep the path's intermediate module as well as its current definition.
+    // Re-exports can change without touching either endpoint of a call.
+    fn rust_type_dep_files(&self, src: &str, target: &str) -> Vec<&str> {
+        let mut deps = Vec::new();
+        if let Some((root, rest)) = target.split_once("::") {
+            for path in [target, root] {
+                if let (Some(file), _) = self.rust_target(src, path, false)
+                    && let Some(file) = self.files.get(&file)
+                {
+                    deps.push(file.as_str());
+                }
+            }
+            if let Some(entry) = self.rust_crates.get(root) {
+                deps.push(entry.as_str());
+            }
+            for b in self
+                .imports
+                .get(src)
+                .into_iter()
+                .flatten()
+                .filter(|b| b.local == root && b.original == "*")
+            {
+                if let Some((file, _)) = self.rust_module_member(b, rest)
+                    && let Some(file) = self.files.get(&file)
+                {
+                    deps.push(file.as_str());
+                }
+            }
+        }
+        if let Some(dst) = self.rust_type_target(src, target)
+            && dst.file != src
+        {
+            deps.push(dst.file.as_str());
+        }
+        deps.sort_unstable();
+        deps.dedup();
+        deps
+    }
+    fn rust_type_target(&self, src: &str, target: &str) -> Option<&Symbol> {
+        if let Some((root, rest)) = target.split_once("::") {
+            let mut modules = self
+                .imports
+                .get(src)
+                .into_iter()
+                .flatten()
+                .filter(|b| b.local == root && b.original == "*");
+            if let Some(binding) = modules.next() {
+                if modules.next().is_some() {
+                    return None;
+                }
+                let (path, item) = self.rust_module_member(binding, rest)?;
+                return unique(self.exported(&path, &item, "type_ref").into_iter());
+            }
+            // A failed explicit path must never fall back to the leaf spelling.
+            let (file, item) = self.rust_target(src, target, false);
+            return unique(self.exported(&file?, &item, "type_ref").into_iter());
+        }
+        let ty = self.pick(src, "type_ref", target, "")?;
+        if self.crate_root_for(src) == self.crate_root_for(&ty.file) {
+            return Some(ty);
+        }
+        // Require a real import witness, even in partial trees without manifests.
+        self.imports
+            .get(src)?
+            .iter()
+            .any(|b| {
+                let item = if b.local == target {
+                    &b.original
+                } else if b.local.is_empty() && b.original == "*" {
+                    target
+                } else {
+                    return false;
+                };
+                b.files.iter().any(|f| {
+                    self.exported(f, item, "type_ref")
+                        .iter()
+                        .any(|s| s.id == ty.id)
+                })
+            })
+            .then_some(ty)
+    }
     fn underlying<'a>(&'a self, mut ty: &'a Symbol) -> Option<&'a Symbol> {
         if lang_family(&ty.file) != LangFamily::Rust {
             return Some(ty);
         }
-        for _ in 0..2 {
+        for _ in 0..8 {
             if ty.kind != "type_alias" {
                 return Some(ty);
             }
             let (target, false) = ty.result.as_ref()? else {
                 return None;
             };
-            let next = self.pick(&ty.file, "type_ref", target, "")?;
-            if self.crate_root_for(&ty.file) != self.crate_root_for(&next.file) {
-                return None;
-            }
-            ty = next;
+            ty = self.rust_type_target(&ty.file, target)?;
         }
         (ty.kind != "type_alias").then_some(ty)
     }
@@ -873,6 +959,14 @@ impl Index {
             {
                 candidates.retain(|m| m.file == owner.file);
             }
+            // Prefer a unique public method on the established type
+            // over non-public implementations of the same spelling.
+            if candidates.len() > 1
+                && candidates.iter().any(|s| s.exported)
+                && evidence == ResolutionEvidence::TypeFactChain
+            {
+                candidates.retain(|s| s.exported);
+            }
             return unique(candidates.into_iter());
         }
         if family == LangFamily::Go {
@@ -901,6 +995,20 @@ impl Index {
         scope: &str,
     ) -> Option<&Symbol> {
         let tail = member_name(name);
+        if let Some(path) = scope.strip_prefix("@variant:") {
+            let (name, variant) = path.rsplit_once("::")?;
+            let en = self.rust_type_target(src, name)?;
+            let (facts, false) = en.result.as_ref()? else {
+                return None;
+            };
+            let (_, target) = facts
+                .strip_prefix("@variants:")?
+                .split(',')
+                .filter_map(|v| v.split_once('='))
+                .find(|(v, _)| *v == variant)?;
+            let owner = self.rust_type_target(&en.file, target)?;
+            return self.method(owner, tail, ResolutionEvidence::TypeFactChain);
+        }
         if scope == "@pattern" {
             return None;
         }
@@ -1438,6 +1546,31 @@ impl Index {
                 }
             }
         }
+        // Qualified type facts can bypass use declarations entirely.
+        for sym in self
+            .symbols
+            .values()
+            .flatten()
+            .filter(|s| s.file.ends_with(".rs"))
+        {
+            let Some((fact, false)) = &sym.result else {
+                continue;
+            };
+            let mut depend_on = |target: &str| {
+                for dep in self.rust_type_dep_files(&sym.file, target) {
+                    reverse.entry(dep).or_default().push((&sym.file, true));
+                }
+            };
+            if sym.kind == "type_alias" {
+                depend_on(fact);
+            } else if sym.kind == "enum"
+                && let Some(list) = fact.strip_prefix("@variants:")
+            {
+                for (_, target) in list.split(',').filter_map(|pair| pair.split_once('=')) {
+                    depend_on(target);
+                }
+            }
+        }
         let mut pending: Vec<_> = dirty.iter().map(String::as_str).collect();
         let owners = self.changed_owners(dirty, removed);
         let changed_owner = |s: &Symbol| {
@@ -1760,21 +1893,29 @@ impl Index {
     }
 }
 
-// Qualified Rust references can bypass imports entirely. A re-export-only
-// module can change their binding without changing any definition names.
+// Qualified Rust references can bypass imports entirely. A re-export or
+// type-alias module can change their binding without changing definition names.
 fn dirty_rust_modules(
     index: &Index,
     dirty: &HashSet<String>,
     affected: &HashSet<String>,
 ) -> HashSet<String> {
     let mut modules = HashSet::new();
+    let alias_files: HashSet<&str> = index
+        .symbols
+        .values()
+        .flatten()
+        .filter(|s| s.kind == "type_alias" && s.file.ends_with(".rs"))
+        .map(|s| s.file.as_str())
+        .collect();
     let relevant = |path: &String| {
         dirty.contains(path)
             || (affected.contains(path)
-                && index
-                    .imports
-                    .get(path)
-                    .is_some_and(|bs| bs.iter().any(|b| b.reexport)))
+                && (alias_files.contains(path.as_str())
+                    || index
+                        .imports
+                        .get(path)
+                        .is_some_and(|bs| bs.iter().any(|b| b.reexport))))
     };
     // A qualified call can start at the package name even if the entry
     // only declares modules, without re-exporting any of their members.
@@ -1798,7 +1939,12 @@ fn dirty_rust_modules(
         let (prefix, path) = stem
             .rsplit_once("/src/")
             .unwrap_or(("", stem.strip_prefix("src/").unwrap_or(stem)));
-        if matches!(path, "lib" | "main") {
+        if matches!(path, "lib" | "main")
+            || index
+                .rust_crates
+                .values()
+                .any(|entry| entry.strip_suffix(".rs") == Some(stem))
+        {
             modules.insert("crate".to_owned());
             if !prefix.is_empty() {
                 modules.insert(
@@ -1912,7 +2058,7 @@ pub(super) fn resolve_edges(
     let incremental=format!(
             "{select} AND id IN (
         SELECT id FROM cg_edges WHERE worktree_id=?1 AND src_rel_path IN (SELECT value FROM json_each(?2))
-        UNION SELECT id FROM cg_edges WHERE worktree_id=?1 AND src_symbol_id IN (SELECT symbol_id FROM cg_type_facts WHERE has_receiver=1 AND +worktree_id=?1) AND dst_scope_rel GLOB '@factory:*'
+        UNION SELECT id FROM cg_edges WHERE worktree_id=?1 AND src_symbol_id IN (SELECT symbol_id FROM cg_type_facts WHERE has_receiver=1 AND +worktree_id=?1) AND (dst_scope_rel GLOB '@factory:*' OR dst_scope_rel GLOB '@variant:*')
         UNION SELECT id FROM cg_edges WHERE worktree_id=?1 AND dst_rel_path IN (SELECT value FROM json_each(?3))
         UNION SELECT id FROM cg_edges WHERE worktree_id=?1 AND dst_name IN (SELECT value FROM json_each(?4)){receivers}{module_edges})");
     let local_sql = format!("{select} AND src_rel_path IN (SELECT value FROM json_each(?2))");

@@ -1383,6 +1383,10 @@ fn lexical_match(
     exported: bool,
 ) -> rusqlite::Result<bool> {
     let scope = row.get_ref(index)?.as_str().unwrap_or_default();
+    // An unresolved enum payload is never a lexical free call.
+    if scope.starts_with("@variant:") {
+        return Ok(false);
+    }
     Ok(method_compatible(
         LangFamily::from_storage(lang),
         scope == "@method",
