@@ -7,6 +7,53 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.6.0] - 2026-12-31
+
+Milestone release covering batch R19 (`345a38f`): sinking reusable compact Markdown formatters into `t3_rustgraph::format::*`, switching all 12 MCP tools to compact Markdown by default (`-55.07%` combined payload & estimated tokens with `99.86%` semantic retention), zero-friction live `read_evidence` (omitting `fileSha`, `"path:start-end"` shorthand, plus the new `rustgraph read-evidence` CLI subcommand), forgiving MCP parameter aliases (`0/10 -> 10/10` acceptance with `100%` out-of-workspace `projectRoot` rejection), and zero-degradation `review_brief <= 4 KB` priority truncation with duplicate `ContractConsumerUpdate` aggregation (`×N refs`). The `t3-rustgraph` crate keeps version `0.1.0`, `schema_version = 3`, `extractor_version = 17`, and `edge_resolver_version = 14` with zero storage/schema/ABI drift.
+
+### Measured Improvement vs v0.5.0
+
+Direct Release-binary multi-loop A/B comparisons alternate the formal `v0.5.0` (`68ee9438`) and `v0.6.0` (R19 `345a38f1`) Release binaries in the same environment on identical repositories and inputs; trade-offs and default-format changes are disclosed as measured, never hidden behind headline gains.
+
+| Metric / Dimension | v0.5.0 Baseline | v0.6.0 Measured | Net Improvement | Fixture / Scope |
+|---|---|---|---|---|
+| Default MCP payload & estimated tokens — self-repo (11 query tools, direct Release A/B) | `68,691 B` (`17,173 tok`); hot query median `0.311 ms` | `30,072 B` (`7,518 tok`); hot query median `0.281 ms` | `-56.2%` across all 11 query tools (`-59.5%` across the 9 formerly JSON-default tools), semantic retention `100.00%`, hot query median `0.311 -> 0.281 ms`, `0` errors | Direct Release A/B (`68ee9438` vs `345a38f1`), N=20 alternating AB/BA on fixed self-repo (75 indexed files) |
+| Default MCP payload & estimated tokens — `poly400` 4-lang repo (11 query tools, direct Release A/B) | `12,403 B` (`3,101 tok`); hot query median `0.171 ms` | `6,367 B` (`1,592 tok`); hot query median `0.175 ms` | `-48.7%` across all 11 query tools (`-57.5%` across the 9 formerly JSON-default tools; `context_pack`/`review_brief` already defaulted to Markdown in `v0.5.0`), semantic retention `99.41%` (`callers` compact line omits 1 repeated target path token), hot query median `0.171 -> 0.175 ms` | Direct Release A/B (`68ee9438` vs `345a38f1`), N=20 alternating AB/BA on `poly400` (400-file 4-language repo) |
+| Default MCP payload & estimated tokens — dual-repo combined (11 query tools, direct Release A/B) | `81,094 B` (`20,274 tok`) | `36,439 B` (`9,110 tok`) | `-55.07%` combined payload & estimated tokens, semantic retention `99.86%`, `0` errors | Combined direct Release A/B (`68ee9438` vs `345a38f1`), self-repo + `poly400`, N=20 alternating AB/BA |
+| MCP parameter ergonomics & zero-friction `read_evidence` (10 real-world high-frequency inputs) | `0/10` (`0%`) accepted; out-of-workspace `projectRoot` (`/tmp`) `100%` rejected | `10/10` (`100%`) accepted; out-of-workspace `projectRoot` (`/tmp`) `100%` rejected | `0/10 (0%) -> 10/10 (100%)` acceptance (`cochange_peers` `relPath`/`path`, `select_tests` `files`/`paths`, short-form `changes[]`, live `read_evidence` empty `fileSha` & `"path:start-end"`, `callers`/`blast_siblings` `target`, matching-workspace `projectRoot`); `100%` strict rejection of out-of-workspace `projectRoot` preserved | Direct Release A/B (`68ee9438` vs `345a38f1`), 10-case MCP ergonomic probe + security boundary check |
+| `review_brief <= 4 KB` zero-degradation priority truncation & duplicate consumer aggregation (2 KB & 4 KB budgets) | Unaggregated duplicate `ContractConsumerUpdate` alerts could exhaust tight budgets and evict P0 local signals | `2 KB` output `881 B <= 2048 B`; `4 KB` output `1,906 B <= 4096 B` (valid UTF-8); `13` duplicate alerts aggregated to `1` (`×13 refs`) | P0 breaking public API/signatures retained `100% (2/2)` and unmodified local direct callers retained `100% (5/5)` at both `2 KB` and `4 KB` (`13 -> 1` aggregated alert with `×13 refs`); candid trade-off: at the extreme `2 KB` budget both versions trim secondary cross-boundary field details (preserved at `4 KB`) | Direct Release A/B (`68ee9438` vs `345a38f1`), `poly400` high-pressure diff under adversarial `2 KB` & `4 KB` budgets |
+| Readonly Hook zero-write & MCP cold-start latency guardrails (direct Release A/B) | RO `hook` P50: self-repo `5.079 ms`, `poly400` `4.925 ms` (N=30); MCP `spawn -> initialize` `4.156 ms` (N=20) | RO `hook` P50: self-repo `5.002 ms`, `poly400` `4.903 ms` (N=30); MCP `spawn -> initialize` `3.923 ms` (N=20) | RO `hook` `-1.52%` (self-repo) / `-0.45%` (`poly400`), `0` `-wal`/`-shm` sidecars, DB `sha256`/`size`/`mtime_ns` `100%` unchanged; MCP cold start `-5.61%` (`4.156 -> 3.923 ms`, strictly `< 5 ms`) | Direct Release A/B (`68ee9438` vs `345a38f1`), N=30 RO hook / N=20 MCP cold start alternating |
+
+### Added
+
+- **Core compact Markdown formatters (`t3_rustgraph::format::*`, R19 `345a38f`)**: Sunk reusable, deterministic, UTF-8-safe Markdown formatters directly into the `t3-rustgraph` core crate and re-exported them at crate root: `DEFAULT_TOOL_MARKDOWN_BUDGET_BYTES`, `format_skeleton_markdown`, `format_search_markdown`, `format_callers_markdown`, `format_callees_markdown`, `format_impact_markdown`, `format_blast_markdown`, `format_cochange_peers_markdown`, `format_obligations_markdown`, `format_read_evidence_markdown`, `format_status_markdown`, `format_cycles_markdown`, and `format_bloat_markdown`, plus `parse_evidence_shorthand` for parsing `"path:42"` / `"path:L10-L40"` / `"path:10-40"` references (covered in `crates/t3-rustgraph/tests/r19_core_markdown_and_ergonomics.rs`).
+- **Zero-friction live `read_evidence` & CLI `read-evidence` subcommand (R19 `345a38f`)**: Added `rustgraph read-evidence <REF>... [--ref REF]... [--max-bytes N] [--max-per-snippet N] [--format markdown|json]` and enabled omitting `fileSha` or passing `"path:start-end"` / `{"path": "...", "line": 42}` shorthand directly to `rustgraph_read_evidence` for live bounded source reads without a prior `context_pack` roundtrip.
+- **Forgiving MCP parameter aliases & matching-workspace `projectRoot` (R19 `345a38f`)**: Added ergonomic alias normalization across MCP tools (`cochange_peers` `relPath`/`path`, `select_tests` `files`/`paths`, short-form `changes[]` strings/objects in `context_pack`/`review_brief`, `callers`/`blast_siblings` `target`, `rustgraph_status` optional `format`), while accepting `projectRoot`/`project_root` when it resolves to the bound workspace and continuing to reject out-of-workspace paths (`100%` strict rejection).
+
+### Changed
+
+- **MCP 12 tools now default to compact Markdown (`format: "markdown"`, R19 `345a38f`)**: All 12 MCP tools now accept `format` (`markdown` or `json`) and return compact Markdown by default, cutting combined default MCP payload and estimated tokens by `-55.07%` across self-repo + `poly400` (`99.86%` semantic retention). External scripts expecting the previous JSON default on MCP tools can explicitly pass `"format": "json"`. CLI `rustgraph status`, `index`, and `hook` preserve default JSON output for shell/automation compatibility (`rustgraph status --format markdown` is opt-in).
+- **Zero-degradation `review_brief <= 4 KB` priority truncation & duplicate consumer aggregation (R19 `345a38f`)**: Reordered `review_brief` budget fitting to protect P0 breaking public APIs/signatures and unmodified direct local callers ahead of secondary details, and aggregated repeated `ContractConsumerUpdate` alerts pointing to the same file and location into a single entry annotated with `×N refs` (e.g., `13` duplicate alerts collapsed into `1` with `×13 refs` on `poly400`).
+
+### Performance
+
+- **Default MCP payload & latency (R19 `345a38f`, direct Release A/B, N=20 alternating)**: Across all 11 query tools, default payload fell `-56.2%` on the 75-file self-repo (`68,691 -> 30,072 B`, `17,173 -> 7,518 tok`, `100.00%` semantic retention, hot query median `0.311 -> 0.281 ms`) and `-48.7%` on 400-file `poly400` (`12,403 -> 6,367 B`, `3,101 -> 1,592 tok`, `99.41%` semantic retention, hot query median `0.171 -> 0.175 ms`), totaling `-55.07%` (`81,094 -> 36,439 B`, `20,274 -> 9,110 tok`, `99.86%` semantic retention, `0` errors).
+- **RO Hook & MCP cold-start guardrails (R19 `345a38f`, direct Release A/B)**: RO `hook` N=30 remained strictly zero-write (`0` `-wal`/`-shm`, `100%` identical DB `sha256`/`size`/`mtime_ns`) at `5.002 ms` (self-repo, vs `5.079 ms`) and `4.903 ms` (`poly400`, vs `4.925 ms`); MCP cold start `spawn -> initialize` N=20 improved from `4.156 -> 3.923 ms` (`-5.61%`, strictly `< 5 ms`).
+- **Candid trade-offs disclosed**:
+  - Switching all 12 MCP tools to default compact Markdown is an intentional output-format default change for MCP callers; automation scripts parsing JSON from MCP responses should explicitly pass `"format": "json"` (CLI `status`/`index`/`hook` continue defaulting to JSON).
+  - On `poly400`, the 11-tool combined reduction is `48.7%` (versus `57.5%` on the 9 formerly JSON-default tools) because `context_pack` and `review_brief` already defaulted to Markdown in `v0.5.0`; semantic retention on `poly400` is `99.41%` because the compact `callers` line omits 1 repeated target path token.
+  - Under the extreme `2 KB` `review_brief` budget, both `v0.5.0` and `v0.6.0` trim secondary cross-boundary field details (which remain intact at `4 KB`), while P0 breaking APIs/signatures (`2/2`) and unmodified direct local callers (`5/5`) are `100%` preserved at both `2 KB` and `4 KB`.
+
+### Fixed
+
+- **Budget exhaustion by duplicate cross-boundary `ContractConsumerUpdate` alerts in `review_brief` (R19 `345a38f`)**: Collapsed repeated contract-consumer alerts targeting the same file/location into `×N refs` so noisy cross-boundary fanout can no longer crowd out P0 local breaking signatures or unmodified direct callers inside tight `2 KB`–`4 KB` budgets.
+- **High-friction MCP parameter rejections on common agent shorthand (R19 `345a38f`)**: Fixed 10 real-world parameter mismatches (single-string vs array aliases, `relPath`/`path`/`files`/`paths`/`target` aliases, short-form `changes[]`, `fileSha`-free live `read_evidence`, and matching-workspace `projectRoot`) from `0/10` to `10/10` while keeping strict fail-closed rejection on out-of-workspace `projectRoot`.
+
+### SQLite Storage & Schema Notes (schema_version = 3)
+
+- `v0.6.0` makes **zero changes** to SQLite storage layout, table definitions, indexes, `cg_worktrees` slot mapping, or `cg_wt_shares` sharing tables.
+- `schema_version = 3`, `extractor_version = 17`, `edge_resolver_version = 14`, and the `t3-rustgraph` `0.1.0` ABI lock all remain completely unchanged; existing `v0.5.0` databases open in place with zero migration and offline readonly opens (`t3_strict_ro` VFS) stay strictly zero-write.
+
 ## [0.5.0] - 2026-12-31
 
 Milestone release covering batch R18 (`029958d`): generation-checked lazy health caching on `GraphSnapshot` and `RustGraph`, linked-worktree incremental sync acceleration while preserving `cg_wt_shares` deduplication, and Rust cross-crate `{self as alias}` re-export resolution with production-first `callers()` ordering. The `t3-rustgraph` crate keeps version `0.1.0` and `schema_version = 3` for zero-drift host ABI compatibility (`extractor_version = 17`, `edge_resolver_version = 14`).
@@ -207,7 +254,8 @@ First open-source release of RustGraph: standalone single-binary `rustgraph` CLI
 4. Journal and readonly protocol: `DELETE` journal mode (normally no `-wal` / `-shm` sidecars), `PRAGMA auto_vacuum = INCREMENTAL`, and the `t3_strict_ro` zero-write readonly VFS (real SQLite `SHARED` locks; never `immutable=1`).
 5. Guidance for direct SQLite readers: resolve the logical `worktree_id` to its compact `slot` through `cg_worktrees` before querying worktree-scoped rows, e.g. `SELECT coalesce((SELECT slot FROM cg_worktrees WHERE worktree_id = ?1), ?1)`; join FTS5 hits back to `cg_symbols` by `rowid` - original columns cannot be read from the contentless `cg_symbols_fts_tokens` table.
 
-[Unreleased]: https://github.com/kingmaozi/rustgraph/compare/v0.5.0...HEAD
+[Unreleased]: https://github.com/kingmaozi/rustgraph/compare/v0.6.0...HEAD
+[0.6.0]: https://github.com/kingmaozi/rustgraph/compare/v0.5.0...v0.6.0
 [0.5.0]: https://github.com/kingmaozi/rustgraph/compare/v0.4.0...v0.5.0
 [0.4.0]: https://github.com/kingmaozi/rustgraph/compare/v0.3.0...v0.4.0
 [0.3.0]: https://github.com/kingmaozi/rustgraph/compare/v0.2.0...v0.3.0

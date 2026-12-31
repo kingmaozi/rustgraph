@@ -2,7 +2,7 @@
 
 [![CI](https://github.com/kingmaozi/rustgraph/actions/workflows/ci.yml/badge.svg)](https://github.com/kingmaozi/rustgraph/actions/workflows/ci.yml)
 [![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
-[![Release](https://img.shields.io/badge/Release-v0.5.0-brightgreen.svg)](https://github.com/kingmaozi/rustgraph/releases/tag/v0.5.0)
+[![Release](https://img.shields.io/badge/Release-v0.6.0-brightgreen.svg)](https://github.com/kingmaozi/rustgraph/releases/tag/v0.6.0)
 ![Rust: 100% Safe](https://img.shields.io/badge/Rust-100%25%20Safe-orange.svg)
 ![15 Languages](https://img.shields.io/badge/Languages-15-informational.svg)
 ![Zero Network](https://img.shields.io/badge/Network-Zero%20%2F%20Local--Only-success.svg)
@@ -15,13 +15,14 @@
 
 - **빠른 인덱싱 및 엄격한 3계층 지연 시간 분리 표기(동일 조건 apples-to-apples)**: 동일한 598개 파일 다중 언어 모노레포에서 콜드 인덱싱 `0.93 s` vs `15.31 s`(`colbymchenry/codegraph`) / `3.29 s`(`codebase-memory-mcp`) / `263.8 s`(`CodeGraphContext`), 단일 파일 증분 동기화 `31–66 ms` vs `726–3,532 ms`(`CodeGraphContext`는 `242.4 s`), 변경 없음(No-op) 동기화 `5–13 ms`. 지연 시간은 계층별로 엄격히 분리 표기합니다: **인프로세스 상주 CSR 테이블 조회 `4.63–36.2 µs`(콜드 프로세스 CLI 아님)**, 영구 stdio MCP P50 `0.26–0.30 ms`, 신규 CLI 서브프로세스 P50 `9.5–22.0 ms`(외부 CLI와 동일 조건), MCP 콜드 스타트 P50 `3.47 ms`, 무쓰기 읽기 전용 Hook 오픈 P50 `0.20–0.24 ms`.
 - **경량 바이너리·디스크·메모리 점유율(동일 조건 apples-to-apples)**: 15개 언어 전체 지원 단일 Rust 바이너리 `~30 MiB`(`t3-rustgraph` feature 축소 시 핵심 6개 언어 `~10 MiB`) vs `209–336 MB`(Node/Python/데몬 기반 도구 대비 `7×–11×` 경량, Node.js·Python·Docker·로컬 LLM/임베딩 런타임 불필요). 동일 598개 파일 저장소 기준 SQLite 인덱스 `35.4 MB`(436–598개 파일 저장소 `31–50 MiB`) vs `124.5–256.9 MB`(`3.5×–7.3×` 절감), 콜드 인덱싱 피크 RSS `112.3 MB`(`74–114 MiB` 범위, 상주 CSR 스냅샷 `11.0–12.6 MiB`, R13 `PackedIndex`로 `build_resident_snapshot` `-25.3% ~ -41.8%` 단축 및 관리 상주 메모리 `-11.55% ~ -15.08%` 추가 절감, 영구 MCP 상주 `~143–149 MiB`) vs `2,099–3,061 MB`(메모리 `14×–27×` 절감) 및 멀티 저장소 하드 `90 MiB` LRU 풀 가드레일을 제공합니다.
-- **바운디드 에이전트 컨텍스트 및 포맷 압축(전체 파일·전체 Diff 무차별 읽기 대비)**: 전체 파일·전체 Diff 무차별 읽기를 `-78%` ~ `-99.7%` 압축합니다(예: `-99.71%`는 **에이전트가 42개 전체 소스 파일을 무차별 읽기하는 경우 대비**이며 수동 `ripgrep` 대비가 아닙니다). 그래프 순위화 바운디드 팩(`context_pack`, `blast_siblings`, `impact_diff`, `review_brief <= 4 KB`)과 12개 중 11개 MCP 도구의 컴팩트 `format: "markdown"`(`rustgraph_read_evidence` `-82.0%` / `5.6×`, 8개 그래프 도구 합산 `-57.43%` / `2.35×`), 단일 Diff 인식 `context_pack(include_diff=true)`(3개 도구 연쇄 대비 바이트 `-63.7%`, P50 지연 `-52.4%`)로 토큰 스파이크와 도구 호출 폭주를 완화합니다.
+- **바운디드 에이전트 컨텍스트 및 포맷 압축(전체 파일·전체 Diff 무차별 읽기 대비)**: 전체 파일·전체 Diff 무차별 읽기를 `-78%` ~ `-99.7%` 압축합니다(예: `-99.71%`는 **에이전트가 42개 전체 소스 파일을 무차별 읽기하는 경우 대비**이며 수동 `ripgrep` 대비가 아닙니다). 그래프 순위화 바운디드 팩(`context_pack`, `blast_siblings`, `impact_diff`, `review_brief <= 4 KB`)에 더해 **v0.6.0(R19 `345a38f`)에서는 12개 MCP 도구 전체를 기본 컴팩트 Markdown으로 전환**(`v0.5.0` 대비 듀얼 저장소 직접 Release A/B 11개 조회 도구 합산 페이로드·추정 토큰 **`-55.07%`**: 자체 저장소 `-56.2%` / 400파일 `poly400` `-48.7%`, 의미 보존율 `99.86%`; JSON 필요 시 `"format": "json"` 명시, CLI `status`/`index`/`hook`는 스크립트 호환을 위해 기본 JSON 유지), `fileSha` 생략·`"path:start-end"` 단축 표기 라이브 `read_evidence` 및 신규 `rustgraph read-evidence` CLI, 관대한 MCP 파라미터 별칭(`0/10 -> 10/10` 수용, 워크스페이스 외부 `projectRoot`는 `100%` 엄격 거부), 그리고 `review_brief <= 4 KB` 무저하 우선 절단 + 중복 `ContractConsumerUpdate` 집계(`×13 refs`, `2 KB`에서도 P0 공개 API 파괴와 미수정 직접 호출자 `100%` 유지)를 제공합니다. 단일 Diff 인식 `context_pack(include_diff=true)`(3개 도구 연쇄 대비 바이트 `-63.7%`, P50 지연 `-52.4%`)로 토큰 스파이크와 도구 호출 폭주를 완화합니다.
 - **15개 언어 정적 분석, 실제 저장소 해석률 공개 및 재현 가능한 회귀 픽스처**: 15개 언어 Tree-sitter 추출(Rust, TypeScript/TSX, JavaScript, Python, Go, SQL, Shell, Swift, C, C++, PowerShell, Java, Kotlin, Objective-C, Zig) 및 결정론적 SQL DDL 지원(8가지 선택적 feature 조합, 기본값 `lang-all`). `RustGraph` 자체 3-crate Rust 저장소(v0.4.0, R17 `5d72341`, direct Release A/B 실측) 기준 `calls` 엣지 정적 해석률은 **`55.18%`**(74개 인덱싱 파일, direct Release A/B `54.94% -> 55.18%`, `4,716 / 8,547`)이며 안전한 Rust/JS/TS/Python/Go 표준 라이브러리 노이즈 가지치기를 포함합니다. 6개 언어 35문항 골드 벤치마크 F1은 `0.8837`(`--lang` 적용 시 `0.9548`, 재현율 `97.94%`). 저장소 내 공개 통제 회귀 픽스처에서는 Wave 2 4개 언어 44케이스 교차 파일 호출 재현율 `100.0%`·오탐 `0`([r7_hook_and_resolver_wave2.rs](crates/t3-rustgraph/tests/r7_hook_and_resolver_wave2.rs)), `git cat-file --batch` 인메모리 베이스라인 기반 `public_api_guard`(`0% -> 100%`)·`git mv` 전체 파일 리네임(`0% -> 100%`)·주석 전용 변경 오탐 `0`([r11_diff_context_and_api_guard.rs](crates/t3-rustgraph/tests/r11_diff_context_and_api_guard.rs)), R12 Node/Python 표준 라이브러리 안전한 가지치기 및 Rust workspace 별칭/열거형 변형 정밀도([r12_stdlib_and_workspace_precision.rs](crates/t3-rustgraph/tests/r12_stdlib_and_workspace_precision.rs)), 의무 인식 3홉 `select_minimal_tests`(픽스처 재현율 `0% -> 100%`)를 검증합니다. v0.4.0 직접 Release A/B(실제 자체 저장소, 고정 `5d72341` 스냅샷, 74개 인덱싱 파일)에서는 `type_ref`가 `87.69%`(`62.30% -> 87.69%`), `sql_table`이 `89.70%`(인라인 `CREATE TABLE/VIEW` DDL, 가짜 심볼 `0`), 전체 그래프 해석률이 `64.54%`(`52.80% -> 64.54%`)에 도달합니다. 별도로 통제된 교차 언어 회귀 픽스처([r17_typeref_rpc_sql_precision.rs](crates/t3-rustgraph/tests/r17_typeref_rpc_sql_precision.rs))에서는 2–3 세그먼트 `rpc_dispatch` 액션이 `7/7`(`100%`, 자기 루프 `0`, 오탐 `0`)로 바인딩됩니다.
   - R14 커스텀 `Result`/`Option` 래퍼 별칭 및 분할 `impl` 리시버 정밀도 픽스처: [r14_result_alias_and_split_impl_precision.rs](crates/t3-rustgraph/tests/r14_result_alias_and_split_impl_precision.rs)
   - R15 크로스 crate 시그니처 및 `.rmeta`/`build.rs` 정적 감사 픽스처: [r15_cross_crate_audit_and_signatures.rs](crates/t3-rustgraph/tests/r15_cross_crate_audit_and_signatures.rs)
   - R16 다중 worktree 중복 제거 및 `cg_edges` 슬리밍 픽스처: [r16_worktree_dedup_and_edge_slim.rs](crates/t3-rustgraph/tests/r16_worktree_dedup_and_edge_slim.rs)
   - R17 `type_ref`/`rpc_dispatch`/인라인 SQL 정밀도 픽스처: [r17_typeref_rpc_sql_precision.rs](crates/t3-rustgraph/tests/r17_typeref_rpc_sql_precision.rs)
   - R18 지연 헬스 캐싱, linked-worktree 증분 가속 및 크로스 crate 별칭/프로덕션 우선 호출자 픽스처: [r18_resident_health_and_inc_speedup.rs](crates/t3-rustgraph/tests/r18_resident_health_and_inc_speedup.rs)
+  - R19 코어 컴팩트 Markdown 포매터, 라이브 `read_evidence`, 관대한 MCP 인자 및 무저하 `review_brief` 픽스처: [r19_core_markdown_and_ergonomics.rs](crates/t3-rustgraph/tests/r19_core_markdown_and_ergonomics.rs)
 - **100% Safe Rust 및 엄격한 Git Worktree 격리**: `rustgraph-mcp`와 `t3-core`에 `#![forbid(unsafe_code)]` 적용. `STRICT` SQLite(`schema_version = 3`, 보조 테이블 12개 `WITHOUT ROWID`, `-wal`/`-shm` 잔여물 없는 `DELETE` 저널, `auto_vacuum = INCREMENTAL`)와 무쓰기 읽기 전용 VFS(`t3_strict_ro`) 및 fail-closed WAL 헤더 가드로 linked worktree를 베이스 스코프 위에 교차 오염 없이 격리합니다. v0.4.0 다중 worktree 중복 제거(R16 `e474aba`)는 `cg_wt_shares` + 불변 `s<N>` 슬롯으로 4-worktree DB를 `-51.1% ~ -53.0%` 축소하고(`cg_edges` `-58.3% ~ -78.9%`, freelist `0` 페이지, `wt4` Resident 스냅샷 `-37.5%`), `Store == Resident`가 완전히 일치합니다. R14(`0d7a18c`)는 커스텀 `Result`/`Option` 래퍼 별칭과 분할 `impl` 리시버를 해석하고, R15(`1c5b159`)는 크로스 crate 단일 행 피호출 시그니처(`context_pack_v3`와 `review_brief <= 4 KB`에서 `0% -> 100%`)와 `.rmeta` 팬아웃/`build.rs` 정적 감사를 추가합니다. 직접 Release A/B 실측(400개 파일 다중 언어 4-worktree 오버레이, N=20 교대, `v0.3.0` vs `v0.4.0`): `graph.sqlite` `-21.54%` 축소(`10.14 -> 7.95 MiB`, `cg_symbols -43.68%`, `cg_files -44.20%`, 커버리지 하락 없음·뷰당 `+133` 엣지), 핫 쿼리는 노이즈 내 동등(Mean 절대 변화 `<= 2.02%`／트레이드오프: `wt3` 단일 파일 증분 인덱싱 P50 `+41.6%`). 이 중복 제거 레이아웃 위에서 **v0.5.0(R18 `029958d`, `v0.4.0` 대비 직접 Release A/B)**은 `s1` 공유 슬롯 활성 상태(`cg_wt_shares = 1,080`, 뷰당 417개 파일) 전 시나리오에서 `wt3` 단일 파일 증분 P50을 **`-22.72% ~ -34.97%`** 단축하고(`AS1 124.04 -> 80.66 ms` / `1.54×`, `AS2 -25.63%`, `AS3a -28.15%`, `AS3b -22.72%`, `freelist_count = 0`, 커버리지 하락 없음), `large_1200`(1,200개 파일 / 997 `module_deps`) 동일 세대 헬스 핫 쿼리를 **`268.10×`**(`bloat_signals` `1,083.7 -> 4.042 µs`)·**`136.30×`**(`detect_cycles` `522.6 -> 3.834 µs`, Resident 핫 `0.542 / 0.125 µs`, `Store == Resident`, 엄격한 무쓰기; 솔직한 트레이드오프: 첫 콜드 호출 `430 / 385 µs`, `managed_bytes +0.29%–0.36%`, 4엣지 소형 바닥 `1.90×`) 가속하며, `callers("review_brief", 1, 15)` 프로덕션 호출자 재현율을 **`0% -> 100%`**(`tools.rs:557` 엄격 Rank #1, 자체 저장소 `calls +4` / `ALL +8`로 `64.56%`, 콜드 인덱싱 P50 `-3.21%` 및 P95 이상치 1회 `519.96 ms`, RO Hook `60/60` 무쓰기)로 끌어올립니다.
 
 ## 엔지니어링 경계: Tree-sitter vs LSP (해결하는 범위 / 의도적으로 추측하지 않는 범위)
@@ -78,10 +79,10 @@ RustGraph는 이러한 **엔지니어링 근본 원인**을 로컬 환경에서 
 | 프로젝트 단계 | RustGraph 핵심 프리미티브 | 실제 워크플로 및 공개 통제 픽스처 실측 |
 |---|---|---|
 | **1. 코드베이스 탐색(Explore)** | `skeleton` + `context_pack` | 553개 파일 저장소에서 핵심 로직 위치 파악 **`2,051K → 6.0K` 문자**(**`-99.71%`**, 에이전트가 42개 전체 소스 파일을 무차별 읽기하는 경우 대비이며 수동 `ripgrep` 대비 아님; 호출당 약 `~511k–584k` 토큰 절감). 아키텍처 파악 **`-96.80%`** 절감. 6개 언어 35문항 골드 벤치마크 F1 **`0.9548`**(`--lang`, 재현율 **`97.94%`**, 기본 **`0.8837`**). 번들·압축 산출물 노이즈 **`100%`** 제거. |
-| **2. 정밀 추출(Extract)** | `context_pack_v3` + `read_evidence` | `context_pack_v3`는 v2 / JSON 대비 **`-78.2%` ~ `-83.1%`** 추가 절감. `read_evidence` 컴팩트 Markdown **`-82.0%`(`5.6×`)** 압축 + `read_evidence_fair` 다중 파일 공정 슬라이싱으로 커버리지 **`9×`** 확대. 8개 그래프 도구 Markdown 합산 **`-57.43%`(`2.35×`)** 압축. 단일 Diff 인식 `context_pack(include_diff=true)`로 3개 도구 연쇄 대비 바이트 **`-63.7%`** / P50 지연 **`-52.4%`** 추가 절감. |
+| **2. 정밀 추출(Extract)** | `context_pack_v3` + `read_evidence` | `context_pack_v3`는 v2 / JSON 대비 **`-78.2%` ~ `-83.1%`** 추가 절감. v0.6.0(R19 `345a38f`)에서 12개 MCP 도구 전체를 기본 컴팩트 Markdown으로 전환해 듀얼 저장소 직접 Release A/B 11개 조회 도구 합산 **`-55.07%`** 절감(의미 보존 **`99.86%`**, `read_evidence` JSON 대비 `-82.0%` / `5.6×`·`fileSha` 없는 `"path:start-end"` 라이브 읽기 지원, `read_evidence_fair` 다중 파일 공정 슬라이싱 커버리지 **`9×`**). 단일 Diff 인식 `context_pack(include_diff=true)`로 3개 도구 연쇄 대비 바이트 **`-63.7%`** / P50 지연 **`-52.4%`** 추가 절감. |
 | **3. 안전 코딩(Code)** | `blast_siblings` + 교차 파일 호출·리네임 그래프 | 수정 전 영향 범위 및 유사 형제 심볼 탐색 문자 **`-98.36%`** 절감(15개 전체 파일 무차별 읽기 대비). `RustGraph` 자체 3-crate Rust 저장소의 `calls` 정적 해석률은 **`55.18%`**(74개 인덱싱 파일, v0.4.0 R17 `5d72341` direct Release A/B `54.94% -> 55.18%`, `4,716 / 8,547`; 외부 crate·동적 디스패치·매크로는 추측하지 않음). 공개 통제 회귀 픽스처에서 Wave 2 4개 언어 44케이스 교차 파일 호출 재현율 **`54.5% → 100.0%`**(오탐 **`6 → 0`**, [r7_hook_and_resolver_wave2.rs](crates/t3-rustgraph/tests/r7_hook_and_resolver_wave2.rs)), `git mv` 다중 행 모듈 리네임 전체 파일 재현율 **`0% → 100%`**([r11_diff_context_and_api_guard.rs](crates/t3-rustgraph/tests/r11_diff_context_and_api_guard.rs)), R12 Node/Python 표준 라이브러리 안전한 가지치기 및 Rust 별칭/변형 정밀도([r12_stdlib_and_workspace_precision.rs](crates/t3-rustgraph/tests/r12_stdlib_and_workspace_precision.rs)) 검증. R17 직접 Release A/B(실제 자체 저장소, 74개 인덱싱 파일)는 `type_ref`를 `87.69%`, `sql_table`을 `89.70%`(인라인 `CREATE TABLE/VIEW` DDL, 가짜 심볼 `0`), 전체 그래프 해석률을 `64.54%`로 추가 향상합니다. 별도로 통제된 교차 언어 픽스처([r17_typeref_rpc_sql_precision.rs](crates/t3-rustgraph/tests/r17_typeref_rpc_sql_precision.rs))에서는 `rpc_dispatch` 세그먼트 액션이 `7/7`(`100%`, 자기 루프 `0`, 오탐 `0`)로 바인딩됩니다. v0.5.0(R18 `029958d`, [r18_resident_health_and_inc_speedup.rs](crates/t3-rustgraph/tests/r18_resident_health_and_inc_speedup.rs))은 Rust 크로스 crate `{self as alias}` / 선행 `::` 재내보내기(`calls +4` / `ALL +8`, `64.51% -> 64.56%`)를 추가 해석하고 깊이별 절단 전 `callers()`를 프로덕션 우선 정렬합니다(`callers("review_brief", 1, 15)` 프로덕션 재현율 `0% -> 100%`, `tools.rs:557` Rank #1). |
-| **4. 정밀 테스트＆빌드(Test & Build)** | `select_minimal_tests` + R11 Diff 의무 분석 | 3홉 역방향 호출 추적 + 테스트 파일 import 친화도 + R11 실제 Diff `impact_between` 의무(삭제된 호출자, 리네임된 import 참조자, 언어 간 `routes.ts -> client.ts -> client.test.ts` 계약 소비자)를 결합해 R11 통제 Diff 의무 픽스처의 의무 커버리지와 정밀 테스트 재현율을 **`0% → 100%`**로 끌어올림. 수정 반복 중 적중 테스트만 선행 실행해 깨진 참조와 빌드 실패를 조기 차단하고 마무리 시 전체 빌드를 통과. RustGraph 자체 제로트러스트 CI에서 **`519/519`** nextest 3회 연속 `0` flake, `clippy -D warnings`, `cargo deny`, GitHub Actions 3개 CI 잡(`ubuntu-latest`, `macos-latest`, `cargo-deny`) 전량 통과를 지속 검증. |
-| **5. 리뷰＆배포(Review & Ship)** | `review_brief` + `public_api_guard` + 읽기 전용 Hook | `review_brief` **`<= 4 KB`** 하드 상한(**`-82.4%` / `5.7×`** 절감). 단일 프로세스 `git cat-file --batch` 인메모리 베이스라인으로 공개 회귀 픽스처 기준 빈출 누락 버그 3유형 **`100%`** 재현율 + `base_files` 모드 `public_api_guard` 공개 API 파괴 픽스처 탐지 **`0% → 100%`**(내부 호출자가 `0`개여도 차단) + 기존 노이즈 유출 **`0%`** + 주석 전용 수정 오탐 **`0`**([r11_diff_context_and_api_guard.rs](crates/t3-rustgraph/tests/r11_diff_context_and_api_guard.rs)). 엄격한 Git linked-worktree 오버레이 격리 + **`0.20–0.24 ms`** 무쓰기 읽기 전용 Hook. |
+| **4. 정밀 테스트＆빌드(Test & Build)** | `select_minimal_tests` + R11 Diff 의무 분석 | 3홉 역방향 호출 추적 + 테스트 파일 import 친화도 + R11 실제 Diff `impact_between` 의무(삭제된 호출자, 리네임된 import 참조자, 언어 간 `routes.ts -> client.ts -> client.test.ts` 계약 소비자)를 결합해 R11 통제 Diff 의무 픽스처의 의무 커버리지와 정밀 테스트 재현율을 **`0% → 100%`**로 끌어올림. 수정 반복 중 적중 테스트만 선행 실행해 깨진 참조와 빌드 실패를 조기 차단하고 마무리 시 전체 빌드를 통과. RustGraph 자체 제로트러스트 CI에서 **`525/525`** nextest + 3회 연속 워크스페이스 soak `0` flake, `clippy -D warnings`, `cargo deny`, GitHub Actions 3개 CI 잡(`ubuntu-latest`, `macos-latest`, `cargo-deny`) 전량 통과를 지속 검증. |
+| **5. 리뷰＆배포(Review & Ship)** | `review_brief` + `public_api_guard` + 읽기 전용 Hook | `review_brief` **`<= 4 KB`** 하드 상한(**`-82.4%` / `5.7×`** 절감), v0.6.0(R19 `345a38f`)에서 무저하 우선 절단 및 중복 `ContractConsumerUpdate` 집계(`×N refs`, `2 KB`·`4 KB` 모두 P0 공개 API 파괴와 미수정 직접 호출자 **`100%`** 유지) 추가. 단일 프로세스 `git cat-file --batch` 인메모리 베이스라인으로 공개 회귀 픽스처 기준 빈출 누락 버그 3유형 **`100%`** 재현율 + `base_files` 모드 `public_api_guard` 공개 API 파괴 픽스처 탐지 **`0% → 100%`**(내부 호출자가 `0`개여도 차단) + 기존 노이즈 유출 **`0%`** + 주석 전용 수정 오탐 **`0`**([r11_diff_context_and_api_guard.rs](crates/t3-rustgraph/tests/r11_diff_context_and_api_guard.rs)). 엄격한 Git linked-worktree 오버레이 격리 + **`0.20–0.24 ms`** 무쓰기 읽기 전용 Hook. |
 
 ## 설치 및 빌드
 
@@ -240,7 +241,7 @@ muse mcp add rustgraph --project -- rustgraph mcp --root /path/to/repo
 
 | 도구 | 필수 인자 | 선택 인자 | 용도 |
 |---|---|---|---|
-| `rustgraph_status` | — | `sync` | 인덱스 통계 |
+| `rustgraph_status` | — | `sync`, `format` | 인덱스 통계 |
 | `rustgraph_skeleton` | — | `max_modules`, `max_hubs`, `format` | 모듈 및 허브 요약 |
 | `rustgraph_search` | `query` | `lang`, `kind`, `limit`, `format` | 이름 기반 심볼 검색 |
 | `rustgraph_callers` | `symbol` | `depth`, `limit`, `format` | 유입 호출자 추적 |
@@ -253,14 +254,14 @@ muse mcp add rustgraph --project -- rustgraph mcp --root /path/to/repo
 | `rustgraph_cochange_peers` | `paths` | `limit`, `format` | 자주 함께 변경되는 파일 |
 | `rustgraph_select_tests` | `changed_files` / `changes` / `base_ref` / `include_diff=true` 중 최소 1개 | `max_tests`, `format`(위 4개 입력 조합 가능) | 최소 테스트 계획(Diff 입력 시 의무 커버리지 포함) |
 
-12개 중 11개 도구가 `format`(`markdown` 또는 `json`)을 지원합니다. `rustgraph_context_pack`과 `rustgraph_review_brief`는 기본값이 `markdown`이며, 나머지 9개(`rustgraph_skeleton`, `rustgraph_search`, `rustgraph_callers`, `rustgraph_callees`, `rustgraph_impact`, `rustgraph_blast_siblings`, `rustgraph_read_evidence`, `rustgraph_cochange_peers`, `rustgraph_select_tests`)는 하위 호환성을 위해 기본값이 `json`입니다. 목록 인자(`targets`, `symbols`, `files`, `paths`, `changed_files`)는 문자열 배열, `refs`는 `rustgraph_context_pack`이 반환한 근거 참조 배열, `changes`는 `ChangedRange` 객체 배열을 받습니다. `rustgraph_context_pack`과 `rustgraph_select_tests`에 `include_diff=true` 또는 `base_ref`를 넘기면 작업 트리 또는 기준 ref Diff를 자동 계산하고 단일 프로세스 `git cat-file --batch`로 인메모리 베이스라인을 로드합니다.
+12개 MCP 도구 전체가 `format`(`markdown` 또는 `json`)을 지원하며 **v0.6.0부터 기본값이 컴팩트 `markdown`**입니다(`v0.5.0` 대비 합산 페이로드 `-55.07%`; 구조화 JSON이 필요하면 `"format": "json"`을 명시하세요. CLI `rustgraph status`/`index`/`hook`는 스크립트 호환성을 위해 기본 `json`을 유지합니다). 목록 인자(`targets`, `symbols`, `files`, `paths`, `changed_files`)는 문자열 배열 또는 단일 문자열을 모두 허용하며, `relPath`/`path`, `files`/`paths`, `target`, 단축형 `changes[]`, 워크스페이스 일치 `projectRoot`(범위 외 `projectRoot`는 엄격 거부) 등 관대한 별칭을 지원합니다. `refs`는 `"path:42"` / `"path:L10-L40"` 단축 표기, `fileSha` 없는 라이브 범위 객체 또는 `rustgraph_context_pack`이 반환한 전체 `EvidenceRef`를 받으며, `changes`는 단축 문자열·객체 또는 `ChangedRange`를 받습니다. `rustgraph_context_pack`과 `rustgraph_select_tests`에 `include_diff=true` 또는 `base_ref`를 넘기면 작업 트리 또는 기준 ref Diff를 자동 계산하고 단일 프로세스 `git cat-file --batch`로 인메모리 베이스라인을 로드합니다.
 
 ## CLI 레퍼런스
 
 ```text
 rustgraph [--root DIR] [--data-dir DIR] COMMAND
   mcp [--readonly]
-  index | status | hook [--prompt TEXT]
+  index | status [--format json|markdown] | hook [--prompt TEXT]
   skeleton [--max-modules N] [--max-hubs N] [--format markdown|json]
   search QUERY [--lang LANG] [--kind KIND] [--limit N] [--format markdown|json]
   callers SYMBOL | callees SYMBOL [--depth N] [--limit N] [--format markdown|json]
@@ -270,6 +271,8 @@ rustgraph [--root DIR] [--data-dir DIR] COMMAND
   context-pack [--diff] [--base REF] [--changes-json JSON] [--query Q] [--symbol S]... [--file F]... [--budget N] [--format markdown|json]
   review-brief [--base REF] [--changes-json JSON] [--budget N] [--format markdown|json]
   select-tests [--diff] [--base REF] [--changes-json JSON] [--file F]... [--max-tests N] [--format markdown|json]
+  read-evidence <REF>... [--ref REF]... [--max-bytes N] [--max-per-snippet N] [--format markdown|json]
+    REF: path:42 or path:L10-L40
   --version, -V | --help, -h
 ```
 
@@ -289,6 +292,7 @@ rustgraph context-pack --diff --budget 4096 --format markdown
 rustgraph review-brief --base main --format markdown
 rustgraph select-tests --diff --max-tests 10 --format markdown
 rustgraph select-tests --base main --max-tests 10 --format markdown
+rustgraph read-evidence src/lib.rs:10-40 --format markdown
 rustgraph --root /path/to/repo mcp --readonly
 ```
 
@@ -353,10 +357,10 @@ Apple Silicon(macOS) 격리 디렉터리에서 동일한 **598개 파일 다중 
 
 **프로토콜 및 포맷 압축(JSON / 다중 호출 기준선 대비):**
 
-- `review_brief`: **`<= 4 KB`** 하드 상한으로 프롬프트 토큰을 **`-82.4%`(`5.7×`)** 절감하고, 단일 Git diff 실행으로 핫 응답 속도도 `-54.2%`(`2.19×`) 단축.
+- `review_brief`: **`<= 4 KB`** 하드 상한으로 프롬프트 토큰을 **`-82.4%`(`5.7×`)** 절감하고, 단일 Git diff 실행으로 핫 응답 속도도 `-54.2%`(`2.19×`) 단축. v0.6.0에서 무저하 우선 절단 및 중복 `ContractConsumerUpdate` 집계(`poly400` 기준 `×13 refs`, `2 KB`에서도 P0 공개 API 파괴 및 미수정 직접 호출자 `100%` 보존) 추가.
 - `context_pack_v3`: 신호 기반 정렬 + 제로 할당 `ByteCounter` 정밀 예산 맞춤으로 비압축 v2 / JSON 대비 프롬프트 토큰 **`-78.2%` ~ `-83.1%`** 절감, P50 지연 `-20.9%` 단축.
 - 단일 Diff 인식 `context_pack(include_diff=true)`: 3개 그래프·Diff 도구 연쇄 호출 대비 바이트 **`-63.7%`**, P50 지연 **`-52.4%`** 추가 절감.
-- **11/12 MCP 및 CLI 도구**의 컴팩트 `format: "markdown"`: `rustgraph_read_evidence` **`-82.0%`(`5.6×`)**, 8개 그래프 도구 합산 **`-57.43%`(`2.35×`)** 바이트 압축.
+- **12개 전체 MCP 및 CLI 도구**의 컴팩트 `format: "markdown"`(v0.6.0부터 MCP 기본 Markdown, JSON은 `"format": "json"`): 듀얼 저장소 직접 Release A/B 11개 조회 도구 합산 **`-55.07%`** 절감(의미 보존 `99.86%`; 자체 저장소 `-56.2%` / `poly400` `-48.7%`; `rustgraph_read_evidence` `-82.0%` / `5.6×`).
 - `read_evidence_fair`: 다중 파일 공정 슬라이싱으로 동일 바이트 예산 내 슬라이스 커버리지 **`9×`** 향상.
 
 ### 4. 정확도, 통제 회귀 픽스처 및 Worktree 안전성
