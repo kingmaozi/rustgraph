@@ -114,50 +114,156 @@ fn bloat_bytes(b: &BloatReport) -> usize {
     }
     n
 }
-// live_skeleton restricts the PageRank candidate window *before* test-file
-// weighting. Keep each candidate's original position so all limits see the
-// same window, including ties that straddle the first 384 rows.
-fn hub_positions(g: &RustGraph) -> T3Result<Box<[u32]>> {
-    let wt = &g.storage_wt();
-    if !crate::store::side_table_capabilities(&g.conn, wt)?.2 {
-        return Ok(Box::default());
+fn summaries(
+    csr: &Csr,
+    deps: &[(String, String, u32)],
+) -> (Box<[ModuleSummary]>, Vec<ModuleCycle>) {
+    let mut modules = HashMap::new();
+    for f in &csr.files {
+        let name = csr.text(f.module_str);
+        let m = modules.entry(name).or_insert_with(|| ModuleSummary {
+            module: name.to_owned(),
+            file_count: 0,
+            symbol_count: 0,
+            incoming_deps: 0,
+            outgoing_deps: 0,
+        });
+        m.file_count += 1;
+        m.symbol_count += f.symbol_count;
     }
-    let mut stmt = g
-        .conn
-        .prepare(
-            "WITH ranked AS MATERIALIZED (
-           SELECT symbol_id,rank,fan_in,row_number() OVER (ORDER BY rank DESC) AS pos
-           FROM cg_pagerank WHERE worktree_id=?1)
-         SELECT pos,rank,fan_in,s.qualified_name,s.rel_path,s.id
-         FROM ranked JOIN cg_symbols s ON s.id=symbol_id WHERE fan_in>0",
-        )
-        .map_err(sqlite_err)?;
-    let mut rows = stmt.query([wt]).map_err(sqlite_err)?;
-    let mut order = Vec::new();
-    while let Some(r) = rows.next().map_err(sqlite_err)? {
-        let path: String = r.get(4).map_err(sqlite_err)?;
-        let rank: f64 = r.get(1).map_err(sqlite_err)?;
-        let weight = if crate::store::is_test_rel_path(&path) {
-            0.25
-        } else {
-            1.0
-        };
-        order.push((
-            rank * weight,
-            r.get::<_, u32>(2).map_err(sqlite_err)?,
-            r.get::<_, String>(3).map_err(sqlite_err)?,
-            r.get::<_, String>(5).map_err(sqlite_err)?,
-            r.get::<_, u32>(0).map_err(sqlite_err)?,
-        ));
+    let mut adj = BTreeMap::<&str, Vec<&str>>::new();
+    for (src, dst, count) in deps {
+        if let Some(m) = modules.get_mut(src.as_str()) {
+            m.outgoing_deps += count;
+        }
+        if let Some(m) = modules.get_mut(dst.as_str()) {
+            m.incoming_deps += count;
+        }
+        adj.entry(src).or_default().push(dst);
+        adj.entry(dst).or_default();
     }
-    order.sort_unstable_by(|a, b| {
-        b.0.total_cmp(&a.0)
-            .then(b.1.cmp(&a.1))
-            .then(a.2.cmp(&b.2))
-            .then(a.3.cmp(&b.3))
+    let mut modules: Vec<_> = modules.into_values().collect();
+    modules.sort_unstable_by(|a, b| {
+        b.symbol_count
+            .cmp(&a.symbol_count)
+            .then(b.incoming_deps.cmp(&a.incoming_deps))
+            .then_with(|| a.module.cmp(&b.module))
     });
-    Ok(order.into_iter().map(|v| v.4).collect())
+    (modules.into_boxed_slice(), tarjan_scc(&adj))
 }
+
+// Keep the same SCC and output ordering as query::cycles. Dependency
+// rows already arrive in unique (source, destination) order.
+fn tarjan_scc(adj: &BTreeMap<&str, Vec<&str>>) -> Vec<ModuleCycle> {
+    struct State<'a> {
+        adj: &'a BTreeMap<&'a str, Vec<&'a str>>,
+        index: usize,
+        indices: HashMap<&'a str, usize>,
+        lowlink: HashMap<&'a str, usize>,
+        stack: Vec<&'a str>,
+        on_stack: HashSet<&'a str>,
+        cycles: Vec<ModuleCycle>,
+    }
+
+    fn strongconnect<'a>(v: &'a str, st: &mut State<'a>) {
+        let idx = st.index;
+        st.index += 1;
+        st.indices.insert(v, idx);
+        st.lowlink.insert(v, idx);
+        st.stack.push(v);
+        st.on_stack.insert(v);
+
+        if let Some(neighbors) = st.adj.get(v) {
+            for &w in neighbors {
+                if !st.indices.contains_key(w) {
+                    strongconnect(w, st);
+                    let low_w = st.lowlink.get(w).copied().unwrap_or(usize::MAX);
+                    let low_v = st.lowlink.get(v).copied().unwrap_or(usize::MAX);
+                    if low_w < low_v {
+                        st.lowlink.insert(v, low_w);
+                    }
+                } else if st.on_stack.contains(w) {
+                    let idx_w = st.indices.get(w).copied().unwrap_or(usize::MAX);
+                    let low_v = st.lowlink.get(v).copied().unwrap_or(usize::MAX);
+                    if idx_w < low_v {
+                        st.lowlink.insert(v, idx_w);
+                    }
+                }
+            }
+        }
+
+        if st.lowlink.get(v) == st.indices.get(v) {
+            let mut scc = Vec::new();
+            while let Some(w) = st.stack.pop() {
+                st.on_stack.remove(w);
+                let done = w == v;
+                scc.push(w.to_owned());
+                if done {
+                    break;
+                }
+            }
+            if scc.len() >= 2 {
+                scc.sort();
+                let size = scc.len();
+                st.cycles.push(ModuleCycle { modules: scc, size });
+            }
+        }
+    }
+
+    let mut state = State {
+        adj,
+        index: 0,
+        indices: HashMap::new(),
+        lowlink: HashMap::new(),
+        stack: Vec::new(),
+        on_stack: HashSet::new(),
+        cycles: Vec::new(),
+    };
+
+    for node in adj.keys() {
+        if !state.indices.contains_key(node) {
+            strongconnect(node, &mut state);
+        }
+    }
+    state
+        .cycles
+        .sort_by(|a, b| b.size.cmp(&a.size).then_with(|| a.modules.cmp(&b.modules)));
+    state.cycles
+}
+
+fn oversized(
+    csr: &Csr,
+    metric: impl Fn(&csr::SymbolRecord) -> u32,
+    threshold: u32,
+) -> Vec<crate::OversizedSymbolSignal> {
+    // SQL uses the worktree/file index for ties, then rowid within a file.
+    let mut matches: Vec<_> = csr
+        .symbols
+        .iter()
+        .enumerate()
+        .filter_map(|(node, s)| {
+            let value = metric(s);
+            (value >= threshold && matches!(csr.text(s.kind_str), "function" | "method"))
+                .then_some((std::cmp::Reverse(value), s.file, node))
+        })
+        .collect();
+    matches.sort_unstable();
+    matches
+        .into_iter()
+        .take(25)
+        .map(|(_, file, node)| {
+            let s = &csr.symbols[node];
+            crate::OversizedSymbolSignal {
+                qualified_name: csr.text(s.qname_str).to_owned(),
+                rel_path: csr.text(csr.files[file as usize].path_str).to_owned(),
+                line_start: s.line_start,
+                line_span: s.line_span,
+                param_count: s.param_count,
+            }
+        })
+        .collect()
+}
+
 pub(crate) fn build(
     g: &RustGraph,
     budget: &MemoryBudget,
@@ -170,11 +276,35 @@ pub(crate) fn build(
         return Ok(None);
     }
     let stamp = ResidentStamp::load(g)?;
-    let status = g.status()?;
-    let minimum = base
-        + status.file_count as usize * 24
-        + status.symbol_count as usize * 68
-        + status.edge_count as usize * 36;
+    let wt = stamp.active_worktree_id.as_str();
+    let scope = crate::store::scope::VisibleScope::new(wt);
+    let capabilities = crate::store::side_table_capabilities(&g.conn, wt)?;
+    let has_module_deps = has_table(&g.conn, "cg_module_deps")?;
+    let cached_edges: Option<u32> = if wt.is_empty() && capabilities.2 && has_module_deps {
+        g.conn
+            .query_row(
+                "SELECT (SELECT CAST(value AS INTEGER) FROM cg_meta WHERE key='base_edge_count')",
+                [],
+                |r| r.get(0),
+            )
+            .map_err(sqlite_err)?
+    } else {
+        None
+    };
+    // Reserve before decoding records, so a concurrent pool load sees
+    // this build's lower bound without a second scan of the edge table.
+    let counts = format!(
+        "SELECT (SELECT count(*) FROM cg_files WHERE {}),
+                (SELECT count(*) FROM cg_symbols WHERE {})",
+        scope.file_visible("cg_files", 1, true),
+        scope.symbol_visible("cg_symbols", 1)
+    );
+    let (file_count, symbol_count): (u32, u32) = g
+        .conn
+        .query_row(&counts, [wt], |r| Ok((r.get(0)?, r.get(1)?)))
+        .map_err(sqlite_err)?;
+    let edge_hint = cached_edges.unwrap_or_default() as usize;
+    let minimum = base + file_count as usize * 24 + symbol_count as usize * 68 + edge_hint * 36;
     if minimum > max {
         return Ok(None);
     }
@@ -184,20 +314,88 @@ pub(crate) fn build(
     let mut grow = |n: usize| {
         n <= max - base && (n + base <= permit.bytes || permit.resize(n + base, &reserve))
     };
-    let Some(csr) = csr::load(
+    let Some(csr::Loaded {
+        csr,
+        oversized_files,
+        duplicate_wheels,
+        hub_symbols,
+        hub_positions,
+        visible_edges,
+    }) = csr::load(
         g,
-        (
-            status.file_count as usize,
-            status.symbol_count as usize,
-            status.edge_count as usize,
-        ),
+        (file_count as usize, symbol_count as usize, edge_hint),
+        capabilities,
+        has_module_deps,
         &mut grow,
     )?
     else {
         return Ok(None);
     };
+    let csr_bytes = csr.bytes();
+    if !grow(csr_bytes) {
+        return Ok(None);
+    }
+    let has_fts = has_table(&g.conn, "cg_symbols_fts")?;
+
+    let module_deps: Box<[(String, String, u32)]> = if has_module_deps {
+        let mut stmt = g
+            .conn
+            .prepare(
+                "SELECT src_module, dst_module, edge_count \
+                 FROM cg_module_deps WHERE worktree_id = ?1 \
+                 ORDER BY src_module ASC, dst_module ASC",
+            )
+            .map_err(sqlite_err)?;
+        let rows: Vec<(String, String, u32)> = stmt
+            .query_map([wt], |r| {
+                let count = u32::try_from(r.get::<_, i64>(2)?).unwrap_or(0);
+                Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?, count))
+            })
+            .map_err(sqlite_err)?
+            .collect::<rusqlite::Result<Vec<_>>>()
+            .map_err(sqlite_err)?;
+        rows.into_boxed_slice()
+    } else {
+        Box::default()
+    };
+
+    let (modules, module_cycles) = summaries(&csr, &module_deps);
+    let cycle_count = module_cycles.len();
+    let mut languages = BTreeMap::<String, u32>::new();
+    for file in &csr.files {
+        let lang = csr.text(file.lang_str);
+        if !lang.is_empty() {
+            *languages.entry(lang.to_owned()).or_default() += 1;
+        }
+    }
+    let edge_count = cached_edges.unwrap_or(visible_edges);
+    let meta = crate::store::scope::SnapshotStamp::load(&g.conn, wt)?;
+    let status = RustGraphStatus {
+        ok: true,
+        available: true,
+        stale: g.lock_busy || meta.stale(wt),
+        schema_version: meta.schema_version,
+        db_path: g.db_path.to_string_lossy().into_owned(),
+        canonical_slug: g.canonical_slug.clone(),
+        is_linked_worktree: g.is_linked_worktree,
+        worktree_id: g.public_worktree_id.clone(),
+        indexed_head: meta.indexed_head,
+        file_count,
+        symbol_count,
+        edge_count,
+        module_count: u32::try_from(modules.len()).unwrap_or(u32::MAX),
+        cycle_count,
+        languages,
+    };
+    let bloat = BloatReport {
+        oversized_files,
+        duplicate_wheels,
+        module_cycles,
+        oversized_functions: oversized(&csr, |s| s.line_span, crate::query::BLOAT_FUNC_LINES),
+        high_param_functions: oversized(&csr, |s| s.param_count, crate::query::BLOAT_PARAM_COUNT),
+    };
     let mut bytes = base
-        + csr.bytes()
+        + csr_bytes
         + stamp.meta.capacity()
         + stamp.active_worktree_id.capacity()
         + stamp.db_path.capacity()
@@ -211,41 +409,6 @@ pub(crate) fn build(
         .keys()
         .map(|k| k.capacity() + 512)
         .sum::<usize>();
-    if bytes > max || !permit.resize(bytes, &reserve) {
-        return Ok(None);
-    }
-    let sk = g.project_skeleton(status.module_count as usize, status.symbol_count as usize)?;
-    let modules = sk.top_modules.into_boxed_slice();
-    let hub_symbols = sk.hub_symbols.into_boxed_slice();
-    let hub_positions = if status.symbol_count > 384 {
-        hub_positions(g)?
-    } else {
-        Box::default()
-    };
-    let bloat = g.bloat_signals()?;
-    let has_fts = has_table(&g.conn, "cg_symbols_fts")?;
-    let has_module_deps = has_table(&g.conn, "cg_module_deps")?;
-    let module_deps: Box<[(String, String, u32)]> = if has_module_deps {
-        let mut stmt = g
-            .conn
-            .prepare(
-                "SELECT src_module, dst_module, edge_count \
-                 FROM cg_module_deps WHERE worktree_id = ?1 \
-                 ORDER BY src_module ASC, dst_module ASC",
-            )
-            .map_err(sqlite_err)?;
-        let rows: Vec<(String, String, u32)> = stmt
-            .query_map([g.storage_wt().as_str()], |r| {
-                let count = u32::try_from(r.get::<_, i64>(2)?).unwrap_or(0);
-                Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?, count))
-            })
-            .map_err(sqlite_err)?
-            .collect::<rusqlite::Result<Vec<_>>>()
-            .map_err(sqlite_err)?;
-        rows.into_boxed_slice()
-    } else {
-        Box::default()
-    };
     bytes += size_of_val(&*hub_positions);
     bytes += size_of_val(&*modules)
         + size_of_val(&*hub_symbols)
@@ -300,9 +463,7 @@ impl GraphSnapshot {
         let Some(path_str) = self.csr.find(rel_path) else {
             return Vec::new();
         };
-        let Some(nodes) = self.csr.by_file.get(&path_str) else {
-            return Vec::new();
-        };
+        let nodes = self.csr.by_file.get(path_str);
         let mut hits: Vec<SymbolHit> = nodes
             .iter()
             .filter_map(|&node| self.csr.hit(node))
@@ -325,7 +486,7 @@ impl GraphSnapshot {
     pub(crate) fn annotated_tests(&self, path: &str) -> HashSet<String> {
         let c = &self.csr;
         c.find(path)
-            .and_then(|id| c.by_file.get(&id))
+            .map(|id| c.by_file.get(id))
             .into_iter()
             .flatten()
             .map(|&node| &c.symbols[node as usize])
@@ -339,7 +500,7 @@ impl GraphSnapshot {
             if let Some(files) = self
                 .csr
                 .find(path)
-                .and_then(|id| self.csr.test_imports_by_dst.get(&id))
+                .map(|id| self.csr.test_imports_by_dst.get(id))
             {
                 for &file in files {
                     hits.insert((
@@ -558,8 +719,8 @@ impl GraphSnapshot {
                 && let Some(s) = c.symbols.get(n as usize)
                 && is_type(c.text(s.kind_str))
                 && let Some(f) = c.files.get(s.file as usize)
-                && let Some(list) = c.by_file.get(&f.path_str)
             {
+                let list = c.by_file.get(f.path_str);
                 let mut members: Vec<_> = list
                     .iter()
                     .filter_map(|&id| {
@@ -682,9 +843,9 @@ impl Csr {
             self.find(&lower)
         };
         for list in [
-            lower_id.and_then(|i| self.by_name_lower.get(&i)),
-            lower_id.and_then(|i| self.by_qname_lower.get(&i)),
-            self.by_file.get(&id),
+            lower_id.map(|i| self.by_name_lower.get(i)),
+            lower_id.map(|i| self.by_qname_lower.get(i)),
+            Some(self.by_file.get(id)),
         ]
         .into_iter()
         .flatten()
@@ -719,8 +880,7 @@ impl Csr {
         names
             .into_iter()
             .flatten()
-            .filter_map(|id| self.unresolved_by_dst_name.get(&id))
-            .flatten()
+            .flat_map(|id| self.unresolved_by_dst_name.get(id))
             .copied()
             .filter(move |&i| self.compatible(&self.edges[i as usize], n))
     }
@@ -791,7 +951,7 @@ impl Csr {
                 let out = self
                     .find(target)
                     .filter(|id| self.hidden.binary_search(id).is_err())
-                    .and_then(|id| self.by_destination.get(&id))
+                    .map(|id| self.by_destination.get(id))
                     .into_iter()
                     .flatten()
                     .take(step_limit)
@@ -869,9 +1029,7 @@ impl Csr {
         for term in &terms {
             let mut candidates = HashSet::new();
             for id in self.prefix(term) {
-                if let Some(list) = self.postings.get(&id) {
-                    candidates.extend(list.iter().copied());
-                }
+                candidates.extend(self.postings.get(id).iter().copied());
             }
             let (name, qname, path, sig) = if self.fts_external {
                 (8., 6., 2., 1.5)
@@ -967,7 +1125,7 @@ impl GraphSnapshot {
         let mut scores = HashMap::<u32, f64>::new();
         let exact = c.find(&lower);
         for map in [&c.by_name_lower, &c.by_qname_lower] {
-            if let Some(ids) = exact.and_then(|id| map.get(&id)) {
+            if let Some(ids) = exact.map(|id| map.get(id)) {
                 for &n in ids.iter() {
                     let s = &c.symbols[n as usize];
                     if accept(n) && (c.text(s.name_str) == q || c.text(s.qname_str) == q) {
@@ -983,18 +1141,16 @@ impl GraphSnapshot {
             if scores.len() >= 60 {
                 break;
             }
-            if let Some(ids) = c.by_name_lower.get(&id) {
-                for &n in ids.iter() {
-                    if accept(n) {
-                        scores.entry(n).or_insert(50.);
-                    }
-                    if scores.len() >= 60 {
-                        break;
-                    }
+            for &n in c.by_name_lower.get(id) {
+                if accept(n) {
+                    scores.entry(n).or_insert(50.);
+                }
+                if scores.len() >= 60 {
+                    break;
                 }
             }
         }
-        if let Some(list) = c.find(q).and_then(|id| c.by_destination.get(&id)) {
+        if let Some(list) = c.find(q).map(|id| c.by_destination.get(id)) {
             for e in list
                 .iter()
                 .map(|&i| &c.edges[i as usize])
@@ -1019,14 +1175,12 @@ impl GraphSnapshot {
                 .collect();
             let mut queue: VecDeque<_> = family.iter().copied().collect();
             while let Some(n) = queue.pop_front() {
-                if let Some(list) = c.heritage_children.get(&n) {
-                    for &child in list.iter() {
-                        if family.len() >= 512 {
-                            break;
-                        }
-                        if family.insert(child) {
-                            queue.push_back(child);
-                        }
+                for &child in c.heritage_children.get(n) {
+                    if family.len() >= 512 {
+                        break;
+                    }
+                    if family.insert(child) {
+                        queue.push_back(child);
                     }
                 }
             }
@@ -1070,11 +1224,7 @@ impl GraphSnapshot {
             {
                 let mut lists: Vec<_> = terms
                     .iter()
-                    .map(|&t| {
-                        c.find(t)
-                            .and_then(|id| c.by_token.get(&id))
-                            .map_or(&[][..], |v| &**v)
-                    })
+                    .map(|&t| c.find(t).map(|id| c.by_token.get(id)).unwrap_or_default())
                     .collect();
                 lists.sort_by_key(|v| v.len());
                 for all in [true, false] {
@@ -1228,7 +1378,7 @@ impl GraphSnapshot {
                 .into_iter()
                 .flatten()
                 {
-                    for &i in c.unresolved_by_dst_name.get(&key).into_iter().flatten() {
+                    for &i in c.unresolved_by_dst_name.get(key) {
                         if c.compatible(&c.edges[i as usize], node) {
                             add(i as usize);
                         }
@@ -1277,9 +1427,8 @@ impl GraphSnapshot {
             return vec![];
         };
         c.by_destination
-            .get(&key)
-            .into_iter()
-            .flatten()
+            .get(key)
+            .iter()
             .filter_map(|&id| {
                 let e = &c.edges[id as usize];
                 if e.dst_node_or_none != NONE

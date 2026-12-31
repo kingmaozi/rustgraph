@@ -8,7 +8,7 @@ use crate::{
         scope::{InheritedRebindings, VisibleScope},
     },
 };
-use std::{collections::HashMap, hash::Hash, mem::size_of_val};
+use std::{collections::HashMap, mem::size_of_val};
 use t3_core::{T3Error, T3Result};
 
 pub(super) const NONE: u32 = u32::MAX;
@@ -54,7 +54,8 @@ impl Intern {
         self.offsets.len() - 1
     }
     fn mem_bytes(&self) -> usize {
-        self.data.capacity() + (self.offsets.capacity() + self.slots.capacity()) * size_of::<u32>()
+        // Only the frozen data, offsets and dictionary are resident.
+        self.data.len() + (self.offsets.len() + self.len()) * size_of::<u32>()
     }
     fn str_of(&self, id: u32) -> &str {
         let i = id as usize;
@@ -141,9 +142,9 @@ impl StringPool {
 pub(super) struct FileRecord {
     pub path_str: u32,
     pub lang_str: u32,
-    module_str: u32,
+    pub(super) module_str: u32,
     pub(super) line_count: u32,
-    symbol_count: u32,
+    pub(super) symbol_count: u32,
     pub flags: u32,
 }
 #[repr(C)]
@@ -157,8 +158,8 @@ pub(super) struct SymbolRecord {
     vis_str: u32,
     pub line_start: u32,
     line_end: u32,
-    line_span: u32,
-    param_count: u32,
+    pub(super) line_span: u32,
+    pub(super) param_count: u32,
     caller_count: u32,
     callee_count: u32,
     rank_bits: u32,
@@ -204,22 +205,69 @@ impl EdgeRecord {
     }
 }
 
-type Index<K> = HashMap<K, Box<[u32]>>;
-fn freeze<K: Eq + Hash>(lists: HashMap<K, Vec<u32>>) -> Index<K> {
-    lists
-        .into_iter()
-        .map(|(k, v)| (k, v.into_boxed_slice()))
-        .collect()
+#[derive(Default)]
+pub(super) struct PackedIndex {
+    map: HashMap<u32, (u32, u32)>,
+    data: Box<[u32]>,
 }
+impl PackedIndex {
+    pub(super) fn get(&self, key: u32) -> &[u32] {
+        self.map.get(&key).map_or(&[], |&(start, end)| {
+            &self.data[start as usize..end as usize]
+        })
+    }
+    pub(super) fn mem_bytes(&self) -> usize {
+        map_bytes(&self.map) + size_of_val(&*self.data)
+    }
+    pub(super) fn sort_buckets_by_key<K: Ord>(&mut self, mut key: impl FnMut(u32) -> K) {
+        for &(start, end) in self.map.values() {
+            self.data[start as usize..end as usize].sort_by_key(|&id| key(id));
+        }
+    }
+}
+
+fn pack_pairs(
+    pairs: Vec<(u32, u32)>,
+    base_bytes: usize,
+    grow: &mut impl FnMut(usize) -> bool,
+) -> Option<PackedIndex> {
+    if pairs.is_empty() {
+        return Some(PackedIndex::default());
+    }
+    let mut map = HashMap::<u32, (u32, u32)>::new();
+    for &(key, _) in &pairs {
+        let count = &mut map.entry(key).or_default().1;
+        *count = count.checked_add(1)?;
+    }
+    let mut total = 0u32;
+    for range in map.values_mut() {
+        let start = total;
+        total = total.checked_add(range.1)?;
+        *range = (start, start);
+    }
+    let total = total as usize;
+    if !grow(
+        base_bytes
+            .checked_add(map_bytes(&map))?
+            .checked_add(total.checked_mul(size_of::<u32>())?)?,
+    ) {
+        return None;
+    }
+    let mut data = vec![0; total].into_boxed_slice();
+    for (key, value) in pairs {
+        let cursor = &mut map.get_mut(&key)?.1;
+        data[*cursor as usize] = value;
+        *cursor += 1;
+    }
+    Some(PackedIndex { map, data })
+}
+
 // Account for hashbrown's empty buckets and control group, not only occupied pairs.
 pub(super) fn map_bytes<K, V>(map: &HashMap<K, V>) -> usize {
     if map.capacity() == 0 {
         return 0;
     }
     (map.capacity() + 1).next_power_of_two() * (size_of::<(K, V)>() + 1) + 32
-}
-fn index_bytes<K>(m: &Index<K>) -> usize {
-    map_bytes(m) + m.values().map(|v| size_of_val(&**v)).sum::<usize>()
 }
 pub(super) fn lexemes(s: &str) -> impl Iterator<Item = &str> {
     s.split(|c: char| !c.is_alphanumeric() && c != '_' && c != '-')
@@ -231,12 +279,12 @@ use evidence::{CoEntry, DeclFpEntry, SiteEntry};
 pub(super) struct Csr {
     pub(super) fts_external: bool,
     decl_fps: Box<[DeclFpEntry]>,
-    by_body_fp: Index<u32>,
+    by_body_fp: PackedIndex,
     contract_sites: Box<[SiteEntry]>,
-    contracts_by_key: Index<u32>,
-    contracts_by_owner: Index<u32>,
+    contracts_by_key: PackedIndex,
+    contracts_by_owner: PackedIndex,
     cochange: Box<[CoEntry]>,
-    co_by_file: Index<u32>,
+    co_by_file: PackedIndex,
     file_shas: HashMap<u32, (u32, u32)>,
     complete: bool,
     has_decls: bool,
@@ -247,24 +295,24 @@ pub(super) struct Csr {
     outgoing_offsets: Box<[u32]>,
     incoming_offsets: Box<[u32]>,
     incoming_edge_ids: Box<[u32]>,
-    pub unresolved_by_dst_name: Index<u32>,
-    pub by_destination: Index<u32>,
-    pub heritage_children: Index<u32>,
-    pub by_name_lower: Index<u32>,
-    pub by_qname_lower: Index<u32>,
-    pub by_token: Index<u32>,
-    pub by_file: Index<u32>,
+    pub unresolved_by_dst_name: PackedIndex,
+    pub by_destination: PackedIndex,
+    pub heritage_children: PackedIndex,
+    pub by_name_lower: PackedIndex,
+    pub by_qname_lower: PackedIndex,
+    pub by_token: PackedIndex,
+    pub by_file: PackedIndex,
     pub by_id: Box<[u32]>,
     pub hidden: Box<[u32]>,
     pub dictionary: Box<[u32]>,
-    pub postings: Index<u32>,
+    pub postings: PackedIndex,
     pub doc_lengths: Box<[u32]>,
     pub avg_length: f64,
     pub corpus_size: usize,
     pub extra_df: HashMap<(u32, usize), [u32; 3]>,
     pub reexport_files: std::collections::HashSet<u32>,
     pub reexport_edges: Vec<u32>,
-    pub test_imports_by_dst: Index<u32>,
+    pub test_imports_by_dst: PackedIndex,
     pub imports: HashMap<(u32, u32), u32>,
     pub anchors: HashMap<u32, u32>,
     pub tokens: bool,
@@ -314,7 +362,7 @@ impl Csr {
             &self.by_qname_lower,
             &self.by_token,
         ] {
-            n += index_bytes(m);
+            n += m.mem_bytes();
         }
         n + self.reexport_edges.capacity() * size_of::<u32>()
             + if self.reexport_files.is_empty() {
@@ -323,7 +371,7 @@ impl Csr {
                 (self.reexport_files.capacity() + 1).next_power_of_two() * 5 + 32
             }
             + map_bytes(&self.extra_df)
-            + index_bytes(&self.test_imports_by_dst)
+            + self.test_imports_by_dst.mem_bytes()
             + map_bytes(&self.imports)
             + map_bytes(&self.anchors)
     }
@@ -394,16 +442,142 @@ fn optional_text<'a>(r: &'a rusqlite::Row<'_>, i: usize) -> T3Result<Option<&'a 
         .as_str_or_null()
         .map_err(|e| T3Error::Other(e.to_string()))
 }
+pub(super) struct Loaded {
+    pub csr: Csr,
+    pub hub_symbols: Box<[String]>,
+    pub hub_positions: Box<[u32]>,
+    pub visible_edges: u32,
+    pub oversized_files: Vec<crate::OversizedFileSignal>,
+    pub duplicate_wheels: Vec<crate::DuplicateWheelGroup>,
+}
+
+enum Body {
+    One(u32),
+    Many(Vec<u32>),
+}
+impl Body {
+    fn add(&mut self, node: u32) {
+        match self {
+            Self::One(first) => *self = Self::Many(vec![*first, node]),
+            Self::Many(nodes) => nodes.push(node),
+        }
+    }
+}
+fn duplicates(
+    bodies: HashMap<String, Body>,
+    symbols: &[SymbolRecord],
+    files: &[FileRecord],
+    pool: &Intern,
+) -> Vec<crate::DuplicateWheelGroup> {
+    let mut groups: Vec<_> = bodies
+        .into_iter()
+        .filter_map(|(hash, body)| {
+            let Body::Many(nodes) = body else { return None };
+            let span = nodes.iter().map(|&n| symbols[n as usize].line_span).max()?;
+            Some((std::cmp::Reverse(span), hash, nodes))
+        })
+        .collect();
+    groups.sort_unstable_by(|a, b| (a.0, &a.1).cmp(&(b.0, &b.1)));
+    groups.truncate(20);
+    let mut result: Vec<_> = groups
+        .into_iter()
+        .map(|(std::cmp::Reverse(line_span), body_hash, nodes)| {
+            let mut locations: Vec<_> = nodes
+                .into_iter()
+                .map(|n| {
+                    let s = &symbols[n as usize];
+                    format!(
+                        "{}:{} ({})",
+                        pool.str_of(files[s.file as usize].path_str),
+                        s.line_start,
+                        pool.str_of(s.qname_str)
+                    )
+                })
+                .collect();
+            locations.sort();
+            crate::DuplicateWheelGroup {
+                body_hash,
+                line_span,
+                locations,
+            }
+        })
+        .collect();
+    result.shrink_to_fit();
+    result
+}
+
+#[derive(Default)]
+struct Hubs {
+    rows: u32,
+    candidates: Vec<(f64, u32, u32, u32)>,
+}
+impl Hubs {
+    fn add(&mut self, node: u32, s: &SymbolRecord, score: f64, count: u32, weighted: bool) {
+        if count > 0 {
+            let weight = if weighted && s.flags & 2 != 0 {
+                0.25
+            } else {
+                1.
+            };
+            self.candidates
+                .push((score * weight, count, node, self.rows));
+        }
+    }
+    fn finish(
+        mut self,
+        symbols: &[SymbolRecord],
+        files: &[FileRecord],
+        pool: &Intern,
+        window: bool,
+        has_deps: bool,
+    ) -> (Box<[String]>, Box<[u32]>) {
+        let key = |node: u32| {
+            let s = &symbols[node as usize];
+            (pool.str_of(s.qname_str), pool.str_of(s.id_str))
+        };
+        self.candidates.sort_unstable_by(|a, b| {
+            b.0.total_cmp(&a.0)
+                .then(b.1.cmp(&a.1))
+                .then_with(|| key(a.2).cmp(&key(b.2)))
+        });
+        // The SQL LIMIT precedes test weighting, even for ties across row 384.
+        let positions = if window && (self.rows > 384 || symbols.len() > 384) {
+            self.candidates.iter().map(|v| v.3).collect()
+        } else {
+            Box::default()
+        };
+        let hubs = self
+            .candidates
+            .into_iter()
+            .map(|(_, count, node, _)| {
+                let s = &symbols[node as usize];
+                let name = pool.str_of(s.qname_str);
+                if !has_deps {
+                    return name.to_owned();
+                }
+                format!(
+                    "{name} ({}:{}, {count} refs)",
+                    pool.str_of(files[s.file as usize].path_str),
+                    s.line_start
+                )
+            })
+            .collect();
+        (hubs, positions)
+    }
+}
+
 pub(super) fn load(
     g: &RustGraph,
     (file_count, symbol_count, edge_count): (usize, usize, usize),
+    (tokens, rank, fan_in): (bool, bool, bool),
+    has_deps: bool,
     grow: &mut impl FnMut(usize) -> bool,
-) -> T3Result<Option<Csr>> {
+) -> T3Result<Option<Loaded>> {
     let c = &g.conn;
     let scope_id = g.storage_wt();
     let wt = scope_id.as_str();
     let scope = VisibleScope::new(wt);
-    let (tokens, rank, _) = crate::store::side_table_capabilities(c, wt)?;
+    let mut oversized_files = Vec::new();
     let mut pool = Intern::default();
     let mut files = Vec::with_capacity(file_count);
     let mut file_is_overlay = Vec::with_capacity(file_count);
@@ -411,7 +585,7 @@ pub(super) fn load(
     let mut file_shas = HashMap::with_capacity(file_count);
     let mut stmt = c
         .prepare(&format!(
-            "SELECT rel_path,lang,line_count,content_sha,worktree_id FROM cg_files WHERE {}",
+            "SELECT rel_path,lang,line_count,content_sha,worktree_id,size_bytes FROM cg_files WHERE {}",
             scope.file_visible("cg_files", 1, true)
         ))
         .map_err(sqlite_err)?;
@@ -427,6 +601,14 @@ pub(super) fn load(
             symbol_count: 0,
             flags: u32::from(is_test_rel_path(&path)),
         };
+        if file.line_count >= crate::query::BLOAT_FILE_LINES {
+            oversized_files.push(crate::OversizedFileSignal {
+                rel_path: path.clone(),
+                line_count: file.line_count,
+                size_bytes: u64::try_from(r.get::<_, i64>(5).map_err(sqlite_err)?)
+                    .unwrap_or_default(),
+            });
+        }
         file_shas.insert(file.path_str, (files.len() as u32, pool.put(text(r, 3)?)));
         paths.insert(path, files.len() as u32);
         files.push(file);
@@ -436,6 +618,9 @@ pub(super) fn load(
         }
     }
 
+    oversized_files.sort_by_key(|f| std::cmp::Reverse(f.line_count));
+    oversized_files.truncate(25);
+    oversized_files.shrink_to_fit();
     let mut hidden = Vec::new();
     if !wt.is_empty() {
         let mut stmt = c
@@ -456,29 +641,27 @@ pub(super) fn load(
         hidden.sort_unstable();
     }
     let rebindings = InheritedRebindings::load(c, wt)?;
-    let rank_sql = if rank {
-        "coalesce((SELECT rank FROM cg_pagerank WHERE worktree_id=?1 AND symbol_id=s.id),0.0)"
-    } else {
-        "0.0"
-    };
+    let file_bytes =
+        files.len() * size_of::<FileRecord>() + map_bytes(&file_shas) + hidden.len() * 4;
+    let mut bodies = HashMap::<String, Body>::new();
     let mut stmt = c
         .prepare(&format!(
             "SELECT s.id,s.rel_path,s.name,s.qualified_name,s.kind,s.signature,
-             s.line_start,s.line_end,s.line_span,s.param_count,s.visibility,s.is_exported,{rank_sql} FROM cg_symbols s WHERE {} ORDER BY s.rowid",
+             s.line_start,s.line_end,s.line_span,s.param_count,s.visibility,s.is_exported,s.body_hash FROM cg_symbols s WHERE {} ORDER BY s.rowid",
             scope.symbol_visible("s", 1)
         ))
         .map_err(sqlite_err)?;
     let mut rows = stmt.query([wt]).map_err(sqlite_err)?;
     let mut nodes = HashMap::with_capacity(symbol_count);
     let mut symbols = Vec::with_capacity(symbol_count);
-    let mut names = HashMap::<u32, Vec<u32>>::new();
-    let mut qnames = HashMap::<u32, Vec<u32>>::new();
-    let mut by_token = HashMap::<u32, Vec<u32>>::new();
-    let mut by_file = HashMap::<u32, Vec<u32>>::new();
-    let mut postings = HashMap::<u32, Vec<u32>>::new();
+    let mut names = Vec::with_capacity(symbol_count);
+    let mut qnames = Vec::with_capacity(symbol_count);
+    let mut by_token = Vec::new();
+    let mut by_file = Vec::with_capacity(symbol_count);
+    let mut postings = Vec::new();
     let mut doc_lengths = Vec::with_capacity(symbol_count);
     let mut total = 0usize;
-    let mut posting_count = 0usize;
+    let mut sym_terms = Vec::new();
     let mut lower = String::new();
     while let Some(r) = rows.next().map_err(sqlite_err)? {
         let path = text(r, 1)?;
@@ -496,22 +679,22 @@ pub(super) fn load(
         };
         f.symbol_count += 1;
         let node = symbols.len() as u32;
-        by_file.entry(f.path_str).or_default().push(node);
+        by_file.push((f.path_str, node));
         for (key, map) in [(qname, &mut qnames), (name, &mut names)] {
             lower.clear();
             lower.push_str(key);
             lower.make_ascii_lowercase();
-            map.entry(pool.put(&lower)).or_default().push(node);
+            map.push((pool.put(&lower), node));
         }
         if tokens {
             for t in IdentifierTokens::new(&[name, qname, path]).parts() {
                 lower.clear();
                 lower.push_str(t);
                 lower.make_ascii_lowercase();
-                by_token.entry(pool.put(&lower)).or_default().push(node);
-                posting_count += 1;
+                by_token.push((pool.put(&lower), node));
             }
         }
+        sym_terms.clear();
         let mut length = 0;
         for text in [name, qname, path, signature] {
             for word in lexemes(text) {
@@ -522,12 +705,19 @@ pub(super) fn load(
                 } else {
                     lower = word.to_lowercase();
                 }
-                let list = postings.entry(pool.put(&lower)).or_default();
-                if list.last() != Some(&node) {
-                    list.push(node);
-                    posting_count += 1;
-                }
+                sym_terms.push(pool.put(&lower));
                 length += 1;
+            }
+        }
+        sym_terms.sort_unstable();
+        sym_terms.dedup();
+        postings.extend(sym_terms.iter().map(|&term| (term, node)));
+        let hash = text(r, 12)?;
+        if !hash.is_empty() {
+            if let Some(body) = bodies.get_mut(hash) {
+                body.add(node);
+            } else {
+                bodies.insert(hash.to_owned(), Body::One(node));
             }
         }
         doc_lengths.push(length);
@@ -546,23 +736,80 @@ pub(super) fn load(
             param_count: number(9)?,
             caller_count: 0,
             callee_count: 0,
-            rank_bits: r.get::<_, f32>(12).map_err(sqlite_err)?.to_bits(),
+            rank_bits: 0.0f32.to_bits(),
             flags: u32::from(r.get::<_, i64>(11).map_err(sqlite_err)? != 0) | (f.flags << 1),
         });
         nodes.insert(id.to_owned(), node);
+        // Records, IDs, document lengths and three one-per-symbol indexes.
         if !grow(
-            pool.mem_bytes()
-                + symbols.len() * 68
-                + posting_count * 4
-                + map_bytes(&names)
-                + map_bytes(&qnames)
-                + map_bytes(&by_token)
-                + map_bytes(&postings)
-                + map_bytes(&by_file),
+            file_bytes
+                + pool.mem_bytes()
+                + symbols.len() * 80
+                + (postings.len() + by_token.len()) * 4,
         ) {
             return Ok(None);
         }
     }
+    drop(sym_terms);
+    let records = file_bytes + symbols.len() * 68;
+    let mut packed = records + pool.mem_bytes();
+    let mut pack = |pairs| {
+        let index = pack_pairs(pairs, packed, grow)?;
+        packed += index.mem_bytes();
+        Some(index)
+    };
+    let Some(names) = pack(names) else {
+        return Ok(None);
+    };
+    let Some(qnames) = pack(qnames) else {
+        return Ok(None);
+    };
+    let Some(by_token) = pack(by_token) else {
+        return Ok(None);
+    };
+    let Some(by_file) = pack(by_file) else {
+        return Ok(None);
+    };
+    let Some(postings) = pack(postings) else {
+        return Ok(None);
+    };
+    let symbol_bytes = packed - pool.mem_bytes();
+    let duplicate_wheels = duplicates(bodies, &symbols, &files, &pool);
+    let mut hubs = Hubs::default();
+    let mut legacy_rank = if rank && !fan_in && has_deps {
+        vec![0.; symbols.len()]
+    } else {
+        Vec::new()
+    };
+    if rank {
+        let sql = if fan_in {
+            "SELECT symbol_id,rank,fan_in FROM cg_pagerank WHERE worktree_id=?1 ORDER BY rank DESC"
+        } else {
+            "SELECT symbol_id,rank FROM cg_pagerank WHERE worktree_id=?1"
+        };
+        let mut stmt = c.prepare(sql).map_err(sqlite_err)?;
+        let mut rows = stmt.query([wt]).map_err(sqlite_err)?;
+        while let Some(r) = rows.next().map_err(sqlite_err)? {
+            hubs.rows += 1;
+            let Some(&node) = nodes.get(text(r, 0)?) else {
+                continue;
+            };
+            let score: f64 = r.get(1).map_err(sqlite_err)?;
+            let s = &mut symbols[node as usize];
+            s.rank_bits = (score as f32).to_bits();
+            if fan_in && has_deps {
+                hubs.add(node, s, score, r.get(2).map_err(sqlite_err)?, true);
+            } else if let Some(value) = legacy_rank.get_mut(node as usize) {
+                *value = score;
+            }
+        }
+    }
+    let mut counts = if !fan_in || !has_deps {
+        vec![0u32; symbols.len()]
+    } else {
+        Vec::new()
+    };
+    let mut visible_edges = 0u32;
     let mut by_id: Vec<_> = nodes.values().copied().collect();
     by_id.sort_unstable_by_key(|n| symbols.get(*n as usize).map(|s| s.id_str));
     let qualifier = if g.has_qualifier() {
@@ -583,8 +830,8 @@ pub(super) fn load(
     let mut stmt = c.prepare(&sql).map_err(sqlite_err)?;
     let mut ordered = Vec::with_capacity(edge_count);
     let mut anchors = HashMap::new();
-    let mut test_imports = HashMap::<u32, Vec<u32>>::new();
-    let mut test_import_bytes = 0;
+    let mut test_imports = Vec::new();
+
     let mut imports = HashMap::new();
     let mut reexport_files = std::collections::HashSet::new();
     let mut reexport_edges = Vec::new();
@@ -598,6 +845,24 @@ pub(super) fn load(
             if !rebindings.is_edge_visible(wt, edge_wt, path) {
                 continue;
             }
+            visible_edges += 1;
+            let dst = optional_text(r, 2)?;
+            if !counts.is_empty()
+                && let Some(id) = dst
+            {
+                // Legacy skeletons without a dependency table join raw IDs only.
+                let bound = if has_deps {
+                    rebindings
+                        .base_to_overlay
+                        .get(id)
+                        .map_or(id, String::as_str)
+                } else {
+                    id
+                };
+                if let Some(&node) = nodes.get(bound) {
+                    counts[node as usize] += 1;
+                }
+            }
             let Some(&src_file) = paths.get(path) else {
                 continue;
             };
@@ -606,7 +871,7 @@ pub(super) fn load(
             if src_node == NONE {
                 anchors.insert(src_file, pool.put(src));
             }
-            let dst = optional_text(r, 2)?;
+
             let name = text(r, 3)?;
             let rel = optional_text(r, 4)?;
             let qual = text(r, 5)?;
@@ -655,10 +920,7 @@ pub(super) fn load(
                 && let Some(&target_file) = rel.and_then(|p| paths.get(p))
             {
                 let dst_path_str = files[target_file as usize].path_str;
-                let bucket = test_imports.entry(dst_path_str).or_default();
-                let old = bucket.capacity();
-                bucket.push(src_file);
-                test_import_bytes += (bucket.capacity() - old) * size_of::<u32>();
+                test_imports.push((dst_path_str, src_file));
             }
             if g.has_qualifier() && kind == "imports" && dst.is_none() {
                 let key = (src_file, dst_qual_str);
@@ -708,45 +970,46 @@ pub(super) fn load(
                 },
             ));
             if !grow(
-                pool.mem_bytes()
-                    + symbols.len() * 68
-                    + posting_count * 4
-                    + size_of_val(ordered.as_slice())
-                    + map_bytes(&test_imports)
-                    + test_import_bytes
-                    + map_bytes(&names)
-                    + map_bytes(&qnames)
-                    + map_bytes(&by_token)
-                    + map_bytes(&postings)
-                    + map_bytes(&by_file),
+                symbol_bytes
+                    + pool.mem_bytes()
+                    + ordered.len() * 36
+                    + map_bytes(&imports)
+                    + map_bytes(&anchors),
             ) {
                 return Ok(None);
             }
         }
     }
+    drop((nodes, paths, rebindings));
+    for (node, count) in counts.into_iter().enumerate() {
+        let score = legacy_rank.get(node).copied().unwrap_or(f64::from(count));
+        hubs.add(node as u32, &symbols[node], score, count, has_deps);
+    }
+    drop(legacy_rank);
+    let (hub_symbols, hub_positions) =
+        hubs.finish(&symbols, &files, &pool, fan_in && has_deps, has_deps);
     // Restore global row order before assigning adjacency positions and tie breaks.
     if !ordered.is_sorted_by_key(|x| x.0) {
         ordered.sort_unstable_by_key(|x| x.0);
     }
-    drop(nodes);
-    drop(paths);
-    drop(rebindings);
-    for bucket in test_imports.values_mut() {
-        bucket.sort_unstable();
-        bucket.dedup();
+
+    test_imports.sort_unstable();
+    test_imports.dedup();
+    let base_bytes = symbol_bytes
+        + ordered.len() * size_of::<EdgeRecord>()
+        + map_bytes(&imports)
+        + map_bytes(&anchors)
+        + size_of_val(&*hub_symbols)
+        + size_of_val(&*hub_positions)
+        + hub_symbols.iter().map(String::capacity).sum::<usize>();
+    if !grow(base_bytes + pool.mem_bytes()) {
+        return Ok(None);
     }
-    let test_imports_by_dst = freeze(test_imports);
-    let base_bytes = index_bytes(&test_imports_by_dst)
-        + files.len() * size_of::<FileRecord>()
-        + symbols.len() * 68
-        + ordered.len() * 40
-        + posting_count * 4
-        + map_bytes(&file_shas)
-        + map_bytes(&names)
-        + map_bytes(&qnames)
-        + map_bytes(&by_token)
-        + map_bytes(&postings)
-        + map_bytes(&by_file);
+    let Some(test_imports_by_dst) = pack_pairs(test_imports, base_bytes + pool.mem_bytes(), grow)
+    else {
+        return Ok(None);
+    };
+    let base_bytes = base_bytes + test_imports_by_dst.mem_bytes();
     let Some(evidence::Loaded {
         decl_fps,
         by_body_fp,
@@ -767,9 +1030,9 @@ pub(super) fn load(
     // for equal-destination incoming probes. File anchors follow real nodes.
     let outgoing_offsets = offsets(symbols.len(), ordered.iter().map(|(_, e)| e.src_node));
     let mut cursor = outgoing_offsets.to_vec();
-    let mut by_destination = HashMap::<u32, Vec<u32>>::new();
-    let mut unresolved = HashMap::<u32, Vec<u32>>::new();
-    let mut heritage = HashMap::<u32, Vec<u32>>::new();
+    let mut by_destination = Vec::new();
+    let mut unresolved = Vec::new();
+    let mut heritage = Vec::new();
     // Count only traversable edges. Split each destination bucket into
     // ordinary and inherited rebound ranges before scattering in row order.
     let skip_import = |e: &EdgeRecord, symbols: &[SymbolRecord]| {
@@ -820,7 +1083,7 @@ pub(super) fn load(
         if skip_import(e, &symbols) {
             continue;
         }
-        by_destination.entry(e.dst_name_str).or_default().push(id);
+        by_destination.push((e.dst_name_str, id));
         if e.dst_node_or_none != NONE {
             let dst = &mut symbols[e.dst_node_or_none as usize];
             dst.caller_count = dst.caller_count.saturating_add(1);
@@ -833,10 +1096,7 @@ pub(super) fn load(
             incoming_edge_ids[*pos as usize] = id;
             *pos += 1;
             if matches!(e.kind(), "extends" | "implements") && e.src_node != NONE {
-                heritage
-                    .entry(e.dst_node_or_none)
-                    .or_default()
-                    .push(e.src_node);
+                heritage.push((e.dst_node_or_none, e.src_node));
             }
         } else if e.kind_bits & HIDDEN == 0 {
             if e.kind() == "calls" && g.has_qualifier() {
@@ -852,10 +1112,32 @@ pub(super) fn load(
                     continue;
                 }
             }
-            unresolved.entry(e.dst_name_str).or_default().push(id);
+            unresolved.push((e.dst_name_str, id));
         }
     }
     drop((cursor, normal_cur, rebound_cur));
+    let base = base_bytes
+        + pool.mem_bytes()
+        + size_of_val(&*decl_fps)
+        + size_of_val(&*contract_sites)
+        + size_of_val(&*cochange)
+        + by_body_fp.mem_bytes()
+        + contracts_by_key.mem_bytes()
+        + contracts_by_owner.mem_bytes()
+        + co_by_file.mem_bytes()
+        + incoming_edge_ids.len() * 4
+        + (symbols.len() + 1) * 8;
+    let Some(by_destination) = pack_pairs(by_destination, base, grow) else {
+        return Ok(None);
+    };
+    let base = base + by_destination.mem_bytes();
+    let Some(unresolved) = pack_pairs(unresolved, base, grow) else {
+        return Ok(None);
+    };
+    let Some(heritage) = pack_pairs(heritage, base + unresolved.mem_bytes(), grow) else {
+        return Ok(None);
+    };
+    let packed_bytes = base + unresolved.mem_bytes() + heritage.mem_bytes();
     let mut dictionary: Vec<_> = (0..pool.len() as u32).collect();
     let pool = pool.finish();
     dictionary.sort_unstable_by_key(|&id| pool.get(id));
@@ -904,7 +1186,7 @@ pub(super) fn load(
                 }
             }
         }
-        if !grow(pool.data.len() + map_bytes(&extra_df)) {
+        if !grow(packed_bytes + map_bytes(&extra_df)) {
             return Ok(None);
         }
     }
@@ -928,17 +1210,17 @@ pub(super) fn load(
         outgoing_offsets,
         incoming_offsets: incoming_offsets.into(),
         incoming_edge_ids: incoming_edge_ids.into(),
-        unresolved_by_dst_name: freeze(unresolved),
-        by_destination: freeze(by_destination),
-        heritage_children: freeze(heritage),
-        by_name_lower: freeze(names),
-        by_qname_lower: freeze(qnames),
-        by_token: freeze(by_token),
-        by_file: freeze(by_file),
+        unresolved_by_dst_name: unresolved,
+        by_destination,
+        heritage_children: heritage,
+        by_name_lower: names,
+        by_qname_lower: qnames,
+        by_token,
+        by_file,
         by_id: by_id.into(),
         hidden: hidden.into(),
         dictionary: dictionary.into(),
-        postings: freeze(postings),
+        postings,
         doc_lengths: doc_lengths.into(),
         avg_length,
         corpus_size,
@@ -959,14 +1241,19 @@ pub(super) fn load(
         csr.symbols[node].caller_count = count;
     }
     for map in [&mut csr.by_name_lower, &mut csr.by_qname_lower] {
-        for list in map.values_mut() {
-            list.sort_by_key(|&id| {
-                let s = &csr.symbols[id as usize];
-                std::cmp::Reverse((s.rank_bits, s.caller_count))
-            });
-        }
+        map.sort_buckets_by_key(|id| {
+            let s = &csr.symbols[id as usize];
+            std::cmp::Reverse((s.rank_bits, s.caller_count))
+        });
     }
-    Ok(Some(csr))
+    Ok(Some(Loaded {
+        csr,
+        oversized_files,
+        duplicate_wheels,
+        hub_symbols,
+        hub_positions,
+        visible_edges,
+    }))
 }
 
 #[test]

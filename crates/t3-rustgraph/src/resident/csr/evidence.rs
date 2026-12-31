@@ -33,12 +33,12 @@ pub(super) struct CoEntry {
 }
 pub(super) struct Loaded {
     pub cochange: Box<[CoEntry]>,
-    pub co_by_file: Index<u32>,
+    pub co_by_file: PackedIndex,
     pub decl_fps: Box<[DeclFpEntry]>,
-    pub by_body_fp: Index<u32>,
+    pub by_body_fp: PackedIndex,
     pub contract_sites: Box<[SiteEntry]>,
-    pub contracts_by_key: Index<u32>,
-    pub contracts_by_owner: Index<u32>,
+    pub contracts_by_key: PackedIndex,
+    pub contracts_by_owner: PackedIndex,
     pub has_decls: bool,
 }
 pub(super) fn load(
@@ -51,10 +51,10 @@ pub(super) fn load(
 ) -> T3Result<Option<Loaded>> {
     let has_decls = has_table(&g.conn, "cg_decl_facts")?;
     let mut decls = Vec::new();
-    let mut bodies = HashMap::<u32, Vec<u32>>::new();
+    let mut bodies = Vec::new();
     let mut sites = Vec::new();
-    let mut keys = HashMap::<u32, Vec<u32>>::new();
-    let mut owners = HashMap::<u32, Vec<u32>>::new();
+    let mut keys = Vec::new();
+    let mut owners = Vec::new();
     if has_decls {
         // A chain per key preserves every join match, including same-line overloads.
         let mut heads = HashMap::new();
@@ -68,11 +68,11 @@ pub(super) fn load(
                 s.line_start,
             );
             next.push(heads.insert(key, node as u32).unwrap_or(NONE));
-            if !grow(pool.mem_bytes() + map_bytes(&heads) + next.capacity() * 4) {
+            if !grow(pool.mem_bytes() + next.len() * 4) {
                 return Ok(None);
             }
         }
-        let temporary = map_bytes(&heads) + next.capacity() * 4;
+
         let scope_id = g.storage_wt();
         let wt = scope_id.as_str();
         let sql=format!("SELECT d.worktree_id,d.rel_path,d.qname,d.kind,d.start_byte,d.line_start,d.sig_fp,d.body_fp
@@ -108,8 +108,7 @@ pub(super) fn load(
                     sig,
                     body,
                 });
-                if !grow(pool.mem_bytes() + temporary + decls.capacity() * size_of::<DeclFpEntry>())
-                {
+                if !grow(pool.mem_bytes() + decls.len() * size_of::<DeclFpEntry>()) {
                     return Ok(None);
                 }
                 node = next[node as usize];
@@ -117,26 +116,28 @@ pub(super) fn load(
         }
     }
     decls.sort_unstable_by_key(|d| (d.file, d.qname_str, d.start_byte));
-    let mut count = 0;
     for (i, d) in decls.iter().enumerate() {
         if d.body != NONE {
-            bodies.entry(d.body).or_default().push(i as u32);
-            count += 1;
-            if !grow(
-                pool.mem_bytes() + size_of_val(decls.as_slice()) + map_bytes(&bodies) + count * 4,
-            ) {
+            bodies.push((d.body, i as u32));
+            if !grow(pool.mem_bytes() + size_of_val(decls.as_slice()) + bodies.len() * 4) {
                 return Ok(None);
             }
         }
     }
-    let by_body_fp = freeze(bodies);
-    let base = size_of_val(decls.as_slice()) + index_bytes(&by_body_fp);
+    let Some(by_body_fp) = pack_pairs(
+        bodies,
+        pool.mem_bytes() + size_of_val(decls.as_slice()),
+        &mut grow,
+    ) else {
+        return Ok(None);
+    };
+    let base = size_of_val(decls.as_slice()) + by_body_fp.mem_bytes();
     if !scan_sites(g, None, |s| {
         let key = pool.put(&s.contract_key);
         let owner = pool.put(&s.owner_symbol_id);
         let i = sites.len() as u32;
-        keys.entry(key).or_default().push(i);
-        owners.entry(owner).or_default().push(i);
+        keys.push((key, i));
+        owners.push((owner, i));
         sites.push(SiteEntry {
             path: pool.put(&s.rel_path),
             line: s.line,
@@ -148,46 +149,42 @@ pub(super) fn load(
             role: pool.put(&s.role),
             evidence: pool.put(&s.evidence_kind),
         });
-        grow(
-            base + pool.mem_bytes()
-                + size_of_val(sites.as_slice())
-                + sites.len() * 8
-                + map_bytes(&keys)
-                + map_bytes(&owners),
-        )
+        grow(base + pool.mem_bytes() + size_of_val(sites.as_slice()) + sites.len() * 8)
     })? {
         return Ok(None);
     }
-    let keys = freeze(keys);
-    let owners = freeze(owners);
-    let base = base + size_of_val(sites.as_slice()) + index_bytes(&keys) + index_bytes(&owners);
+    let site_bytes = base + size_of_val(sites.as_slice()) + pool.mem_bytes();
+    let Some(keys) = pack_pairs(keys, site_bytes, &mut grow) else {
+        return Ok(None);
+    };
+    let Some(owners) = pack_pairs(owners, site_bytes + keys.mem_bytes(), &mut grow) else {
+        return Ok(None);
+    };
+    let base = base + size_of_val(sites.as_slice()) + keys.mem_bytes() + owners.mem_bytes();
     let mut cochange = Vec::new();
-    let mut by_file = HashMap::<u32, Vec<u32>>::new();
+    let mut by_file = Vec::new();
     if !crate::store::cochange::scan(g, None, |a, b, count, weight_x10000| {
         let (a, b) = (pool.put(a), pool.put(b));
         let i = cochange.len() as u32;
-        by_file.entry(a).or_default().push(i);
-        by_file.entry(b).or_default().push(i);
+        by_file.push((a, i));
+        by_file.push((b, i));
         cochange.push(CoEntry {
             a,
             b,
             count,
             weight_x10000,
         });
-        grow(
-            base + pool.mem_bytes()
-                + size_of_val(cochange.as_slice())
-                + map_bytes(&by_file)
-                + cochange.len() * 8,
-        )
+        grow(base + pool.mem_bytes() + size_of_val(cochange.as_slice()) + cochange.len() * 8)
     })? {
         return Ok(None);
     }
-    let co_by_file = freeze(by_file);
-    if !grow(base + pool.mem_bytes() + size_of_val(cochange.as_slice()) + index_bytes(&co_by_file))
-    {
+    let Some(co_by_file) = pack_pairs(
+        by_file,
+        base + pool.mem_bytes() + size_of_val(cochange.as_slice()),
+        &mut grow,
+    ) else {
         return Ok(None);
-    }
+    };
     Ok(Some(Loaded {
         cochange: cochange.into(),
         co_by_file,
@@ -202,10 +199,8 @@ pub(super) fn load(
 impl SideRead for GraphSnapshot {
     fn co_edges(&self, path: &str, visit: &mut dyn FnMut(&str, u32, u16)) -> T3Result<()> {
         let c = &self.csr;
-        if let Some(key) = c.find(path)
-            && let Some(ids) = c.co_by_file.get(&key)
-        {
-            for &i in ids {
+        if let Some(key) = c.find(path) {
+            for &i in c.co_by_file.get(key) {
                 let e = &c.cochange[i as usize];
                 visit(
                     c.text(if e.a == key { e.b } else { e.a }),
@@ -254,9 +249,8 @@ impl SideRead for GraphSnapshot {
         let Some(name) = symbol else {
             return Ok(c
                 .by_body_fp
-                .get(&key)
-                .into_iter()
-                .flatten()
+                .get(key)
+                .iter()
                 .map(|&i| decode(&c.decl_fps[i as usize]))
                 .collect());
         };
@@ -273,7 +267,7 @@ impl SideRead for GraphSnapshot {
         } else {
             c.find(&lower)
         };
-        if let Some(nodes) = lower_id.and_then(|i| c.by_name_lower.get(&i)) {
+        if let Some(nodes) = lower_id.map(|i| c.by_name_lower.get(i)) {
             for &node in nodes {
                 let s = &c.symbols[node as usize];
                 if s.file == file && s.name_str == id {
@@ -306,7 +300,7 @@ impl SideRead for GraphSnapshot {
         };
         let string = |id| c.text(id).to_owned();
         Ok(c.find(value)
-            .and_then(|k| index.get(&k))
+            .map(|k| index.get(k))
             .into_iter()
             .flatten()
             .map(|&i| {

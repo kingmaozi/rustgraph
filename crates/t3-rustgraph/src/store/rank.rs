@@ -37,7 +37,7 @@ pub(super) fn compute_and_store_pagerank(
         .fold(FNV_OFFSET, |hash, id| feed(hash, id.as_bytes()));
     let (mut xor, mut sum, mut count) = (0u64, 0u64, 0u64);
     let mut fan_in = vec![0u32; ids.len()];
-    let mut links = vec![Vec::new(); ids.len()];
+    let mut raw_edges = Vec::new();
     // Base edges dominate a typical database. Read them in row order to avoid
     // random table lookups for every destination in the partial index.
     let scan = if wt.is_empty() { "NOT INDEXED" } else { "" };
@@ -70,7 +70,7 @@ pub(super) fn compute_and_store_pagerank(
             if kind != "imports"
                 && let Some(&src) = index.get(src)
             {
-                links[src as usize].push(dst);
+                raw_edges.push((src, dst));
             }
         }
     }
@@ -87,8 +87,13 @@ pub(super) fn compute_and_store_pagerank(
         return Ok(());
     }
     set_meta(tx, &key, &fingerprint)?;
-    let ranks = pagerank(&links);
-    let labels = communities(links);
+    let (out_offsets, out_targets) = adjacency(ids.len(), || raw_edges.iter().copied())?;
+    drop(raw_edges);
+    let ranks = pagerank(&out_offsets, &out_targets);
+    let (undir_offsets, undir_targets) = undirected(&out_offsets, &out_targets)?;
+    drop((out_offsets, out_targets));
+    let labels = communities(&undir_offsets, &undir_targets);
+    drop((undir_offsets, undir_targets));
     let mut previous = Vec::new();
     let mut stale = Vec::new();
     if full {
@@ -161,22 +166,65 @@ fn splitmix64(mut x: u64) -> u64 {
     x ^ (x >> 31)
 }
 
-fn pagerank(links: &[Vec<u32>]) -> Vec<f64> {
-    let n = links.len();
+// Use bucket ends as backwards scatter cursors. After the second pass
+// they are the starts, with no separate cursor allocation.
+fn adjacency<I>(n: usize, pairs: impl Fn() -> I) -> T3Result<(Vec<u32>, Vec<u32>)>
+where
+    I: DoubleEndedIterator<Item = (u32, u32)>,
+{
+    let mut offsets = vec![0u32; n + 1];
+    let overflow = || T3Error::Other("rank adjacency exceeds u32".into());
+    for (src, _) in pairs() {
+        let count = &mut offsets[src as usize];
+        *count = count.checked_add(1).ok_or_else(overflow)?;
+    }
+    let mut total = 0u32;
+    for end in &mut offsets {
+        total = total.checked_add(*end).ok_or_else(overflow)?;
+        *end = total;
+    }
+    let mut targets = vec![0; total as usize];
+    for (src, dst) in pairs().rev() {
+        let cursor = &mut offsets[src as usize];
+        *cursor -= 1;
+        targets[*cursor as usize] = dst;
+    }
+    Ok((offsets, targets))
+}
+fn buckets<'a>(
+    offsets: &'a [u32],
+    targets: &'a [u32],
+) -> impl DoubleEndedIterator<Item = &'a [u32]> + ExactSizeIterator {
+    offsets
+        .windows(2)
+        .map(|w| &targets[w[0] as usize..w[1] as usize])
+}
+fn undirected(offsets: &[u32], targets: &[u32]) -> T3Result<(Vec<u32>, Vec<u32>)> {
+    // All original neighbors precede reverse edges in ascending source order.
+    let edges = || {
+        buckets(offsets, targets)
+            .enumerate()
+            .flat_map(|(src, out)| out.iter().map(move |&dst| (src as u32, dst)))
+    };
+    adjacency(offsets.len() - 1, || {
+        edges().chain(edges().map(|(src, dst)| (dst, src)))
+    })
+}
+fn pagerank(offsets: &[u32], targets: &[u32]) -> Vec<f64> {
+    let n = offsets.len() - 1;
     if n == 0 {
         return Vec::new();
     }
     let mut rank = vec![1.0 / n as f64; n];
     let mut next = vec![0.0; n];
     for _ in 0..30 {
-        let dangling: f64 = links
-            .iter()
+        let dangling: f64 = buckets(offsets, targets)
             .zip(&rank)
             .filter(|(out, _)| out.is_empty())
             .map(|(_, r)| r)
             .sum();
         next.fill((0.15 + 0.85 * dangling) / n as f64);
-        for (out, r) in links.iter().zip(&rank) {
+        for (out, r) in buckets(offsets, targets).zip(&rank) {
             if !out.is_empty() {
                 let share = 0.85 * r / out.len() as f64;
                 for &dst in out {
@@ -193,20 +241,13 @@ fn pagerank(links: &[Vec<u32>]) -> Vec<f64> {
     rank
 }
 
-fn communities(mut links: Vec<Vec<u32>>) -> Vec<u32> {
-    let n = links.len();
-    let degrees: Vec<_> = links.iter().map(Vec::len).collect();
+fn communities(offsets: &[u32], targets: &[u32]) -> Vec<u32> {
+    let n = offsets.len() - 1;
     let mut labels: Vec<_> = (0u32..).take(n).collect();
-    for (src, &degree) in degrees.iter().enumerate() {
-        for j in 0..degree {
-            let dst = links[src][j] as usize;
-            links[dst].push(labels[src]);
-        }
-    }
     let mut votes = vec![0usize; n];
     for _ in 0..10 {
         let mut changed = false;
-        for (i, neighbors) in links.iter().enumerate() {
+        for (i, neighbors) in buckets(offsets, targets).enumerate() {
             let mut winner = labels[i];
             let mut best = 0;
             for &neighbor in neighbors {
