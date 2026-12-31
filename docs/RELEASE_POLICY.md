@@ -17,11 +17,22 @@ Any breaking change to the `t3-rustgraph` crate ABI, Rust edition, toolchain cha
 
 ## 2. Release Trigger Thresholds
 
-Not every commit warrants a public release tag. Releases are cut only when one of the following thresholds is met:
+Not every commit warrants a public release tag. RustGraph enforces a strict **Significant-Improvement Gate (No Significant Improvement, No Release)**: every new release `vX.Y.Z` must deliver a reproducible, quantifiable net improvement over the previous formal SemVer release tag (`vPrev`) on at least one core North Star dimension, with **zero regression** on all hard redlines (zero intelligence/accuracy degradation, zero relaxation of `frozenPaths` or gate thresholds, `<5 ms` strict readonly zero-write Hook, and zero drift in `t3-rustgraph` `0.1.0` ABI or `schema_version = 3`):
 
-- **Minor release (`v0.X.0`)**: Cut after at least 3 verified code-optimization batches or upon completing a major user-visible milestone.
-- **Patch release (`v0.X.Y`)**: Cut immediately for P0/P1 correctness, security, or data-integrity fixes, or for cross-platform CI regression fixes.
-- **Documentation-only changes**: Changes that touch only documentation, comments, or non-code metadata do **not** receive their own release tag. Gate 1 enforces that every release commit range contains at least one code change under `crates/`.
+1. **Latency / startup speedup ≥15%**: Cold or incremental indexing, resident CSR build or P50/P95 queries, readonly Hook, or MCP cold start.
+2. **Disk DB size or resident memory reduction ≥10%**: Measurable reduction in `graph.sqlite` size or resident RAM with zero drop in symbol or edge coverage.
+3. **Agent token / payload reduction ≥15%**: Smaller MCP/CLI responses with zero intelligence loss and zero dropped real callers or contract edges.
+4. **Quantifiable precision leap**: Reproducible fixed-fixture Before → After precision jump in multi-language call graph resolution, bug catching, diff impact, or architecture audit.
+5. **Verified Bug, defect, false-positive, or flake reduction**: Explicit Before → After quantitative regression evidence (for example, `6 FP -> 0 FP`, `3 bugs -> 0`, `1/20 fail -> 20/20 pass`, or escaped-bug recall `0% -> 100%`). This criterion stands formally on par with performance, size, token, and precision leaps and is not restricted to P0/P1 emergency hotfixes.
+6. **P0/P1 critical hotfix**: Immediate correctness, security, data-integrity, or cross-platform CI blocker fix (Hotfix Patch), which must explicitly document the pre-fix failure state vs. post-fix regression metric in its comparison section.
+
+**No-fluff / no-water-version rule**: Even if a time cadence has elapsed or routine commits/batches have accumulated, do **not** cut a new release tag if none of the Significant-Improvement Gate thresholds above have been met relative to `vPrev`. Continue accumulating optimization or fix rounds until at least one threshold is measurably satisfied.
+
+Release-type alignment:
+
+- **Minor release (`v0.X.0`)**: Cut only when accumulated batches or a major user-visible milestone satisfy at least one Significant-Improvement Gate criterion (1–5) relative to `vPrev` with zero redline regression.
+- **Patch release (`v0.X.Y`)**: Cut for verified bug/defect/FP/flake reductions meeting criterion (5) or immediately for P0/P1 correctness, security, data-integrity, or cross-platform CI blocker fixes meeting criterion (6), with explicit Before → After regression metrics.
+- **Documentation-only changes**: Changes that touch only documentation, comments, or non-code metadata do **not** satisfy the Significant-Improvement Gate and never receive their own release tag. Gate 1 enforces that every release commit range contains at least one code change under `crates/`.
 
 ## 3. Nine Fail-Closed Release Gates
 
@@ -31,13 +42,13 @@ Every release must pass all 9 fail-closed gates. Gates G1 through G8 run locally
 |---|---|---|
 | **G1** | Repo & Version Lock | Clean Git working tree, `t3-rustgraph` locked at `0.1.0` (`path = "crates/t3-rustgraph"`), `rust-toolchain.toml` channel `1.100.1`, unique tag locally and on `origin` (fail-closed if `origin` is unconfigured), verified commit author/committer identity across `<prev_tag>..HEAD`, and at least one source/manifest code change under `crates/`. |
 | **G2** | Privacy & Secret Scan | Scans `CHANGELOG.md`, all `README*.md`, `docs/RELEASE_POLICY.md`, committed/working-tree diff added lines, and untracked text files for home-directory paths, API/VCS tokens, PEM private keys, and any non-whitelisted email address. Zero hits required. |
-| **G3** | Changelog & 5-Language README Symmetry | Validates `## [X.Y.Z] - YYYY-MM-DD` with non-empty body and reference links in `CHANGELOG.md`; verifies all 5 READMEs (`README.md`, `README.zh-CN.md`, `README.ja.md`, `README.ko.md`, `README.es.md`) contain matching release badges/links, identical heading sequences, identical table dimensions, and zero broken or escaping relative file links. |
+| **G3** | Changelog, Measured Improvement & 5-Language README Symmetry | Validates `## [X.Y.Z] - YYYY-MM-DD` with non-empty body and reference links in `CHANGELOG.md`. Automatically resolves the strictly-less SemVer predecessor tag `vPrev` (first release `v0.1.0` has no predecessor); whenever `vPrev` exists, enforces that `### Measured Improvement vs <vPrev>` appears before all other `###` subsections (with no duplicate `### Measured Improvement` heading) and contains at least 1 valid Markdown table (header + separator + `>= 1` non-empty quantitative data row) with real performance, size, memory, token, precision, or bug/FP/flake reduction signals (e.g. `6 FP -> 0 FP`, `3 bugs -> 0`, `1/20 fail -> 20/20 pass`), strictly forbidding `TBD`/`TODO`/`PLACEHOLDER`/`FIXME` and digitless `N/A` placeholders. Also verifies all 5 READMEs (`README.md`, `README.zh-CN.md`, `README.ja.md`, `README.ko.md`, `README.es.md`) contain matching release badges/links, identical heading sequences, identical table dimensions, and zero broken or escaping relative file links. |
 | **G4** | Local Zero-Trust Gate | Executes `./scripts/rust-gate.sh` (`cargo fmt`, `cargo clippy -D warnings`, `cargo nextest` with `> 0` tests, `cargo test --doc`, `cargo deny check`, and anti-cheat checks). Propagates exit code `2` if any tool is missing. |
 | **G5** | Host ABI Zero-Drift | Runs `./scripts/wire-t3-hub.sh --check` when a sibling host workspace is present; explicitly prints `SKIP` in standalone open-source environments. |
 | **G6** | 3x Workspace Test Soak | Runs `cargo test --workspace` 3 consecutive times to confirm zero test flakiness. |
 | **G7** | Release Binary & 12-Tool MCP Live Smoke | Builds `cargo build --release -p rustgraph-mcp`, verifies `--version`, `index` + `status` JSON (`ok`, `available`, `fileCount > 0`, `symbolCount > 0`, `dbPath`), strict zero-write `hook` (identical directory snapshot, zero `-wal`/`-shm`/`-journal` sidecars, unchanged `graph.sqlite` SHA-256), diff-aware `review-brief` (`<= 4096` UTF-8 bytes), and stdio MCP handshake + exact 12-tool list with cold-start latency measurement. |
 | **G8** | Remote CI Green Check | Enabled with `--check-ci`; queries `gh run list` for `ci.yml` on `HEAD` and requires the latest run to be `completed` with `success`. |
-| **G9** | GitHub Actions Release Pipeline | `.github/workflows/release.yml` pins `build` and `publish` to the verified immutable tag commit SHA, runs independent `verify`, dual-platform `build` (`x86_64-unknown-linux-gnu` and `aarch64-apple-darwin`) with MCP smoke tests, explicit checksum verification (`SHA256SUMS.txt`), changelog extraction, and fail-closed idempotent GitHub Release publishing. |
+| **G9** | GitHub Actions Release Pipeline | `.github/workflows/release.yml` pins `build` and `publish` to the verified immutable tag commit SHA with `fetch-depth: 0` in both `verify` and `publish` (so full SemVer predecessor tag history is resolved), runs the exact same fail-closed `### Measured Improvement vs <vPrev>` validation in both `verify` and `publish` (before extracting `CHANGELOG.md` into `dist/RELEASE_NOTES.md`), performs dual-platform `build` (`x86_64-unknown-linux-gnu` and `aarch64-apple-darwin`) with MCP smoke tests, explicit checksum verification (`SHA256SUMS.txt`), and fail-closed idempotent GitHub Release publishing so every GitHub Release page prominently displays measured improvements vs. the previous version at the top in lockstep with `CHANGELOG.md`. |
 
 ### Exit-Code Semantics
 
@@ -61,7 +72,7 @@ Before creating a release tag on a clean `main` checkout, run all local gates in
 
 The script provides opt-in flags strictly for local dry-runs and pre-commit self-testing:
 
-- `--verify-existing-tag`: Allows verifying an already-published local tag (for example, `--version v0.2.0 --verify-existing-tag`).
+- `--verify-existing-tag`: Allows verifying an already-published local tag (for example, `--version v0.2.0 --verify-existing-tag`). When verifying a historical tag, G1/G3 automatically resolve its SemVer predecessor tag (e.g., `v0.1.0` for `v0.2.0`) to validate its `### Measured Improvement vs <vPrev>` section while checking `[Unreleased]` and 5-language README release badges against the latest formal SemVer tag on `HEAD`.
 - `--allow-dirty`: Permits uncommitted working-tree changes and extends G2 to scan working-tree diffs and all untracked non-binary text files in the repository.
 - `--skip-soak`: Runs only round `1/3` of `cargo test --workspace` and logs an explicit skip notice for rounds `2/3` and `3/3`.
 

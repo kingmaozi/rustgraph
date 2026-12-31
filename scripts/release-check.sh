@@ -239,16 +239,46 @@ else
     echo "[release-check] G1 tag uniqueness verified: ${VERSION} is unused"
 fi
 
-PREV_TAG="$(python3 - "$VERSION" <<'PY'
+PREV_TAG="$(python3 - "$VERSION" "$VERIFY_EXISTING_TAG" <<'PY'
 import re
 import subprocess
 import sys
 
 target = sys.argv[1]
+verify_existing = sys.argv[2] == "1"
 m_target = re.fullmatch(r"v(\d+)\.(\d+)\.(\d+)", target)
 if not m_target:
+    print(f"[release-check] G1 FAIL: invalid target tag format: {target!r}", file=sys.stderr)
     sys.exit(1)
 target_tuple = tuple(int(x) for x in m_target.groups())
+
+merge_ref = f"refs/tags/{target}^{{commit}}" if verify_existing else "HEAD"
+out = subprocess.run(
+    ["git", "tag", "--merged", merge_ref],
+    check=True,
+    capture_output=True,
+    text=True,
+).stdout
+
+candidates = []
+for line in out.splitlines():
+    t = line.strip()
+    m = re.fullmatch(r"v(\d+)\.(\d+)\.(\d+)", t)
+    if not m:
+        continue
+    ver = tuple(int(x) for x in m.groups())
+    if ver < target_tuple:
+        candidates.append((ver, t))
+
+if candidates:
+    candidates.sort()
+    print(candidates[-1][1])
+PY
+)"
+
+LATEST_TAG="$(python3 - <<'PY'
+import re
+import subprocess
 
 out = subprocess.run(
     ["git", "tag", "--merged", "HEAD"],
@@ -264,8 +294,7 @@ for line in out.splitlines():
     if not m:
         continue
     ver = tuple(int(x) for x in m.groups())
-    if ver < target_tuple:
-        candidates.append((ver, t))
+    candidates.append((ver, t))
 
 if candidates:
     candidates.sort()
@@ -558,7 +587,7 @@ PY
 # ==============================================================================
 echo "[release-check] G3 CHANGELOG & 5-language README symmetry: starting"
 
-python3 - "$REPO_ROOT" "$VERSION" "$SEMVER" <<'PY'
+python3 - "$REPO_ROOT" "$VERSION" "$SEMVER" "$PREV_TAG" "$VERIFY_EXISTING_TAG" "$LATEST_TAG" <<'PY'
 import re
 import sys
 from pathlib import Path
@@ -566,8 +595,333 @@ from pathlib import Path
 root = Path(sys.argv[1])
 version = sys.argv[2]
 semver = sys.argv[3]
+prev_tag = sys.argv[4]
+verify_existing_tag = sys.argv[5] == "1"
+latest_tag = sys.argv[6]
 
 errors = []
+
+
+def parse_semver_tag(tag: str):
+    m = re.fullmatch(r"v(\d+)\.(\d+)\.(\d+)", tag)
+    if not m:
+        return None
+    return tuple(int(x) for x in m.groups())
+
+
+def split_md_row(line: str):
+    s = line.strip()
+    if len(s) < 2 or not s.startswith("|") or not s.endswith("|"):
+        return None
+    bs = 0
+    k = len(s) - 2
+    while k >= 0 and s[k] == "\\":
+        bs += 1
+        k -= 1
+    if bs % 2 == 1:
+        return None
+
+    inner = s[1:-1]
+    cells = []
+    buf = []
+    i = 0
+    n = len(inner)
+    code_ticks = 0
+    while i < n:
+        ch = inner[i]
+        if code_ticks == 0:
+            if ch == "\\" and i + 1 < n:
+                buf.append(ch)
+                buf.append(inner[i + 1])
+                i += 2
+                continue
+            if ch == "`":
+                j = i
+                while j < n and inner[j] == "`":
+                    j += 1
+                run = j - i
+                closing = False
+                p = j
+                while p < n:
+                    if inner[p] == "`":
+                        q = p
+                        while q < n and inner[q] == "`":
+                            q += 1
+                        if (q - p) == run:
+                            closing = True
+                            break
+                        p = q
+                    else:
+                        p += 1
+                if closing:
+                    code_ticks = run
+                buf.append(inner[i:j])
+                i = j
+                continue
+            if ch == "|":
+                cells.append("".join(buf).strip())
+                buf = []
+                i += 1
+                continue
+            buf.append(ch)
+            i += 1
+        else:
+            if ch == "`":
+                j = i
+                while j < n and inner[j] == "`":
+                    j += 1
+                if (j - i) == code_ticks:
+                    code_ticks = 0
+                buf.append(inner[i:j])
+                i = j
+                continue
+            buf.append(ch)
+            i += 1
+    cells.append("".join(buf).strip())
+    return cells
+
+
+fence_open_re = re.compile(r"^ {0,3}(`{3,}|~{3,})(.*)$")
+fence_close_re = re.compile(r"^ {0,3}(`{3,}|~{3,})[ \t]*$")
+
+
+def update_fence(line: str, fence_char, fence_len: int):
+    if fence_char is None:
+        m = fence_open_re.match(line)
+        if m:
+            seq, rest = m.group(1), m.group(2)
+            if seq[0] == "`" and "`" in rest:
+                return None, 0, False
+            return seq[0], len(seq), True
+        return None, 0, False
+    m_close = fence_close_re.match(line)
+    if m_close:
+        c_seq = m_close.group(1)
+        if c_seq[0] == fence_char and len(c_seq) >= fence_len:
+            return None, 0, True
+    return fence_char, fence_len, True
+
+
+def extract_changelog_section(cl_lines: list[str], semver_str: str):
+    sec_re = re.compile(rf"^## \[{re.escape(semver_str)}\] - [0-9]{{4}}-[0-9]{{2}}-[0-9]{{2}}$")
+    link_def_re = re.compile(r"^\[[^\]]+\]:\s+https?://")
+    fence_char, fence_len = None, 0
+    sec_idx = None
+    section_lines = []
+    for idx, line in enumerate(cl_lines):
+        fence_char, fence_len, in_fence = update_fence(line, fence_char, fence_len)
+        if sec_idx is None:
+            if not in_fence and sec_re.match(line):
+                sec_idx = idx
+        else:
+            if not in_fence and (line.startswith("## ") or link_def_re.match(line)):
+                break
+            section_lines.append(line)
+    return sec_idx, section_lines
+
+
+date_re = re.compile(
+    r"\b(?:(?:19|20)\d{2}[-/.]\d{1,2}[-/.]\d{1,2}|\d{1,2}[-/.]\d{1,2}[-/.](?:19|20)\d{2})\b"
+)
+ver_re = re.compile(r"\bv?\d+\.\d+\.\d+\b")
+
+
+def strip_non_metric(text: str) -> str:
+    return ver_re.sub("", date_re.sub("", text))
+
+
+def validate_measured_improvement(section_lines: list[str], semver_str: str, prev_tag_str: str) -> list[str]:
+    if not prev_tag_str:
+        return []
+    sub_errors = []
+    expected_h3 = f"### Measured Improvement vs {prev_tag_str}"
+    h3_re = re.compile(r"^###\s+(.+?)\s*$")
+    mi_h3_re = re.compile(r"^###\s+Measured Improvement\b", re.IGNORECASE)
+
+    h3_headings = []
+    fence_char, fence_len = None, 0
+    for idx, line in enumerate(section_lines):
+        fence_char, fence_len, in_fence = update_fence(line, fence_char, fence_len)
+        if in_fence:
+            continue
+        if h3_re.match(line):
+            h3_headings.append((idx, line.strip()))
+
+    mi_headings = [h for _, h in h3_headings if mi_h3_re.match(h)]
+    if len(mi_headings) > 1:
+        sub_errors.append(
+            f"CHANGELOG.md [{semver_str}] contains duplicate '### Measured Improvement' subheadings: {mi_headings}"
+        )
+
+    if not h3_headings:
+        sub_errors.append(
+            f"CHANGELOG.md [{semver_str}] missing required first subheading '{expected_h3}'"
+        )
+        return sub_errors
+
+    first_idx, first_h3 = h3_headings[0]
+    if first_h3 != expected_h3:
+        sub_errors.append(
+            f"CHANGELOG.md [{semver_str}] first '###' subheading must be '{expected_h3}', found '{first_h3}'"
+        )
+        return sub_errors
+
+    end_idx = h3_headings[1][0] if len(h3_headings) > 1 else len(section_lines)
+    sub_raw_lines = section_lines[first_idx + 1 : end_idx]
+
+    non_fenced = []
+    fence_char, fence_len = None, 0
+    for orig_idx, line in enumerate(sub_raw_lines):
+        fence_char, fence_len, in_fence = update_fence(line, fence_char, fence_len)
+        if in_fence:
+            continue
+        non_fenced.append((orig_idx, line))
+
+    placeholder_en_re = re.compile(r"\b(?:TBD|TODO|PLACEHOLDER|FIXME)\b", re.IGNORECASE)
+    placeholder_zh_re = re.compile(r"(?:待补充|待填写|待测|占位)")
+    na_re = re.compile(r"\bN/A\b", re.IGNORECASE)
+    na_quant_re = re.compile(r"\bN/A\s*\([^)]*\d[^)]*\)", re.IGNORECASE)
+
+    for _, line in non_fenced:
+        if placeholder_en_re.search(line) or placeholder_zh_re.search(line):
+            sub_errors.append(
+                f"CHANGELOG.md [{semver_str}] '{expected_h3}' contains forbidden placeholder text: {line.strip()!r}"
+            )
+        if na_re.search(line):
+            cleaned_na = strip_non_metric(line)
+            if not re.search(r"\d", cleaned_na) or not na_quant_re.search(cleaned_na):
+                sub_errors.append(
+                    f"CHANGELOG.md [{semver_str}] '{expected_h3}' contains digitless 'N/A' placeholder: {line.strip()!r}"
+                )
+
+    sep_cell_re = re.compile(r"^:?-{3,}:?$")
+    unit_list = (
+        r"(?:ns|us|µs|μs|ms|secs?|KiB|MiB|GiB|KB|MB|GB|bytes?|tokens?|tok|"
+        r"FPs?|bugs?|defects?|flakes?|failures?|fails?|errors?|crashes?|edges?|resolved\s+edges?|leaks?)"
+    )
+    rule_a_patterns = [
+        re.compile(r"[+-]\s*\d+(?:\.\d+)?\s*(?:%|pp\b)", re.IGNORECASE),
+        re.compile(r"\b(?:\d+\.\d+|\d{2,}|[2-9])\s*[x×](?![A-Za-z0-9_])", re.IGNORECASE),
+        re.compile(
+            r"(?:^|[\s(`\[,;|])"
+            r"(?:[+-]?\d[\d,]*(?:\.\d+)?(?:\s*/\s*\d[\d,]*)?(?:\s*[A-Za-z%µμ]+){0,2})"
+            r"\s*(?:->|→|=>|⇒)\s*"
+            r"(?:[+-]?\d[\d,]*(?:\.\d+)?(?:\s*/\s*\d[\d,]*)?(?:\s*[A-Za-z%µμ]+){0,2})"
+        ),
+        re.compile(
+            rf"(?:^|[\s(`\[,;|])[+-]\d[\d,]*(?:\.\d+)?\s*{unit_list}\b",
+            re.IGNORECASE,
+        ),
+        re.compile(r"(?:^|[\s(`\[,;|])[+-]\d[\d,]*(?:\.\d+)?\s*B\b"),
+        re.compile(r"(?:^|[\s(`\[,;|])[+-]\d+\.\d+\s*s\b"),
+    ]
+    rule_b_patterns = [
+        re.compile(r"\d+(?:\.\d+)?\s*%"),
+        re.compile(rf"\b\d[\d,]*(?:\.\d+)?\s*{unit_list}\b", re.IGNORECASE),
+        re.compile(r"\b\d[\d,]*(?:\.\d+)?\s*B\b"),
+        re.compile(r"\b\d+\.\d+\s*s\b"),
+        re.compile(r"\b\d[\d,]*\s*/\s*\d[\d,]*\b"),
+    ]
+
+    valid_tables = 0
+    table_errors = 0
+    pos = 0
+    while pos + 1 < len(non_fenced):
+        idx0, line0 = non_fenced[pos]
+        idx1, line1 = non_fenced[pos + 1]
+        header_cells = split_md_row(line0)
+        sep_cells = split_md_row(line1) if idx1 == idx0 + 1 else None
+        if (
+            header_cells is not None
+            and sep_cells is not None
+            and len(header_cells) >= 2
+            and sum(1 for c in header_cells if c) >= 2
+            and len(sep_cells) == len(header_cells)
+            and all(sep_cell_re.fullmatch(c) for c in sep_cells)
+        ):
+            col_count = len(header_cells)
+            data_rows = []
+            cur = pos + 2
+            prev_orig = idx1
+            while cur < len(non_fenced):
+                c_orig, c_line = non_fenced[cur]
+                if c_orig != prev_orig + 1:
+                    break
+                if not c_line.strip().startswith("|"):
+                    break
+                data_rows.append(c_line)
+                prev_orig = c_orig
+                cur += 1
+            if not data_rows:
+                sub_errors.append(
+                    f"CHANGELOG.md [{semver_str}] '{expected_h3}' table has no data rows"
+                )
+                table_errors += 1
+            else:
+                table_ok = True
+                for r_i, row_line in enumerate(data_rows, 1):
+                    row_cells = split_md_row(row_line)
+                    if row_cells is None or len(row_cells) != col_count:
+                        sub_errors.append(
+                            f"CHANGELOG.md [{semver_str}] '{expected_h3}' table row {r_i} "
+                            f"column count mismatch (expected {col_count}): {row_line.strip()!r}"
+                        )
+                        table_ok = False
+                        table_errors += 1
+                        continue
+                    if sum(1 for c in row_cells if c) < 2:
+                        sub_errors.append(
+                            f"CHANGELOG.md [{semver_str}] '{expected_h3}' table row {r_i} "
+                            f"must have at least 2 non-empty cells: {row_line.strip()!r}"
+                        )
+                        table_ok = False
+                        table_errors += 1
+                        continue
+                    metric_cells = [strip_non_metric(c) for c in row_cells[1:]]
+                    has_rule_a = any(
+                        rx.search(cell)
+                        for cell in metric_cells
+                        for rx in rule_a_patterns
+                    )
+                    rule_b_count = sum(
+                        1
+                        for cell in metric_cells
+                        if any(rx.search(cell) for rx in rule_b_patterns)
+                    )
+                    if not (has_rule_a or rule_b_count >= 2):
+                        sub_errors.append(
+                            f"CHANGELOG.md [{semver_str}] '{expected_h3}' table row {r_i} "
+                            f"missing quantitative comparison signal: {row_line.strip()!r}"
+                        )
+                        table_ok = False
+                        table_errors += 1
+                if table_ok:
+                    valid_tables += 1
+            pos = cur
+        else:
+            pos += 1
+
+    if valid_tables < 1 and table_errors == 0:
+        sub_errors.append(
+            f"CHANGELOG.md [{semver_str}] '{expected_h3}' must include at least 1 valid "
+            "Markdown table with header, separator row, and >=1 quantitative data row"
+        )
+
+    return sub_errors
+
+
+ver_tuple = parse_semver_tag(version)
+latest_tuple = parse_semver_tag(latest_tag) if latest_tag else None
+if (
+    verify_existing_tag
+    and latest_tag
+    and ver_tuple is not None
+    and latest_tuple is not None
+    and ver_tuple < latest_tuple
+):
+    head_release_tag = latest_tag
+else:
+    head_release_tag = version
 
 # --- CHANGELOG.md checks ---
 changelog_path = root / "CHANGELOG.md"
@@ -576,25 +930,22 @@ if not changelog_path.is_file():
     sys.exit(1)
 
 cl_lines = changelog_path.read_text(encoding="utf-8").splitlines()
-sec_re = re.compile(rf"^## \[{re.escape(semver)}\] - [0-9]{{4}}-[0-9]{{2}}-[0-9]{{2}}$")
-sec_idx = None
-for idx, line in enumerate(cl_lines):
-    if sec_re.match(line):
-        sec_idx = idx
-        break
+sec_idx, section_lines = extract_changelog_section(cl_lines, semver)
 
 if sec_idx is None:
     errors.append(f"CHANGELOG.md missing section header '## [{semver}] - YYYY-MM-DD'")
 else:
-    link_def_re = re.compile(r"^\[[^\]]+\]:\s+https?://")
-    body_lines = []
-    for line in cl_lines[sec_idx + 1 :]:
-        if line.startswith("## ") or link_def_re.match(line):
-            break
-        if line.strip():
-            body_lines.append(line)
-    if not body_lines:
+    if not any(line.strip() for line in section_lines):
         errors.append(f"CHANGELOG.md section '## [{semver}]' has an empty body")
+    else:
+        errors.extend(validate_measured_improvement(section_lines, semver, prev_tag))
+
+non_fenced_cl_lines = []
+fence_char, fence_len = None, 0
+for line in cl_lines:
+    fence_char, fence_len, in_fence = update_fence(line, fence_char, fence_len)
+    if not in_fence:
+        non_fenced_cl_lines.append(line)
 
 compare_re = re.compile(
     rf"^\[{re.escape(semver)}\]: https://github\.com/kingmaozi/rustgraph/compare/.+\.\.\.{re.escape(version)}$"
@@ -603,18 +954,18 @@ tag_010_re = re.compile(
     r"^\[0\.1\.0\]: https://github\.com/kingmaozi/rustgraph/releases/tag/v0\.1\.0$"
 )
 unreleased_re = re.compile(
-    rf"^\[Unreleased\]: https://github\.com/kingmaozi/rustgraph/compare/{re.escape(version)}\.\.\.HEAD$"
+    rf"^\[Unreleased\]: https://github\.com/kingmaozi/rustgraph/compare/{re.escape(head_release_tag)}\.\.\.HEAD$"
 )
 
 has_ver_ref = any(
     compare_re.match(line) or (semver == "0.1.0" and tag_010_re.match(line))
-    for line in cl_lines
+    for line in non_fenced_cl_lines
 )
 if not has_ver_ref:
     errors.append(f"CHANGELOG.md missing reference link for [{semver}] -> ...{version}")
 
-if not any(unreleased_re.match(line) for line in cl_lines):
-    errors.append(f"CHANGELOG.md missing '[Unreleased]: https://github.com/kingmaozi/rustgraph/compare/{version}...HEAD'")
+if not any(unreleased_re.match(line) for line in non_fenced_cl_lines):
+    errors.append(f"CHANGELOG.md missing '[Unreleased]: https://github.com/kingmaozi/rustgraph/compare/{head_release_tag}...HEAD'")
 
 # --- 5-language README checks ---
 readmes = [
@@ -699,8 +1050,8 @@ def parse_readme(path: Path):
     return text, headings, tables, rel_links
 
 
-expected_badge = f"Release-{version}"
-expected_release_url = f"https://github.com/kingmaozi/rustgraph/releases/tag/{version}"
+expected_badge = f"Release-{head_release_tag}"
+expected_release_url = f"https://github.com/kingmaozi/rustgraph/releases/tag/{head_release_tag}"
 
 base_headings = None
 base_tables = None

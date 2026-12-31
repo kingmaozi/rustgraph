@@ -11,6 +11,17 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 Milestone release covering batches R11–R13 and open-source engineering infrastructure upgrades. The `t3-rustgraph` crate keeps version `0.1.0` and `schema_version = 3` for zero-drift host ABI compatibility (`extractor_version = 14`, `edge_resolver_version = 11`).
 
+### Measured Improvement vs v0.2.0
+
+| Metric / Dimension | v0.2.0 Baseline | v0.3.0 Measured | Net Improvement | Fixture / Scope |
+|---|---|---|---|---|
+| Resident snapshot build, RAM & search | 13 separate `Csr` inverted indexes & per-symbol `cg_pagerank` subqueries | Flat `PackedIndex` + zero-fragmentation rank CSR | Snapshot P50 `-41.8%` / P95 `-42.0%`, managed RAM `-15.08%`, search P50 `-11.5%` / P95 `-27.3%` | `synth_400` 400-file fixture (R13 `b9c29b3`) |
+| Self-repo snapshot, cold/incremental index & Hook RO | `v0.2.0` resident snapshot, cold/incremental index & Hook RO | Hook RO `0.21–0.23 ms` P50 (strict zero-write), `471/471` nextest x3 (`0` flake) | Snapshot P50 `-25.3%` / P95 `-27.7%`, managed RAM `-11.55%`, cold P50 `-8.8%` / P95 `-13.4%`, inc P50 `-5.7%` | `RustGraph` 3-crate self-repo (R13 `b9c29b3`) |
+| Readonly Hook `project_skeleton(<=24, <=24)` fast path | `ReadState::load` + `sqlite_master` scan path | Direct `cg_hook_summary` fast path (strict zero-write; unblocks `macos-latest` `2 ms` CI gate) | `-33.2%` Release / `-51.5%` Debug latency (zero threshold relaxation) | Readonly Hook path (`84c5e86`) |
+| Diff-aware `rustgraph_context_pack` vs 3-tool chain | 3-tool chain (diff + impact + context_pack) | Single diff-aware `rustgraph_context_pack` call | `-63.7%` bytes & `-52.4%` P50 latency | Diff-aware MCP workflow (R11 `b2ea9ec`) |
+| `base_files` `public_api_guard`, `git mv` rename & `select_tests` | `0%` controlled fixture recall | `100%` controlled fixture recall (`0` FP) | `0% -> 100%` recall (`0 FP`) | Controlled diff/rename/obligation fixtures (R11 `b2ea9ec`) |
+| Node.js/Python stdlib pruning & Rust workspace precision | Multi-language fixture `calls` resolution `40.74%` | Fixture `calls` `88.24%`; self-repo `54.86%` (`4,082 / 7,441`, `0` valid edges lost) | Fixture total edges `-20.41%`, `calls` `40.74% -> 88.24%` | Multi-language fixture & 3-crate self-repo (R12 `91772e6`) |
+
 ### Added
 
 - **Diff-aware `rustgraph_context_pack` & obligation-aware `rustgraph_select_tests` (R11 `b2ea9ec`)**: Added `changes`, `base_ref`, and `include_diff` to `rustgraph_context_pack` (single call replaces a 3-tool chain; measured `-63.7%` bytes and `-52.4%` P50 latency) and upgraded `rustgraph_select_tests` to combine real diff contracts and cross-language obligations (`0% -> 100%` controlled fixture recall).
@@ -25,6 +36,7 @@ Milestone release covering batches R11–R13 and open-source engineering infrast
 ### Performance
 
 - **Packed CSR inverted indexes, scan elimination & flat rank CSR (R13 `b9c29b3`)**: Replaced all 13 `Csr` inverted indexes with flat contiguous `PackedIndex` arrays, eliminated redundant SQLite scans and per-symbol correlated `cg_pagerank` subqueries in `build_resident_snapshot`, and flattened `store/rank.rs` adjacency lists into a zero-fragmentation CSR layout (400-file `synth_400` snapshot build P50 **`-41.8%`** / P95 **`-42.0%`**, `snapshot.managed_bytes()` **`-15.08%`**, resident `search` P50 `-11.5%` / P95 `-27.3%`; `RustGraph` self-repo snapshot build P50 **`-25.3%`** / P95 **`-27.7%`**, managed memory **`-11.55%`**, cold index P50 **`-8.8%`** / P95 **`-13.4%`**, single-file incremental P50 **`-5.7%`**; Hook RO `0.21–0.23 ms` P50 strict zero-write; `471/471` nextest across 3 consecutive runs with `0` flake).
+- **Readonly Hook `project_skeleton(<=24, <=24)` fast path (`84c5e86`)**: Bypassed `ReadState::load` and `sqlite_master` scans by querying `cg_hook_summary` directly on the readonly Hook path (`-33.2%` Release / `-51.5%` Debug latency, strictly zero-write while preserving cache-miss and `v2` fallback), unblocking the `macos-latest` `2 ms` CI gate with zero threshold relaxation.
 
 ### SQLite Storage & Schema Notes (schema_version = 3)
 
@@ -33,6 +45,18 @@ Milestone release covering batches R11–R13 and open-source engineering infrast
 ## [0.2.0] - 2026-12-31
 
 Milestone release covering batches R4–R10. The `t3-rustgraph` crate keeps version `0.1.0` and `schema_version = 3` for zero-drift host ABI compatibility (extractor version `13`, edge resolver version `10`).
+
+### Measured Improvement vs v0.1.0
+
+| Metric / Dimension | v0.1.0 Baseline | v0.2.0 Measured | Net Improvement | Fixture / Scope |
+|---|---|---|---|---|
+| SQLite `WITHOUT ROWID` clustering & index slimming | Rowid auxiliary tables & unfiltered secondary indexes | 12 `WITHOUT ROWID` `STRICT` tables + partial indexes | DB size `-6.9%` ~ `-8.0%` (mixed fixture `-13.76%`, total edges `-59.21%`), Impact P95 `-20%` | Self-repo & mixed fixture (R5 `d0bebab`, R8 `686db6a`) |
+| Flat CSR string arena & path guard pipeline | `v0.1.0` resident CSR & `SafePathGuard` | Flat `Intern` arena, `u32` index tables & `O(E)` edge scatter | Cold index `-11.0%`, CSR build `-12.2%`, resident RAM `-5.0%`, 5 resident query classes P50 `-7.1%` ~ `-21.1%` | 400-file fixture (R9 `a1aa23a`) |
+| Hot `review_brief` & `context_pack_v3` latency | 2 `git` invocations & repeated serialization trimming | Single `git diff` + zero-allocation `ByteCounter` / `O(1)` prefix-sum | Hot `review_brief` `-54.2%` (`2.19x`), `context_pack_v3` P50 `-20.9%` | Hot diff & context-pack benchmarks (R6 `55ce4fb`, R10 `15f6bbc`) |
+| Compact `format: "markdown"` across 11/12 MCP & CLI tools | JSON-only output on 8 graph tools & `rustgraph_read_evidence` | Compact Markdown across 11/12 MCP & CLI tools | 8 graph tools combined `-57.43%` (`2.35x`), `rustgraph_read_evidence` `-82.0%` bytes | MCP & CLI payload benchmarks (R6 `55ce4fb`, R10 `15f6bbc`) |
+| Four-language cross-file call resolution & FP reduction | Wave 2 44-case recall `54.5%` (`6 FP`); mixed fixture `27.78%` | Wave 2 44-case recall `100.0%` (`0 FP`); mixed fixture `83.78%` | `54.5% -> 100.0%` recall, `6 FP -> 0 FP`, mixed `27.78% -> 83.78%`, self-repo `+644` resolved edges | Rust/TS/JS/Python/Go 44-case, mixed & self-repo (R4 `d239c0f`, R7 `36c9d9c`) |
+| Safe stdlib noise pruning & self-repo calls resolution | Self-repo static `calls` resolution `47.51%` | Self-repo static `calls` resolution `54.67%` (`0` regression on resolved edges) | `47.51% -> 54.67%` (`0` resolved self-repo edges lost) | Rust/Python/Go stdlib pruning & self-repo (R8 `686db6a`) |
+| Sub-ms RO Hook & critical bug fixes | RO open `0.244 ms`; `3` bugs (`FlockGuard` lock leak, WAL header guard, `>2048`-file freshness blind spot) | RO open `0.20–0.22 ms` P50 (`0.22–0.30 ms` P95, `0` writes); `0` bugs | `0.244 ms -> 0.20–0.22 ms` P50, `3 bugs -> 0` | Readonly Hook & core reliability (R6 `55ce4fb`, R7 `36c9d9c`) |
 
 ### Added
 
