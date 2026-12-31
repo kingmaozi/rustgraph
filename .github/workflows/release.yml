@@ -1,0 +1,380 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - 'v[0-9]+.[0-9]+.[0-9]+'
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: 'Existing release tag to build and publish (e.g. v0.2.0)'
+        required: false
+        default: ''
+        type: string
+
+permissions: { contents: read }
+
+jobs:
+  verify:
+    runs-on: ubuntu-latest
+    outputs:
+      tag: ${{ steps.meta.outputs.tag }}
+      sha: ${{ steps.meta.outputs.sha }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.event_name == 'workflow_dispatch' && inputs.tag != '' && format('refs/tags/{0}', inputs.tag) || github.ref }}
+          fetch-depth: 0
+      - name: Validate release tag, CHANGELOG, and ABI version lock
+        id: meta
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          INPUT_TAG: ${{ inputs.tag }}
+          REF_NAME: ${{ github.ref_name }}
+        run: |
+          set -euo pipefail
+          if [ "${EVENT_NAME}" = "workflow_dispatch" ] && [ -n "${INPUT_TAG}" ]; then
+            RELEASE_TAG="${INPUT_TAG}"
+          else
+            RELEASE_TAG="${REF_NAME}"
+          fi
+
+          if ! [[ "${RELEASE_TAG}" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
+            echo "Invalid release tag '${RELEASE_TAG}' (expected vMAJOR.MINOR.PATCH)" >&2
+            exit 1
+          fi
+
+          if ! TAG_SHA="$(git rev-parse -q --verify "refs/tags/${RELEASE_TAG}^{commit}")"; then
+            echo "Tag commit refs/tags/${RELEASE_TAG} does not exist" >&2
+            exit 1
+          fi
+
+          HEAD_SHA="$(git rev-parse HEAD)"
+          if [ "${HEAD_SHA}" != "${TAG_SHA}" ]; then
+            echo "Checked-out HEAD (${HEAD_SHA}) does not match refs/tags/${RELEASE_TAG} (${TAG_SHA})" >&2
+            exit 1
+          fi
+
+          python3 - "${RELEASE_TAG}" <<'PY'
+          import re
+          import sys
+          import tomllib
+          from pathlib import Path
+
+          tag = sys.argv[1]
+          semver = tag[1:]
+
+          cl = Path("CHANGELOG.md").read_text(encoding="utf-8").splitlines()
+          sec_re = re.compile(rf"^## \[{re.escape(semver)}\] - [0-9]{{4}}-[0-9]{{2}}-[0-9]{{2}}$")
+          link_def_re = re.compile(r"^\[[^\]]+\]:\s+https?://")
+          sec_idx = next((i for i, line in enumerate(cl) if sec_re.match(line)), None)
+          if sec_idx is None:
+              raise SystemExit(f"CHANGELOG.md missing section header for {semver}")
+          body = []
+          for line in cl[sec_idx + 1 :]:
+              if line.startswith("## ") or link_def_re.match(line):
+                  break
+              if line.strip():
+                  body.append(line)
+          if not body:
+              raise SystemExit(f"CHANGELOG.md section for {semver} is empty")
+
+          with open("Cargo.toml", "rb") as f:
+              root_cargo = tomllib.load(f)
+          with open("crates/t3-rustgraph/Cargo.toml", "rb") as f:
+              crate_cargo = tomllib.load(f)
+
+          raw_ver = crate_cargo.get("package", {}).get("version")
+          if isinstance(raw_ver, dict) and raw_ver.get("workspace") is True:
+              resolved = root_cargo.get("workspace", {}).get("package", {}).get("version")
+          elif isinstance(raw_ver, str):
+              resolved = raw_ver
+          else:
+              resolved = None
+
+          if resolved != "0.1.0":
+              raise SystemExit(f"crates/t3-rustgraph version must remain 0.1.0, got {resolved!r}")
+          print(f"Verified tag={tag}, CHANGELOG=[{semver}], t3-rustgraph={resolved}")
+          PY
+
+          echo "tag=${RELEASE_TAG}" >> "${GITHUB_OUTPUT}"
+          echo "sha=${TAG_SHA}" >> "${GITHUB_OUTPUT}"
+      - uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: "1.100.1"
+          components: "rustfmt, clippy"
+      - uses: Swatinem/rust-cache@v2
+      - name: Format check
+        run: cargo fmt --all -- --check
+      - name: Clippy
+        run: cargo clippy --workspace --all-targets -- -D warnings
+      - name: Test
+        run: cargo test --workspace
+      - uses: EmbarkStudios/cargo-deny-action@v2
+
+  build:
+    needs: verify
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: ubuntu-latest
+            target: x86_64-unknown-linux-gnu
+          - os: macos-latest
+            target: aarch64-apple-darwin
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ needs.verify.outputs.sha }}
+      - uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: "1.100.1"
+      - uses: Swatinem/rust-cache@v2
+      - name: Build release binary
+        run: cargo build --release -p rustgraph-mcp
+      - name: Smoke test (version and MCP handshake)
+        run: |
+          ./target/release/rustgraph --version
+          python3 - <<'PY'
+          import json
+          import os
+          import select
+          import shutil
+          import subprocess
+          import sys
+          import tempfile
+          import time
+          from pathlib import Path
+
+          def require(cond, msg):
+              if not cond:
+                  print(f"MCP smoke FAIL: {msg}", file=sys.stderr)
+                  sys.exit(1)
+
+          binary = str(Path("./target/release/rustgraph").resolve())
+          version_out = subprocess.run(
+              [binary, "--version"], check=True, capture_output=True, text=True, timeout=15
+          ).stdout.strip()
+          require(bool(version_out), "empty --version output")
+          expected_version = version_out.split()[-1]
+          expected_tools = [
+              "rustgraph_status",
+              "rustgraph_skeleton",
+              "rustgraph_search",
+              "rustgraph_callers",
+              "rustgraph_callees",
+              "rustgraph_impact",
+              "rustgraph_blast_siblings",
+              "rustgraph_context_pack",
+              "rustgraph_read_evidence",
+              "rustgraph_review_brief",
+              "rustgraph_cochange_peers",
+              "rustgraph_select_tests",
+          ]
+          tmp = tempfile.mkdtemp(prefix="rustgraph-release-smoke-")
+          proc = None
+          try:
+              proc = subprocess.Popen(
+                  [binary, "--data-dir", tmp, "mcp", "--root", tmp],
+                  stdin=subprocess.PIPE,
+                  stdout=subprocess.PIPE,
+                  text=True,
+              )
+
+              def send(obj):
+                  proc.stdin.write(json.dumps(obj) + "\n")
+                  proc.stdin.flush()
+
+              pending = bytearray()
+
+              def recv():
+                  deadline = time.monotonic() + 15
+                  while b"\n" not in pending:
+                      remaining = max(0, deadline - time.monotonic())
+                      if not remaining or not select.select([proc.stdout], [], [], remaining)[0]:
+                          raise subprocess.TimeoutExpired(proc.args, 15)
+                      chunk = os.read(proc.stdout.fileno(), 65536)
+                      require(bool(chunk), "server closed stdout unexpectedly")
+                      pending.extend(chunk)
+                  line, _, rest = pending.partition(b"\n")
+                  pending[:] = rest
+                  return json.loads(line)
+
+              send({
+                  "jsonrpc": "2.0",
+                  "id": 1,
+                  "method": "initialize",
+                  "params": {"protocolVersion": "2024-11-05"},
+              })
+              init = recv()
+              info = init["result"]["serverInfo"]
+              require(info["name"] == "rustgraph", f"unexpected serverInfo.name: {info}")
+              require(info["version"] == expected_version, f"version mismatch: {info} vs {expected_version}")
+              send({"jsonrpc": "2.0", "method": "notifications/initialized"})
+              send({"jsonrpc": "2.0", "id": 2, "method": "tools/list", "params": {}})
+              tools = recv()
+              names = sorted(tool["name"] for tool in tools["result"]["tools"])
+              require(names == sorted(expected_tools), f"MCP tools mismatch: {names}")
+              print("MCP smoke OK:", info["name"], info["version"], len(names), "tools")
+          finally:
+              cleanup_err = None
+              if proc is not None:
+                  try:
+                      if proc.stdin and not proc.stdin.closed:
+                          proc.stdin.close()
+                      try:
+                          proc.wait(timeout=5)
+                      except subprocess.TimeoutExpired:
+                          proc.terminate()
+                          try:
+                              proc.wait(timeout=5)
+                          except subprocess.TimeoutExpired:
+                              proc.kill()
+                              proc.wait(timeout=5)
+                  except (OSError, subprocess.TimeoutExpired) as exc:
+                      cleanup_err = RuntimeError("MCP process cleanup failed")
+                      cleanup_err.__cause__ = exc
+              shutil.rmtree(tmp, ignore_errors=True)
+              if cleanup_err is not None:
+                  raise cleanup_err
+          PY
+      - name: Package release archive and SHA256
+        env:
+          RELEASE_TAG: ${{ needs.verify.outputs.tag }}
+          TARGET: ${{ matrix.target }}
+        run: |
+          set -euo pipefail
+          mkdir -p dist
+          stage="$(mktemp -d)"
+          trap 'rm -rf "${stage}"' EXIT
+
+          cp ./target/release/rustgraph "${stage}/rustgraph"
+          chmod 755 "${stage}/rustgraph"
+          cp LICENSE "${stage}/LICENSE"
+          cp README.md "${stage}/README.md"
+
+          archive="rustgraph-${RELEASE_TAG}-${TARGET}.tar.gz"
+          tar -C "${stage}" -czf "dist/${archive}" rustgraph LICENSE README.md
+
+          (
+            cd dist
+            if command -v sha256sum >/dev/null 2>&1; then
+              sha256sum "${archive}" > "${archive}.sha256"
+            else
+              shasum -a 256 "${archive}" > "${archive}.sha256"
+            fi
+          )
+      - uses: actions/upload-artifact@v4
+        with:
+          name: rustgraph-${{ matrix.target }}
+          path: |
+            dist/rustgraph-*.tar.gz
+            dist/rustgraph-*.tar.gz.sha256
+          if-no-files-found: error
+
+  publish:
+    needs: [verify, build]
+    runs-on: ubuntu-latest
+    permissions: { contents: write }
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ needs.verify.outputs.sha }}
+      - uses: actions/download-artifact@v4
+        with:
+          path: dist
+          merge-multiple: true
+      - name: Verify archives and generate SHA256SUMS.txt
+        env:
+          RELEASE_TAG: ${{ needs.verify.outputs.tag }}
+        run: |
+          set -euo pipefail
+          linux_archive="rustgraph-${RELEASE_TAG}-x86_64-unknown-linux-gnu.tar.gz"
+          macos_archive="rustgraph-${RELEASE_TAG}-aarch64-apple-darwin.tar.gz"
+
+          for archive in "${linux_archive}" "${macos_archive}"; do
+            if [ ! -f "dist/${archive}" ] || [ ! -f "dist/${archive}.sha256" ]; then
+              echo "Missing expected artifact: dist/${archive} or dist/${archive}.sha256" >&2
+              exit 1
+            fi
+          done
+
+          (
+            cd dist
+            sha256sum -c "${linux_archive}.sha256"
+            sha256sum -c "${macos_archive}.sha256"
+            LC_ALL=C sort "${linux_archive}.sha256" "${macos_archive}.sha256" > SHA256SUMS.txt
+            sha256sum -c SHA256SUMS.txt
+          )
+      - name: Extract release notes from CHANGELOG.md
+        env:
+          RELEASE_TAG: ${{ needs.verify.outputs.tag }}
+        run: |
+          set -euo pipefail
+          python3 - "${RELEASE_TAG}" <<'PY'
+          import re
+          import sys
+          from pathlib import Path
+
+          tag = sys.argv[1]
+          semver = tag[1:]
+          lines = Path("CHANGELOG.md").read_text(encoding="utf-8").splitlines()
+          sec_re = re.compile(rf"^## \[{re.escape(semver)}\] - [0-9]{{4}}-[0-9]{{2}}-[0-9]{{2}}$")
+          link_def_re = re.compile(r"^\[[^\]]+\]:\s+https?://")
+          sec_idx = next((i for i, line in enumerate(lines) if sec_re.match(line)), None)
+          if sec_idx is None:
+              raise SystemExit(f"CHANGELOG.md missing section header for {semver}")
+
+          body_lines = []
+          for line in lines[sec_idx + 1 :]:
+              if line.startswith("## ") or link_def_re.match(line):
+                  break
+              body_lines.append(line)
+
+          body = "\n".join(body_lines).strip()
+          if not body:
+              raise SystemExit(f"CHANGELOG.md section for {semver} is empty")
+
+          Path("dist/RELEASE_NOTES.md").write_text(body + "\n", encoding="utf-8")
+          print(f"Extracted {len(body.encode('utf-8'))} bytes into dist/RELEASE_NOTES.md")
+          PY
+      - name: Publish GitHub Release (idempotent)
+        env:
+          RELEASE_TAG: ${{ needs.verify.outputs.tag }}
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          linux_tar="dist/rustgraph-${RELEASE_TAG}-x86_64-unknown-linux-gnu.tar.gz"
+          linux_sha="${linux_tar}.sha256"
+          macos_tar="dist/rustgraph-${RELEASE_TAG}-aarch64-apple-darwin.tar.gz"
+          macos_sha="${macos_tar}.sha256"
+          sums="dist/SHA256SUMS.txt"
+
+          if gh release view "${RELEASE_TAG}" --json body -q '.body // ""' > dist/existing_body.txt 2>dist/view_err.txt; then
+            gh release upload "${RELEASE_TAG}" \
+              "${linux_tar}" \
+              "${linux_sha}" \
+              "${macos_tar}" \
+              "${macos_sha}" \
+              "${sums}" \
+              --clobber
+            if [ -z "$(tr -d '[:space:]' < dist/existing_body.txt)" ]; then
+              gh release edit "${RELEASE_TAG}" \
+                --title "RustGraph ${RELEASE_TAG}" \
+                --notes-file dist/RELEASE_NOTES.md
+            fi
+          elif grep -qi "release not found" dist/view_err.txt; then
+            gh release create "${RELEASE_TAG}" \
+              "${linux_tar}" \
+              "${linux_sha}" \
+              "${macos_tar}" \
+              "${macos_sha}" \
+              "${sums}" \
+              --title "RustGraph ${RELEASE_TAG}" \
+              --notes-file dist/RELEASE_NOTES.md \
+              --verify-tag
+          else
+            cat dist/view_err.txt >&2
+            exit 1
+          fi

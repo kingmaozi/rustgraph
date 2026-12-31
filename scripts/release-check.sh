@@ -1,0 +1,1157 @@
+#!/usr/bin/env bash
+# RustGraph strict 9-gate local release verification script (G1-G8; G9 runs in GitHub Actions).
+# Fail-closed exit codes:
+#   0 = all required gates pass
+#   1 = gate failure / illegal parameters / blocked
+#   2 = DEGRADED (missing required tool; must never allow release)
+set -Eeuo pipefail
+
+DEGRADED_EXIT=0
+on_err() {
+    local rc=$?
+    local line="${1:-unknown}"
+    if [ "${DEGRADED_EXIT:-0}" -eq 1 ]; then
+        exit 2
+    fi
+    echo "[release-check] FAIL: command failed at line ${line} (raw exit=${rc}; normalized to 1)" >&2
+    exit 1
+}
+trap 'on_err "$LINENO"' ERR
+
+REPO_ROOT="$(cd "$(dirname "$0")/.." && pwd)"
+cd "$REPO_ROOT"
+
+usage() {
+    cat <<'USAGE'
+Usage: ./scripts/release-check.sh --version vX.Y.Z [OPTIONS]
+
+Required:
+  --version vX.Y.Z        Target release tag (strict format: vMAJOR.MINOR.PATCH)
+  --version=vX.Y.Z        Equivalent form
+
+Options:
+  --verify-existing-tag   Allow verifying an existing local tag (self-test only)
+  --allow-dirty           Allow uncommitted working-tree changes (pre-commit self-test only)
+  --skip-soak             Run only round 1/3 of cargo test --workspace (self-test only)
+  --check-ci              Enable G8 remote GitHub Actions ci.yml green verification (requires gh)
+  -h, --help              Show this help message and exit 0
+
+Exit codes:
+  0  All gates passed
+  1  Gate failure, invalid arguments, or blocked condition
+  2  DEGRADED: required tool missing (never release)
+USAGE
+}
+
+VERSION=""
+VERIFY_EXISTING_TAG=0
+ALLOW_DIRTY=0
+SKIP_SOAK=0
+CHECK_CI=0
+
+while [ "$#" -gt 0 ]; do
+    case "$1" in
+        --version)
+            if [ "$#" -lt 2 ]; then
+                echo "[release-check] ERROR: --version requires a value (e.g. v0.3.0)" >&2
+                exit 1
+            fi
+            VERSION="$2"
+            shift 2
+            ;;
+        --version=*)
+            VERSION="${1#--version=}"
+            shift
+            ;;
+        --verify-existing-tag)
+            VERIFY_EXISTING_TAG=1
+            shift
+            ;;
+        --allow-dirty)
+            ALLOW_DIRTY=1
+            shift
+            ;;
+        --skip-soak)
+            SKIP_SOAK=1
+            shift
+            ;;
+        --check-ci)
+            CHECK_CI=1
+            shift
+            ;;
+        -h|--help)
+            usage
+            exit 0
+            ;;
+        *)
+            echo "[release-check] ERROR: unknown argument: $1" >&2
+            usage >&2
+            exit 1
+            ;;
+    esac
+done
+
+if [ -z "$VERSION" ]; then
+    echo "[release-check] ERROR: --version is required (format: vX.Y.Z)" >&2
+    usage >&2
+    exit 1
+fi
+
+if ! [[ "$VERSION" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
+    echo "[release-check] ERROR: invalid --version '$VERSION' (expected strict ^v[0-9]+\\.[0-9]+\\.[0-9]+$)" >&2
+    exit 1
+fi
+
+SEMVER="${VERSION#v}"
+
+# --- Required tool preflight (missing tool => exit 2 DEGRADED) ---
+missing_tool=0
+for tool in git python3 cargo; do
+    if ! command -v "$tool" >/dev/null 2>&1; then
+        echo "[release-check] DEGRADED: required tool not found in PATH: $tool" >&2
+        missing_tool=1
+    fi
+done
+if command -v python3 >/dev/null 2>&1; then
+    if ! python3 -c "import tomllib" >/dev/null 2>&1; then
+        echo "[release-check] DEGRADED: python3 tomllib module unavailable (Python 3.11+ required)" >&2
+        missing_tool=1
+    fi
+fi
+if [ "$CHECK_CI" -eq 1 ]; then
+    if ! command -v gh >/dev/null 2>&1; then
+        echo "[release-check] DEGRADED: --check-ci requires 'gh' CLI in PATH" >&2
+        missing_tool=1
+    fi
+fi
+if [ "$missing_tool" -ne 0 ]; then
+    DEGRADED_EXIT=1
+    exit 2
+fi
+
+echo "[release-check] Starting release verification for ${VERSION} (semver=${SEMVER})"
+
+# ==============================================================================
+# G1: Repo hygiene, version/ABI lock, tag uniqueness, commit identity, crates diff
+# ==============================================================================
+echo "[release-check] G1 repo & version lock: starting"
+
+if ! git rev-parse --is-inside-work-tree >/dev/null 2>&1; then
+    echo "[release-check] G1 FAIL: not inside a git work tree" >&2
+    exit 1
+fi
+
+if [ "$ALLOW_DIRTY" -eq 0 ]; then
+    dirty_status="$(git status --porcelain)"
+    if [ -n "$dirty_status" ]; then
+        echo "[release-check] G1 FAIL: working tree is dirty (commit/stash or pass --allow-dirty for self-test):" >&2
+        printf '%s\n' "$dirty_status" >&2
+        exit 1
+    fi
+else
+    echo "[release-check] G1 NOTE: --allow-dirty enabled (pre-commit self-test only; do not use for formal release)"
+fi
+
+python3 - "$REPO_ROOT" <<'PY'
+import sys
+import tomllib
+from pathlib import Path
+
+root = Path(sys.argv[1])
+root_cargo_path = root / "Cargo.toml"
+crate_cargo_path = root / "crates" / "t3-rustgraph" / "Cargo.toml"
+toolchain_path = root / "rust-toolchain.toml"
+
+for p in (root_cargo_path, crate_cargo_path, toolchain_path):
+    if not p.is_file():
+        print(f"[release-check] G1 FAIL: missing required file: {p.relative_to(root)}", file=sys.stderr)
+        sys.exit(1)
+
+with root_cargo_path.open("rb") as f:
+    root_cargo = tomllib.load(f)
+with crate_cargo_path.open("rb") as f:
+    crate_cargo = tomllib.load(f)
+with toolchain_path.open("rb") as f:
+    toolchain = tomllib.load(f)
+
+pkg = crate_cargo.get("package", {})
+if pkg.get("name") != "t3-rustgraph":
+    print(f"[release-check] G1 FAIL: crates/t3-rustgraph/Cargo.toml package.name={pkg.get('name')!r}, expected 't3-rustgraph'", file=sys.stderr)
+    sys.exit(1)
+
+raw_ver = pkg.get("version")
+if isinstance(raw_ver, dict) and raw_ver.get("workspace") is True:
+    resolved_ver = root_cargo.get("workspace", {}).get("package", {}).get("version")
+elif isinstance(raw_ver, str):
+    resolved_ver = raw_ver
+else:
+    resolved_ver = None
+
+if resolved_ver != "0.1.0":
+    print(f"[release-check] G1 FAIL: crates/t3-rustgraph resolved version={resolved_ver!r}, expected '0.1.0'", file=sys.stderr)
+    sys.exit(1)
+
+ws_dep = root_cargo.get("workspace", {}).get("dependencies", {}).get("t3-rustgraph")
+if not isinstance(ws_dep, dict):
+    print(f"[release-check] G1 FAIL: root Cargo.toml [workspace.dependencies].t3-rustgraph must be table/dict form, got {type(ws_dep).__name__}", file=sys.stderr)
+    sys.exit(1)
+
+if ws_dep.get("version") != "0.1.0" or ws_dep.get("path") != "crates/t3-rustgraph":
+    print(
+        f"[release-check] G1 FAIL: root Cargo.toml [workspace.dependencies].t3-rustgraph={ws_dep!r}, "
+        "expected version='0.1.0' and path='crates/t3-rustgraph'",
+        file=sys.stderr,
+    )
+    sys.exit(1)
+
+channel = toolchain.get("toolchain", {}).get("channel")
+if channel != "1.100.1":
+    print(f"[release-check] G1 FAIL: rust-toolchain.toml channel={channel!r}, expected '1.100.1'", file=sys.stderr)
+    sys.exit(1)
+
+print("[release-check] G1 lock verified: t3-rustgraph=0.1.0 (path=crates/t3-rustgraph), toolchain=1.100.1")
+PY
+
+if [ "$VERIFY_EXISTING_TAG" -eq 1 ]; then
+    if ! git rev-parse -q --verify "refs/tags/${VERSION}^{commit}" >/dev/null 2>&1; then
+        echo "[release-check] G1 FAIL: --verify-existing-tag specified, but local tag refs/tags/${VERSION} does not exist" >&2
+        exit 1
+    fi
+    echo "[release-check] G1 tag verified (existing local tag): ${VERSION}"
+else
+    if git rev-parse -q --verify "refs/tags/${VERSION}" >/dev/null 2>&1; then
+        echo "[release-check] G1 FAIL: tag ${VERSION} already exists locally (use --verify-existing-tag only for self-test)" >&2
+        exit 1
+    fi
+    if ! git remote get-url origin >/dev/null 2>&1; then
+        echo "[release-check] G1 FAIL: git remote 'origin' is not configured; cannot verify remote tag uniqueness" >&2
+        exit 1
+    fi
+    if ! remote_tags="$(git ls-remote --tags origin "refs/tags/${VERSION}")"; then
+        echo "[release-check] G1 FAIL: git ls-remote --tags origin failed (fail-closed)" >&2
+        exit 1
+    fi
+    if [ -n "$remote_tags" ]; then
+        echo "[release-check] G1 FAIL: tag ${VERSION} already exists on origin:" >&2
+        printf '%s\n' "$remote_tags" >&2
+        exit 1
+    fi
+    echo "[release-check] G1 tag uniqueness verified: ${VERSION} is unused"
+fi
+
+PREV_TAG="$(python3 - "$VERSION" <<'PY'
+import re
+import subprocess
+import sys
+
+target = sys.argv[1]
+m_target = re.fullmatch(r"v(\d+)\.(\d+)\.(\d+)", target)
+if not m_target:
+    sys.exit(1)
+target_tuple = tuple(int(x) for x in m_target.groups())
+
+out = subprocess.run(
+    ["git", "tag", "--merged", "HEAD"],
+    check=True,
+    capture_output=True,
+    text=True,
+).stdout
+
+candidates = []
+for line in out.splitlines():
+    t = line.strip()
+    m = re.fullmatch(r"v(\d+)\.(\d+)\.(\d+)", t)
+    if not m:
+        continue
+    ver = tuple(int(x) for x in m.groups())
+    if ver < target_tuple:
+        candidates.append((ver, t))
+
+if candidates:
+    candidates.sort()
+    print(candidates[-1][1])
+PY
+)"
+
+if [ -n "$PREV_TAG" ]; then
+    COMMIT_RANGE="${PREV_TAG}..HEAD"
+    echo "[release-check] G1 resolved previous tag: ${PREV_TAG} (range: ${COMMIT_RANGE})"
+else
+    COMMIT_RANGE="HEAD"
+    echo "[release-check] G1 no prior ancestor tag < ${VERSION}; falling back to HEAD"
+fi
+
+commit_count="$(git rev-list --count "$COMMIT_RANGE")"
+if [ "$commit_count" -lt 1 ]; then
+    echo "[release-check] G1 FAIL: commit range '${COMMIT_RANGE}' has 0 commits" >&2
+    exit 1
+fi
+
+python3 - "$COMMIT_RANGE" <<'PY'
+import subprocess
+import sys
+
+commit_range = sys.argv[1]
+expected_ident = "kingmaozi <" + "kingmaozi" + "@" + "users.noreply.github.com>"
+
+out = subprocess.run(
+    ["git", "log", "--format=%H\x1f%an <%ae>\x1f%cn <%ce>", commit_range],
+    check=True,
+    capture_output=True,
+    text=True,
+).stdout
+
+bad = []
+count = 0
+for line in out.splitlines():
+    if not line.strip():
+        continue
+    count += 1
+    sha, author, committer = line.split("\x1f", 2)
+    if author != expected_ident or committer != expected_ident:
+        bad.append((sha[:12], author, committer))
+
+if count < 1:
+    print(f"[release-check] G1 FAIL: no commits inspected in {commit_range}", file=sys.stderr)
+    sys.exit(1)
+
+if bad:
+    print(f"[release-check] G1 FAIL: unexpected commit identity in {commit_range} (expected {expected_ident}):", file=sys.stderr)
+    for sha, author, committer in bad:
+        print(f"  {sha}: author={author!r}, committer={committer!r}", file=sys.stderr)
+    sys.exit(1)
+
+print(f"[release-check] G1 commit identity verified ({count} commits)")
+PY
+
+if ! python3 - "$PREV_TAG" "$COMMIT_RANGE" <<'PY'
+import os
+import subprocess
+import sys
+from pathlib import Path
+
+prev_tag = sys.argv[1]
+commit_range = sys.argv[2]
+
+code_exts = {
+    ".rs", ".toml", ".sql",
+    ".c", ".h", ".cc", ".cpp", ".hpp",
+    ".ts", ".tsx", ".js", ".jsx", ".mjs", ".cjs",
+    ".py", ".go", ".sh", ".ps1", ".swift",
+    ".java", ".kt", ".m", ".mm", ".zig",
+}
+
+if prev_tag:
+    cmd = ["git", "diff", "--name-only", "-z", f"{prev_tag}..HEAD", "--", "crates/"]
+else:
+    cmd = ["git", "ls-tree", "-r", "--name-only", "-z", "HEAD", "--", "crates/"]
+
+raw_out = subprocess.run(cmd, check=True, capture_output=True).stdout
+files = [os.fsdecode(entry) for entry in raw_out.split(b"\x00") if entry]
+code_files = [f for f in files if Path(f).suffix.lower() in code_exts]
+
+if not code_files:
+    print(f"[release-check] G1 FAIL: no source/manifest code changes under crates/ in {commit_range}", file=sys.stderr)
+    sys.exit(1)
+
+print(f"[release-check] G1 crates/ code/manifest changes verified ({len(code_files)} file(s))")
+PY
+then
+    exit 1
+fi
+echo "[release-check] G1 PASS"
+
+# ==============================================================================
+# G2: Privacy & secret scan (fail-closed, zero self-collision)
+# ==============================================================================
+echo "[release-check] G2 privacy scan: starting"
+
+python3 - "$REPO_ROOT" "$PREV_TAG" "$ALLOW_DIRTY" <<'PY'
+import os
+import re
+import subprocess
+import sys
+from pathlib import Path
+
+root = Path(sys.argv[1])
+prev_tag = sys.argv[2]
+allow_dirty = sys.argv[3] == "1"
+
+# Construct patterns dynamically to avoid self-hits when scanning scripts/.
+personal_domains = [
+    "gm" + "ail.com",
+    "q" + "q.com",
+    "16" + "3.com",
+    "12" + "6.com",
+    "out" + "look.com",
+    "hot" + "mail.com",
+    "ic" + "loud.com",
+    "yah" + "oo.com",
+    "proton" + "mail.com",
+    "pro" + "ton.me",
+    "fox" + "mail.com",
+    "si" + "na.com",
+    "so" + "hu.com",
+    "li" + "ve.com",
+    "m" + "e.com",
+]
+personal_domain_alt = "|".join(re.escape(d) for d in personal_domains)
+
+generic_rules = [
+    ("macos_home_path", re.compile("\x2f" + "Us" + "ers" + "\x2f[A-Za-z0-9._-]+\x2f")),
+    ("linux_home_path", re.compile("\x2f" + "ho" + "me" + "\x2f[A-Za-z0-9._-]+\x2f")),
+    ("windows_home_path", re.compile(r"[A-Za-z]:\x5c" + "Us" + "ers" + r"\x5c[A-Za-z0-9._-]+\x5c")),
+    ("github_token", re.compile(r"\b" + "gh" + r"[pousr]_[A-Za-z0-9]{20,}\b")),
+    ("github_pat", re.compile("github_" + "pat_[A-Za-z0-9_]{20,}")),
+    ("api_sk_token", re.compile(r"\b" + "sk" + r"-[A-Za-z0-9_-]{20,}\b")),
+    ("aws_access_key", re.compile(r"\b" + "AK" + "IA" + r"[0-9A-Z]{16}\b")),
+    ("slack_token", re.compile(r"\b" + "xo" + r"x[baprs]-[A-Za-z0-9-]{10,}\b")),
+    ("pem_private_key", re.compile("-----BEGIN " + r"(?:[A-Z0-9 ]+ )?" + "PRIVATE" + " KEY-----")),
+    ("personal_email", re.compile(r"[A-Za-z0-9._%+-]+@(?:" + personal_domain_alt + r")\b", re.IGNORECASE)),
+]
+
+email_re = re.compile(r"[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}")
+allowed_exact_emails = {
+    ("kingmaozi" + "@" + "users.noreply.github.com").lower(),
+}
+allowed_email_domains = (
+    "example.com",
+    "example.org",
+    "example.net",
+    "example.invalid",
+    "localhost",
+)
+
+
+def is_whitelisted_email(addr: str) -> bool:
+    low = addr.lower()
+    if low in allowed_exact_emails:
+        return True
+    _, _, domain = low.partition("@")
+    for allowed in allowed_email_domains:
+        if domain == allowed or domain.endswith("." + allowed):
+            return True
+    return False
+
+
+hits = []
+
+
+def scan_lines(label: str, lines: list[tuple[int, str]], check_emails: bool = True) -> None:
+    for lineno, line in lines:
+        for rule_name, rx in generic_rules:
+            if rx.search(line):
+                hits.append((label, lineno, rule_name))
+        if check_emails:
+            for m in email_re.finditer(line):
+                if not is_whitelisted_email(m.group(0)):
+                    hits.append((label, lineno, "non_whitelisted_email"))
+
+
+def extract_diff_added_lines(prefix: str, diff_text: str) -> list[tuple[str, int, str]]:
+    out = []
+    cur_file = "<diff>"
+    lineno = 0
+    in_hunk = False
+    for raw in diff_text.splitlines():
+        if raw.startswith("diff --git "):
+            in_hunk = False
+            continue
+        if not in_hunk:
+            if raw.startswith("--- "):
+                continue
+            if raw.startswith("+++ "):
+                cur_file = raw[6:] if raw.startswith("+++ b/") else raw[4:]
+                continue
+            if raw.startswith("@@ "):
+                in_hunk = True
+                m = re.search(r"\+(\d+)", raw)
+                lineno = int(m.group(1)) if m else 1
+                continue
+            continue
+        if raw.startswith("@@ "):
+            m = re.search(r"\+(\d+)", raw)
+            lineno = int(m.group(1)) if m else 1
+            continue
+        if raw.startswith("+"):
+            out.append((f"{prefix}:{cur_file}", lineno, raw[1:]))
+            lineno += 1
+        elif raw.startswith("-") or raw.startswith("\\"):
+            continue
+        else:
+            lineno += 1
+    return out
+
+
+def scan_diff_added(prefix: str, diff_text: str) -> None:
+    for label, lineno, body in extract_diff_added_lines(prefix, diff_text):
+        scan_lines(label, [(lineno, body)], check_emails=True)
+
+
+# 1. Full text of doc files
+doc_files = [root / "CHANGELOG.md", root / "docs" / "RELEASE_POLICY.md"]
+doc_files.extend(sorted(root.glob("README*.md")))
+seen_docs = set()
+for p in doc_files:
+    if p.is_file() and p not in seen_docs:
+        seen_docs.add(p)
+        text = p.read_text(encoding="utf-8", errors="replace")
+        scan_lines(str(p.relative_to(root)), list(enumerate(text.splitlines(), 1)), check_emails=True)
+
+# 2. Added lines in <prev_tag>..HEAD diff (or empty_tree..HEAD when no prev_tag)
+if prev_tag:
+    diff_cmd = ["git", "-c", "core.quotepath=false", "diff", "--no-color", "-U0", f"{prev_tag}..HEAD"]
+    diff_label = f"diff({prev_tag}..HEAD)"
+else:
+    empty_tree = subprocess.run(
+        ["git", "hash-object", "-t", "tree", "/dev/null"],
+        check=True,
+        capture_output=True,
+        text=True,
+    ).stdout.strip()
+    diff_cmd = ["git", "-c", "core.quotepath=false", "diff", "--no-color", "-U0", f"{empty_tree}..HEAD"]
+    diff_label = "diff(EMPTY_TREE..HEAD)"
+diff_out = subprocess.run(diff_cmd, check=True, capture_output=True, text=True).stdout
+scan_diff_added(diff_label, diff_out)
+
+# 3. If --allow-dirty, scan working-tree diff + all untracked non-binary text files
+if allow_dirty:
+    wt_diff = subprocess.run(
+        ["git", "-c", "core.quotepath=false", "diff", "--no-color", "-U0", "HEAD"],
+        check=True,
+        capture_output=True,
+        text=True,
+    ).stdout
+    if wt_diff:
+        scan_diff_added("working-tree-diff", wt_diff)
+
+    untracked = subprocess.run(
+        ["git", "ls-files", "-z", "--others", "--exclude-standard"],
+        check=True,
+        capture_output=True,
+    ).stdout
+    for raw_rel in untracked.split(b"\x00"):
+        if not raw_rel:
+            continue
+        rel = os.fsdecode(raw_rel)
+        p = root / rel
+        if p.is_symlink():
+            continue
+        if p.is_file():
+            raw_bytes = p.read_bytes()
+            if b"\x00" in raw_bytes:
+                continue
+            text = raw_bytes.decode("utf-8", errors="replace")
+            scan_lines(f"untracked:{rel}", list(enumerate(text.splitlines(), 1)), check_emails=True)
+
+if hits:
+    print(f"[release-check] G2 FAIL: {len(hits)} privacy/secret pattern hit(s) detected:", file=sys.stderr)
+    for label, lineno, rule_name in hits[:50]:
+        print(f"  {label}:{lineno} [{rule_name}]", file=sys.stderr)
+    sys.exit(1)
+
+print("[release-check] G2 PASS (0 privacy/secret hits)")
+PY
+
+# ==============================================================================
+# G3: CHANGELOG & 5-language README symmetry + relative link integrity
+# ==============================================================================
+echo "[release-check] G3 CHANGELOG & 5-language README symmetry: starting"
+
+python3 - "$REPO_ROOT" "$VERSION" "$SEMVER" <<'PY'
+import re
+import sys
+from pathlib import Path
+
+root = Path(sys.argv[1])
+version = sys.argv[2]
+semver = sys.argv[3]
+
+errors = []
+
+# --- CHANGELOG.md checks ---
+changelog_path = root / "CHANGELOG.md"
+if not changelog_path.is_file():
+    print("[release-check] G3 FAIL: CHANGELOG.md not found", file=sys.stderr)
+    sys.exit(1)
+
+cl_lines = changelog_path.read_text(encoding="utf-8").splitlines()
+sec_re = re.compile(rf"^## \[{re.escape(semver)}\] - [0-9]{{4}}-[0-9]{{2}}-[0-9]{{2}}$")
+sec_idx = None
+for idx, line in enumerate(cl_lines):
+    if sec_re.match(line):
+        sec_idx = idx
+        break
+
+if sec_idx is None:
+    errors.append(f"CHANGELOG.md missing section header '## [{semver}] - YYYY-MM-DD'")
+else:
+    link_def_re = re.compile(r"^\[[^\]]+\]:\s+https?://")
+    body_lines = []
+    for line in cl_lines[sec_idx + 1 :]:
+        if line.startswith("## ") or link_def_re.match(line):
+            break
+        if line.strip():
+            body_lines.append(line)
+    if not body_lines:
+        errors.append(f"CHANGELOG.md section '## [{semver}]' has an empty body")
+
+compare_re = re.compile(
+    rf"^\[{re.escape(semver)}\]: https://github\.com/kingmaozi/rustgraph/compare/.+\.\.\.{re.escape(version)}$"
+)
+tag_010_re = re.compile(
+    r"^\[0\.1\.0\]: https://github\.com/kingmaozi/rustgraph/releases/tag/v0\.1\.0$"
+)
+unreleased_re = re.compile(
+    rf"^\[Unreleased\]: https://github\.com/kingmaozi/rustgraph/compare/{re.escape(version)}\.\.\.HEAD$"
+)
+
+has_ver_ref = any(
+    compare_re.match(line) or (semver == "0.1.0" and tag_010_re.match(line))
+    for line in cl_lines
+)
+if not has_ver_ref:
+    errors.append(f"CHANGELOG.md missing reference link for [{semver}] -> ...{version}")
+
+if not any(unreleased_re.match(line) for line in cl_lines):
+    errors.append(f"CHANGELOG.md missing '[Unreleased]: https://github.com/kingmaozi/rustgraph/compare/{version}...HEAD'")
+
+# --- 5-language README checks ---
+readmes = [
+    "README.md",
+    "README.zh-CN.md",
+    "README.ja.md",
+    "README.ko.md",
+    "README.es.md",
+]
+
+heading_re = re.compile(r"^(#{1,6})\s+")
+inline_code_re = re.compile(r"(`+)([^`]*?)\1")
+link_dest_re = re.compile(r"\]\(([^)\n]+)\)")
+
+
+def parse_readme(path: Path):
+    text = path.read_text(encoding="utf-8")
+    lines = text.splitlines()
+    in_fence = False
+    headings = []
+    tables = []
+    cur_table_rows = 0
+    cur_table_cols = 0
+    rel_links = []
+
+    for lineno, line in enumerate(lines, 1):
+        stripped = line.lstrip()
+        if stripped.startswith("```"):
+            if cur_table_rows > 0:
+                tables.append((cur_table_rows, cur_table_cols))
+                cur_table_rows = 0
+                cur_table_cols = 0
+            in_fence = not in_fence
+            continue
+        if in_fence:
+            continue
+
+        if stripped.startswith("|"):
+            if cur_table_rows == 0:
+                parts = stripped.split("|")
+                if parts and parts[0].strip() == "":
+                    parts = parts[1:]
+                if parts and parts[-1].strip() == "":
+                    parts = parts[:-1]
+                cur_table_cols = len(parts)
+            cur_table_rows += 1
+        else:
+            if cur_table_rows > 0:
+                tables.append((cur_table_rows, cur_table_cols))
+                cur_table_rows = 0
+                cur_table_cols = 0
+
+        hm = heading_re.match(line)
+        if hm:
+            headings.append(len(hm.group(1)))
+
+        cleaned = inline_code_re.sub("", line)
+        for lm in link_dest_re.finditer(cleaned):
+            raw_dest = lm.group(1).strip()
+            if not raw_dest:
+                continue
+            if raw_dest.startswith("<") and ">" in raw_dest:
+                dest = raw_dest[1 : raw_dest.index(">")].strip()
+            else:
+                dest = raw_dest.split()[0]
+            low = dest.lower()
+            if (
+                low.startswith("http://")
+                or low.startswith("https://")
+                or low.startswith("mailto:")
+                or low.startswith("data:")
+                or dest.startswith("#")
+            ):
+                continue
+            dest = dest.split("#", 1)[0].split("?", 1)[0]
+            if dest:
+                rel_links.append((lineno, dest))
+
+    if cur_table_rows > 0:
+        tables.append((cur_table_rows, cur_table_cols))
+
+    return text, headings, tables, rel_links
+
+
+expected_badge = f"Release-{version}"
+expected_release_url = f"https://github.com/kingmaozi/rustgraph/releases/tag/{version}"
+
+base_headings = None
+base_tables = None
+
+for name in readmes:
+    p = root / name
+    if not p.is_file():
+        errors.append(f"Missing README file: {name}")
+        continue
+    text, headings, tables, rel_links = parse_readme(p)
+    if expected_badge not in text:
+        errors.append(f"{name} missing badge token '{expected_badge}'")
+    if expected_release_url not in text:
+        errors.append(f"{name} missing release link '{expected_release_url}'")
+
+    if name == "README.md":
+        base_headings = headings
+        base_tables = tables
+    else:
+        if base_headings is not None and headings != base_headings:
+            errors.append(
+                f"{name} heading structure differs from README.md "
+                f"(count {len(headings)} vs {len(base_headings)})"
+            )
+        if base_tables is not None and tables != base_tables:
+            errors.append(
+                f"{name} table structure differs from README.md "
+                f"({tables} vs {base_tables})"
+            )
+
+    resolved_root = root.resolve()
+    for lineno, dest in rel_links:
+        target_path = (p.parent / dest).resolve()
+        if not target_path.is_relative_to(resolved_root):
+            errors.append(f"{name}:{lineno} relative link escapes repository root: '{dest}'")
+        elif not target_path.exists():
+            errors.append(f"{name}:{lineno} broken relative link '{dest}'")
+
+if errors:
+    print(f"[release-check] G3 FAIL ({len(errors)} issue(s)):", file=sys.stderr)
+    for err in errors:
+        print(f"  - {err}", file=sys.stderr)
+    sys.exit(1)
+
+print(
+    f"[release-check] G3 PASS (CHANGELOG [{semver}] ok; 5 READMEs symmetric: "
+    f"{len(base_headings or [])} headings, {len(base_tables or [])} tables, 0 broken links)"
+)
+PY
+
+# ==============================================================================
+# G4: Local zero-trust gate (./scripts/rust-gate.sh)
+# ==============================================================================
+echo "[release-check] G4 local zero-trust gate: running ./scripts/rust-gate.sh"
+if ./scripts/rust-gate.sh; then
+    g4_rc=0
+else
+    g4_rc=$?
+fi
+if [ "$g4_rc" -eq 2 ]; then
+    echo "[release-check] G4 DEGRADED: ./scripts/rust-gate.sh exited 2 (missing required tool)" >&2
+    DEGRADED_EXIT=1
+    exit 2
+elif [ "$g4_rc" -ne 0 ]; then
+    echo "[release-check] G4 FAIL: ./scripts/rust-gate.sh exited $g4_rc" >&2
+    exit 1
+fi
+echo "[release-check] G4 PASS"
+
+# ==============================================================================
+# G5: Host ABI zero-drift (optional sibling ../t3-hub)
+# ==============================================================================
+if [ -d "${REPO_ROOT}/../t3-hub" ]; then
+    echo "[release-check] G5 host ABI zero-drift: running ./scripts/wire-t3-hub.sh --check"
+    if ! ./scripts/wire-t3-hub.sh --check; then
+        echo "[release-check] G5 FAIL: ./scripts/wire-t3-hub.sh --check failed" >&2
+        exit 1
+    fi
+    echo "[release-check] G5 PASS"
+else
+    echo "[release-check] G5 SKIP: ../t3-hub not present (external open-source environment)"
+fi
+
+# ==============================================================================
+# G6: 3x workspace test soak
+# ==============================================================================
+echo "[release-check] G6 3x workspace soak: starting"
+if [ "$SKIP_SOAK" -eq 1 ]; then
+    echo "[release-check] G6 round 1/3: cargo test --workspace"
+    if ! cargo test --workspace; then
+        echo "[release-check] G6 FAIL: cargo test --workspace failed on round 1/3" >&2
+        exit 1
+    fi
+    echo "[release-check] G6 NOTE: --skip-soak enabled; skipping rounds 2/3 and 3/3 (self-test only, NOT valid for formal release)"
+    echo "[release-check] G6 PASS (1/3 self-test mode)"
+else
+    for round in 1 2 3; do
+        echo "[release-check] G6 round ${round}/3: cargo test --workspace"
+        if ! cargo test --workspace; then
+            echo "[release-check] G6 FAIL: cargo test --workspace failed on round ${round}/3" >&2
+            exit 1
+        fi
+    done
+    echo "[release-check] G6 PASS (3/3 consecutive green)"
+fi
+
+# ==============================================================================
+# G7: Release binary + 12-tool MCP live smoke + hook zero-write + review-brief
+# ==============================================================================
+echo "[release-check] G7 release binary & 12-tool MCP live smoke: building release binary"
+if ! cargo build --release -p rustgraph-mcp; then
+    echo "[release-check] G7 FAIL: cargo build --release -p rustgraph-mcp failed" >&2
+    exit 1
+fi
+
+BIN_PATH="${REPO_ROOT}/target/release/rustgraph"
+if [ ! -x "$BIN_PATH" ]; then
+    echo "[release-check] G7 FAIL: release binary not found at $BIN_PATH" >&2
+    exit 1
+fi
+
+if ! python3 - "$BIN_PATH" <<'PY'
+import hashlib
+import json
+import os
+import select
+import shutil
+import subprocess
+import sys
+import tempfile
+import time
+from pathlib import Path
+
+def require(cond, msg):
+    if not cond:
+        print(f"[release-check] G7 FAIL: {msg}", file=sys.stderr)
+        sys.exit(1)
+
+binary = str(Path(sys.argv[1]).resolve())
+bin_bytes = os.path.getsize(binary)
+bin_mib = bin_bytes / (1024.0 * 1024.0)
+print(f"[release-check] G7 binary size: {bin_bytes} bytes ({bin_mib:.2f} MiB)")
+
+expected_tools = [
+    "rustgraph_status",
+    "rustgraph_skeleton",
+    "rustgraph_search",
+    "rustgraph_callers",
+    "rustgraph_callees",
+    "rustgraph_impact",
+    "rustgraph_blast_siblings",
+    "rustgraph_context_pack",
+    "rustgraph_read_evidence",
+    "rustgraph_review_brief",
+    "rustgraph_cochange_peers",
+    "rustgraph_select_tests",
+]
+
+tmp_base = Path(tempfile.mkdtemp(prefix="rustgraph-release-smoke-"))
+tmp_repo = tmp_base / "repo"
+tmp_data = tmp_base / "data"
+proc = None
+
+
+def run_cmd(args, cwd=None, timeout=30):
+    return subprocess.run(
+        args,
+        cwd=cwd,
+        check=True,
+        capture_output=True,
+        text=True,
+        timeout=timeout,
+    )
+
+
+def find_db_path(obj):
+    if isinstance(obj, dict):
+        for k in ("dbPath", "db_path", "path"):
+            v = obj.get(k)
+            if isinstance(v, str) and v:
+                return v
+        for v in obj.values():
+            found = find_db_path(v)
+            if found:
+                return found
+    elif isinstance(obj, list):
+        for item in obj:
+            found = find_db_path(item)
+            if found:
+                return found
+    return None
+
+
+def snapshot_dir(base: Path):
+    entries = []
+    sqlite_hashes = {}
+    sidecars = []
+    for root_dir, dirs, files in os.walk(base):
+        dirs.sort()
+        files.sort()
+        root_path = Path(root_dir)
+        for d in dirs:
+            p = root_path / d
+            st = p.lstat()
+            entries.append((str(p.relative_to(base)), True, st.st_size, st.st_mtime_ns))
+        for f in files:
+            p = root_path / f
+            st = p.lstat()
+            rel = str(p.relative_to(base))
+            entries.append((rel, False, st.st_size, st.st_mtime_ns))
+            if f.endswith(("-wal", "-shm", "-journal")):
+                sidecars.append(rel)
+            if f == "graph.sqlite":
+                sqlite_hashes[rel] = hashlib.sha256(p.read_bytes()).hexdigest()
+    entries.sort()
+    return entries, sqlite_hashes, sidecars
+
+
+try:
+    tmp_repo.mkdir(parents=True, exist_ok=True)
+    tmp_data.mkdir(parents=True, exist_ok=True)
+
+    # Create sample git repo with Rust call relations
+    (tmp_repo / "src").mkdir(parents=True, exist_ok=True)
+    (tmp_repo / "Cargo.toml").write_text(
+        '[package]\nname = "smoke_sample"\nversion = "0.1.0"\nedition = "2024"\n',
+        encoding="utf-8",
+    )
+    (tmp_repo / "src" / "lib.rs").write_text(
+        "pub fn helper() -> i32 {\n"
+        "    41\n"
+        "}\n\n"
+        "pub fn check_helper() -> i32 {\n"
+        "    helper() + 1\n"
+        "}\n\n"
+        "pub fn entry() -> i32 {\n"
+        "    check_helper()\n"
+        "}\n",
+        encoding="utf-8",
+    )
+    run_cmd(["git", "init", "-q"], cwd=tmp_repo)
+    run_cmd(["git", "config", "user.name", "RustGraph Smoke"], cwd=tmp_repo)
+    run_cmd(["git", "config", "user.email", "test@example.invalid"], cwd=tmp_repo)
+    run_cmd(["git", "add", "."], cwd=tmp_repo)
+    run_cmd(["git", "commit", "-q", "-m", "initial smoke fixture"], cwd=tmp_repo)
+
+    # 1. --version
+    version_out = run_cmd([binary, "--version"], timeout=15).stdout.strip()
+    require(bool(version_out), "empty --version output")
+    expected_version = version_out.split()[-1]
+    print(f"[release-check] G7 CLI --version: {version_out}")
+
+    # 2. index + status (global opts before subcommand)
+    run_cmd([binary, "--root", str(tmp_repo), "--data-dir", str(tmp_data), "index"], timeout=60)
+    status_out = run_cmd(
+        [binary, "--root", str(tmp_repo), "--data-dir", str(tmp_data), "status"], timeout=30
+    ).stdout
+    status = json.loads(status_out)
+    require(status.get("ok") is True, f"status.ok != True: {status}")
+    require(status.get("available") is True, f"status.available != True: {status}")
+    require(int(status.get("fileCount", 0)) > 0, f"status.fileCount <= 0: {status}")
+    require(int(status.get("symbolCount", 0)) > 0, f"status.symbolCount <= 0: {status}")
+
+    db_path_str = find_db_path(status)
+    require(bool(db_path_str), f"dbPath missing in status output: {status}")
+    db_path = Path(db_path_str).resolve()
+    require(db_path.is_file(), f"dbPath does not exist: {db_path}")
+    require(
+        db_path.name == "graph.sqlite" or db_path_str.endswith("graph.sqlite"),
+        f"unexpected dbPath: {db_path_str}",
+    )
+    resolved_data = tmp_data.resolve()
+    require(
+        resolved_data == db_path.parent or resolved_data in db_path.parents,
+        f"dbPath {db_path} is not inside data_dir {resolved_data}",
+    )
+    print(
+        f"[release-check] G7 status OK: files={status['fileCount']}, "
+        f"symbols={status['symbolCount']}, db={db_path.name}"
+    )
+
+    # 3. hook strict read-only zero-write verification
+    before_entries, before_hashes, before_sidecars = snapshot_dir(tmp_data)
+    require(bool(before_hashes), "graph.sqlite not found in data_dir before hook")
+    require(not before_sidecars, f"unexpected SQLite sidecars before hook: {before_sidecars}")
+
+    hook_out = run_cmd(
+        [binary, "--root", str(tmp_repo), "--data-dir", str(tmp_data), "hook", "--prompt", "check helper"],
+        timeout=30,
+    ).stdout
+    hook_json = json.loads(hook_out)
+    require(hook_json.get("available") is True, f"hook available != True: {hook_json}")
+
+    after_entries, after_hashes, after_sidecars = snapshot_dir(tmp_data)
+    require(not after_sidecars, f"hook produced SQLite sidecars: {after_sidecars}")
+    require(before_entries == after_entries, f"hook mutated data_dir metadata: {before_entries} != {after_entries}")
+    require(before_hashes == after_hashes, "hook mutated graph.sqlite sha256")
+    print("[release-check] G7 hook zero-write verified (0 sidecars, identical mtime/size/sha256)")
+
+    # 4. Working-tree diff + review-brief <= 4096 UTF-8 bytes
+    (tmp_repo / "src" / "lib.rs").write_text(
+        "pub fn helper(delta: i32) -> i32 {\n"
+        "    41 + delta\n"
+        "}\n\n"
+        "pub fn check_helper() -> i32 {\n"
+        "    helper(1) + 1\n"
+        "}\n\n"
+        "pub fn entry() -> i32 {\n"
+        "    check_helper()\n"
+        "}\n",
+        encoding="utf-8",
+    )
+    brief_out = run_cmd(
+        [
+            binary,
+            "--root",
+            str(tmp_repo),
+            "--data-dir",
+            str(tmp_data),
+            "review-brief",
+            "--base",
+            "HEAD",
+            "--format",
+            "markdown",
+        ],
+        timeout=30,
+    ).stdout
+    brief_bytes = len(brief_out.encode("utf-8"))
+    require(brief_bytes > 0, "review-brief output is empty")
+    require(brief_bytes <= 4096, f"review-brief exceeded 4096 bytes: {brief_bytes}")
+    print(f"[release-check] G7 review-brief OK: {brief_bytes} UTF-8 bytes (<= 4096)")
+
+    # 5. Stdio MCP Server handshake + 12-tool verification + cold-start latency
+    t0 = time.monotonic()
+    proc = subprocess.Popen(
+        [binary, "--data-dir", str(tmp_data), "mcp", "--root", str(tmp_repo)],
+        stdin=subprocess.PIPE,
+        stdout=subprocess.PIPE,
+        text=True,
+    )
+
+    def send(obj):
+        proc.stdin.write(json.dumps(obj) + "\n")
+        proc.stdin.flush()
+
+    pending = bytearray()
+
+    def recv():
+        deadline = time.monotonic() + 15
+        while b"\n" not in pending:
+            remaining = max(0, deadline - time.monotonic())
+            if not remaining or not select.select([proc.stdout], [], [], remaining)[0]:
+                raise subprocess.TimeoutExpired(proc.args, 15)
+            chunk = os.read(proc.stdout.fileno(), 65536)
+            require(bool(chunk), "MCP server closed stdout unexpectedly")
+            pending.extend(chunk)
+        line, _, rest = pending.partition(b"\n")
+        pending[:] = rest
+        return json.loads(line)
+
+    send({
+        "jsonrpc": "2.0",
+        "id": 1,
+        "method": "initialize",
+        "params": {"protocolVersion": "2024-11-05"},
+    })
+    init_resp = recv()
+    cold_ms = (time.monotonic() - t0) * 1000.0
+    info = init_resp["result"]["serverInfo"]
+    require(info["name"] == "rustgraph", f"unexpected serverInfo.name: {info}")
+    require(info["version"] == expected_version, f"serverInfo.version mismatch: {info} vs {expected_version}")
+
+    send({"jsonrpc": "2.0", "method": "notifications/initialized"})
+    send({"jsonrpc": "2.0", "id": 2, "method": "tools/list", "params": {}})
+    tools_resp = recv()
+    names = sorted(t["name"] for t in tools_resp["result"]["tools"])
+    require(names == sorted(expected_tools), f"MCP tools mismatch: {names}")
+    print(
+        f"[release-check] G7 MCP smoke OK: name={info['name']} version={info['version']} "
+        f"tools={len(names)} cold_start={cold_ms:.2f}ms"
+    )
+finally:
+    cleanup_err = None
+    if proc is not None:
+        try:
+            if proc.stdin and not proc.stdin.closed:
+                proc.stdin.close()
+            try:
+                proc.wait(timeout=5)
+            except subprocess.TimeoutExpired:
+                proc.terminate()
+                try:
+                    proc.wait(timeout=5)
+                except subprocess.TimeoutExpired:
+                    proc.kill()
+                    proc.wait(timeout=5)
+        except (OSError, subprocess.TimeoutExpired) as exc:
+            cleanup_err = RuntimeError("MCP process cleanup failed")
+            cleanup_err.__cause__ = exc
+    shutil.rmtree(tmp_base, ignore_errors=True)
+    if cleanup_err is not None:
+        raise cleanup_err
+PY
+then
+    exit 1
+fi
+echo "[release-check] G7 PASS"
+
+# ==============================================================================
+# G8: Remote GitHub Actions CI green check (--check-ci only)
+# ==============================================================================
+if [ "$CHECK_CI" -eq 1 ]; then
+    echo "[release-check] G8 remote CI check: querying ci.yml for HEAD"
+    head_sha="$(git rev-parse HEAD)"
+    if ! runs_json="$(gh run list --commit "$head_sha" --workflow ci.yml --json status,conclusion,name,databaseId,url)"; then
+        echo "[release-check] G8 FAIL: gh run list failed for commit ${head_sha}" >&2
+        exit 1
+    fi
+    if ! python3 - "$head_sha" "$runs_json" <<'PY'
+import json
+import sys
+
+head_sha = sys.argv[1]
+raw = sys.argv[2]
+runs = json.loads(raw)
+if not isinstance(runs, list) or not runs:
+    print(f"[release-check] G8 FAIL: no ci.yml workflow runs found for commit {head_sha}", file=sys.stderr)
+    sys.exit(1)
+
+latest = max(runs, key=lambda r: int(r.get("databaseId", 0)))
+status = latest.get("status")
+conclusion = latest.get("conclusion")
+url = latest.get("url", "")
+run_id = latest.get("databaseId")
+
+if status != "completed" or conclusion != "success":
+    print(
+        f"[release-check] G8 FAIL: latest ci.yml run #{run_id} for {head_sha[:12]} is "
+        f"status={status!r}, conclusion={conclusion!r} ({url})",
+        file=sys.stderr,
+    )
+    sys.exit(1)
+
+print(f"[release-check] G8 PASS: ci.yml run #{run_id} for {head_sha[:12]} completed/success ({url})")
+PY
+    then
+        exit 1
+    fi
+else
+    echo "[release-check] G8 SKIP: remote CI check disabled (pass --check-ci before tagging)"
+fi
+
+echo "[release-check] ALL GATES PASSED for ${VERSION}"
+exit 0
