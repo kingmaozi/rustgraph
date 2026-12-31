@@ -268,6 +268,7 @@ fn readonly_timings() -> Result {
     use t3_rustgraph::{RustGraph, context::ContextView, hook_recall_readonly};
     let f = Fixture::new("timing")?;
     f.cli(&["index"])?;
+    let prior = f.state()?;
     let mut times = Vec::new();
     let mut bindings = Vec::new();
     for _ in 0..100 {
@@ -280,6 +281,7 @@ fn readonly_timings() -> Result {
         drop(graph);
         times.push(start.elapsed());
     }
+    assert_eq!(prior, f.state()?);
     times.sort();
     bindings.sort();
     eprintln!(
@@ -652,5 +654,183 @@ fn compact_evidence() -> Result {
     );
     args["format"] = json!("xml");
     assert_eq!(c.tool("read_evidence", args)?["error"]["code"], -32602);
+    c.finish()
+}
+
+#[test]
+fn diff_inputs_and_validation() -> Result {
+    let f = Fixture::new("diff-inputs")?;
+    let mut c = Client::new(&f, false)?;
+    for bad in [
+        json!({}),
+        json!({"changed_files":[]}),
+        json!({"changes":[]}),
+        json!({"include_diff":false}),
+    ] {
+        assert_eq!(c.tool("select_tests", bad)?["error"]["code"], -32602);
+    }
+    let legacy: Value =
+        serde_json::from_str(&c.call("select_tests", json!({"changed_files":["lib.rs"]}))?)?;
+    assert_eq!(legacy["coveredObligationIds"], json!([]));
+    let ranges = json!([{"relPath":"lib.rs","oldLineStart":1,"oldLineEnd":0,"newLineStart":2,"newLineEnd":2,"kind":"added"}]);
+    for args in [
+        json!({"changes":ranges,"format":"json"}),
+        json!({"include_diff":true,"format":"json"}),
+    ] {
+        let pack: Value = serde_json::from_str(&c.call("context_pack", args)?)?;
+        assert!(
+            pack["anchors"]
+                .as_array()
+                .ok_or("anchors")?
+                .iter()
+                .any(|a| a["qualifiedName"] == "caller")
+        );
+    }
+    assert!(
+        f.cli(&["context-pack", "--changes-json", &ranges.to_string()])?
+            .contains("caller")
+    );
+    assert!(f.cli(&["context-pack", "--diff"])?.contains("caller"));
+    c.finish()
+}
+
+#[test]
+fn diff_obligation_tests_and_pack() -> Result {
+    let f = Fixture::new("diff-plan")?;
+    let git = |args: &[&str]| -> Result<String> {
+        let mut cmd = Command::new("git");
+        for (k, _) in std::env::vars_os() {
+            if k.as_encoded_bytes().starts_with(b"GIT_") {
+                cmd.env_remove(k);
+            }
+        }
+        let out = cmd.current_dir(&f.root).args(args).output()?;
+        assert!(
+            out.status.success(),
+            "{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        Ok(String::from_utf8(out.stdout)?.trim().into())
+    };
+    fs::create_dir(f.root.join("tests"))?;
+    let moved = format!("{}pub fn moved(){{}}\n", "// header\n".repeat(10));
+    for (path, src) in [
+        ("dead.rs", "pub fn lost(){}"),
+        (
+            "caller.rs",
+            "use crate::dead::lost; pub fn invoke(){lost();}",
+        ),
+        (
+            "tests/invoke.rs",
+            "use crate::caller::invoke; fn test_invoke(){invoke();}",
+        ),
+        ("old.rs", moved.as_str()),
+        (
+            "importer.rs",
+            "use crate::old::moved; pub fn run_move(){moved();}",
+        ),
+        (
+            "tests/importer.rs",
+            "use crate::importer::run_move; fn check_move(){run_move();}",
+        ),
+        ("routes.ts", "app.get('/orders', orders);"),
+        ("client.ts", "export function client(){fetch('/orders');}"),
+        (
+            "client.test.ts",
+            "import {client} from './client'; function check(){client();}",
+        ),
+    ] {
+        fs::write(f.root.join(path), src)?;
+    }
+    git(&["add", "."])?;
+    let base = git(&["write-tree"])?;
+    git(&["mv", "old.rs", "new.rs"])?;
+    git(&["rm", "-q", "-f", "dead.rs", "routes.ts"])?;
+    let mut c = Client::new(&f, false)?;
+    for edit in [false, true] {
+        if edit {
+            fs::write(
+                f.root.join("new.rs"),
+                moved.replacen("header", "updated", 1),
+            )?;
+        }
+        let cli: Value = serde_json::from_str(&f.cli(&["select-tests", "--base", &base])?)?;
+        let plan: Value = serde_json::from_str(&c.call("select_tests", json!({"base_ref":base}))?)?;
+        assert_eq!(plan, cli);
+        assert_eq!(
+            plan["coveredObligationIds"]
+                .as_array()
+                .ok_or("covered")?
+                .len(),
+            3,
+            "{plan}"
+        );
+        assert_eq!(plan["uncoveredObligationIds"], json!([]));
+        for p in ["tests/invoke.rs", "tests/importer.rs", "client.test.ts"] {
+            assert!(
+                plan["selectedTests"]
+                    .as_array()
+                    .ok_or("tests")?
+                    .iter()
+                    .any(|t| t["relPath"] == p),
+                "{plan}"
+            );
+        }
+        let pack: Value = serde_json::from_str(
+            &c.call("context_pack", json!({"base_ref":base,"format":"json"}))?,
+        )?;
+        assert_eq!(pack["anchors"][0]["qualifiedName"], "moved");
+        assert_eq!(
+            pack["unresolvedObligations"]
+                .as_array()
+                .ok_or("obligations")?
+                .len(),
+            3
+        );
+        let md = c.call("context_pack", json!({"base_ref":base,"format":"markdown"}))?;
+        assert!(
+            md.contains("new.rs:L11") && md.contains("client.ts") && md.contains("caller.rs"),
+            "{md}"
+        );
+        assert_eq!(f.cli(&["context-pack", "--base", &base])?.trim(), md.trim());
+    }
+    let limited: Value =
+        serde_json::from_str(&c.call("select_tests", json!({"base_ref":base,"max_tests":1}))?)?;
+    assert_eq!(
+        limited["coveredObligationIds"]
+            .as_array()
+            .ok_or("covered")?
+            .len(),
+        1
+    );
+    assert_eq!(
+        limited["uncoveredObligationIds"]
+            .as_array()
+            .ok_or("uncovered")?
+            .len(),
+        2
+    );
+    let changes = json!([{"relPath":"dead.rs","oldLineStart":1,"oldLineEnd":1,"newLineStart":1,"newLineEnd":0,"kind":"deleted"}]);
+    let plan: Value = serde_json::from_str(&f.cli(&[
+        "select-tests",
+        "--base",
+        &base,
+        "--changes-json",
+        &changes.to_string(),
+    ])?)?;
+    assert_eq!(
+        plan["coveredObligationIds"]
+            .as_array()
+            .ok_or("covered")?
+            .len(),
+        1
+    );
+    assert!(
+        c.call(
+            "context_pack",
+            json!({"base_ref":base,"changes":changes,"format":"markdown"})
+        )?
+        .contains("caller.rs")
+    );
     c.finish()
 }

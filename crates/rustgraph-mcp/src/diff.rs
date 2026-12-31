@@ -258,13 +258,21 @@ fn destination(header: &str) -> Result<String> {
 }
 fn parse(diff: &str) -> Result<Vec<ChangedRange>> {
     let mut out = vec![];
-    let mut current = None;
+    let mut current: Option<ChangedRange> = None;
     let mut hunks = false;
     for line in diff.lines().chain(["diff --git "]) {
         if let Some(header) = line.strip_prefix("diff --git ") {
-            if let Some(range) = current.take()
+            if let Some(mut range) = current.take()
                 && !hunks
             {
+                if matches!(range.kind, Kind::Renamed { .. }) {
+                    (
+                        range.old_line_start,
+                        range.old_line_end,
+                        range.new_line_start,
+                        range.new_line_end,
+                    ) = (0, 0, 0, 0);
+                }
                 out.push(range)
             }
             hunks = false;
@@ -272,7 +280,7 @@ fn parse(diff: &str) -> Result<Vec<ChangedRange>> {
                 continue;
             }
             let rel_path = destination(header)?;
-            // Mode changes and pure renames have no hunk. Anchor them at line one.
+            // Anchor mode changes at line one. Pure renames span both files.
             current = Some(ChangedRange {
                 rel_path,
                 kind: Kind::Modified,
@@ -401,6 +409,15 @@ rename to e",
         );
         assert_eq!(v[5].kind, Kind::Renamed { from: "d".into() });
         assert_eq!(v[5].rel_path, "e");
+        assert_eq!(
+            (
+                v[5].old_line_start,
+                v[5].old_line_end,
+                v[5].new_line_start,
+                v[5].new_line_end
+            ),
+            (0, 0, 0, 0)
+        );
         assert!(changes(Path::new("."), Some("--output=x")).is_err());
         Ok(())
     }

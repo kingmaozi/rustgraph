@@ -101,6 +101,9 @@ struct Decl {
     sig: Option<String>,
     body: Option<String>,
 }
+fn moves_file(c: &ChangedRange) -> bool {
+    matches!(&c.kind, DiffChangeKind::Renamed { from } if from != &c.rel_path)
+}
 fn old_path(c: &ChangedRange) -> &str {
     match &c.kind {
         DiffChangeKind::Renamed { from } => from,
@@ -193,17 +196,26 @@ fn select_hunks(
 ) {
     let mut ranges = BTreeMap::<_, Vec<_>>::new();
     for c in changes {
+        let moved = moves_file(c);
         if c.kind != DiffChangeKind::Added {
             ranges
                 .entry((true, old_path(c)))
                 .or_default()
-                .push((c.old_line_start, c.old_line_end));
+                .push(if moved {
+                    (0, 0)
+                } else {
+                    (c.old_line_start, c.old_line_end)
+                });
         }
         if c.kind != DiffChangeKind::Deleted {
             ranges
                 .entry((false, c.rel_path.as_str()))
                 .or_default()
-                .push((c.new_line_start, c.new_line_end));
+                .push(if moved {
+                    (0, 0)
+                } else {
+                    (c.new_line_start, c.new_line_end)
+                });
         }
     }
     let key = |d: &Decl, prior: bool| {
@@ -517,6 +529,16 @@ pub(super) fn impact_between_inner(
     req: &ImpactBetweenRequest,
     include_cochange: bool,
 ) -> T3Result<ChangeObligationReport> {
+    impact_between_with_exports(base, head, req, include_cochange, false).map(|(report, _)| report)
+}
+
+pub(crate) fn impact_between_with_exports(
+    base: Option<ContextView<'_>>,
+    head: ContextView<'_>,
+    req: &ImpactBetweenRequest,
+    include_cochange: bool,
+    collect_base_exports: bool,
+) -> T3Result<(ChangeObligationReport, Vec<ExportedApiEntry>)> {
     let _h = pin(head)?;
     let _b = base.map(pin).transpose()?;
     let mut changes = req.changes.clone();
@@ -559,6 +581,29 @@ pub(super) fn impact_between_inner(
         }
         old
     };
+    // API guards compare complete files, including exports outside the hunks.
+    let base_exports = if base.is_none() && collect_base_exports {
+        let mut entries: Vec<_> = old.iter().filter(|d| d.hit.is_exported).collect();
+        entries.sort_unstable_by_key(|d| {
+            (
+                &d.hit.rel_path,
+                d.hit.line_start,
+                &d.hit.qualified_name,
+                &d.hit.id,
+            )
+        });
+        entries
+            .into_iter()
+            .map(|d| ExportedApiEntry {
+                rel_path: d.hit.rel_path.clone(),
+                qualified_name: d.hit.qualified_name.clone(),
+                kind: d.hit.kind.clone(),
+                sig_fp: d.sig.clone(),
+            })
+            .collect()
+    } else {
+        Vec::new()
+    };
     let mut new = collect(head, &paths)?;
     select_hunks(&mut old, &mut new, &changes, &renames);
     let mut out = BTreeMap::new();
@@ -589,7 +634,9 @@ pub(super) fn impact_between_inner(
                     | SymbolChangeKind::SignatureChanged
             );
         if let Some(x) = d {
-            if base.is_none() && matches!(k, SymbolChangeKind::Deleted | SymbolChangeKind::Renamed)
+            if base.is_none()
+                && (matches!(k, SymbolChangeKind::Deleted | SymbolChangeKind::Renamed)
+                    || n.is_some_and(|y| y.hit.rel_path != x.hit.rel_path))
             {
                 removed.push((&x.hit, critical));
             }
@@ -690,27 +737,30 @@ pub(super) fn impact_between_inner(
         .filter(|o| !o.satisfied)
         .cloned()
         .collect();
-    Ok(ChangeObligationReport {
-        cochange_related: if include_cochange {
-            cochange_peers(head, &paths, 12)?
-        } else {
-            vec![]
+    Ok((
+        ChangeObligationReport {
+            cochange_related: if include_cochange {
+                cochange_peers(head, &paths, 12)?
+            } else {
+                vec![]
+            },
+            baseline_degraded: !missing.is_empty(),
+            degraded_reasons: if missing.is_empty() {
+                vec![]
+            } else if missing.len() == required.len() {
+                vec!["missing_base_view".into()]
+            } else {
+                vec!["partial_base_files".into()]
+            },
+            changed_symbols: facts,
+            obligations,
+            unresolved_obligations,
+            test_plan,
+            risk_level,
+            unknowns: unknowns.into_iter().collect(),
         },
-        baseline_degraded: !missing.is_empty(),
-        degraded_reasons: if missing.is_empty() {
-            vec![]
-        } else if missing.len() == required.len() {
-            vec!["missing_base_view".into()]
-        } else {
-            vec!["partial_base_files".into()]
-        },
-        changed_symbols: facts,
-        obligations,
-        unresolved_obligations,
-        test_plan,
-        risk_level,
-        unknowns: unknowns.into_iter().collect(),
-    })
+        base_exports,
+    ))
 }
 
 fn module_stem(path: &str, family: LangFamily) -> Option<&str> {
@@ -829,7 +879,8 @@ fn recall_old(
             let owner = before.iter().find(|s| s.id == site.owner);
             let file_change = changes.iter().find(|c| {
                 old_path(c) == site.path
-                    && intersects(c.old_line_start, c.old_line_end, site.line, site.line)
+                    && (moves_file(c)
+                        || intersects(c.old_line_start, c.old_line_end, site.line, site.line))
             });
             if owner.is_none() && !(site.file_level && file_change.is_some()) {
                 continue;

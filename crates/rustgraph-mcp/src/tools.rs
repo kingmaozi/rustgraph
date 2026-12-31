@@ -2,7 +2,10 @@ use crate::storage::{self, Database, WorkspaceStamp};
 use crate::{Result, diff, format};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
-use std::{collections::BTreeMap, path::PathBuf};
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    path::{Path, PathBuf},
+};
 use t3_core::VerifiedProjectIdentity;
 use t3_rustgraph::{
     self as graph, RustGraph,
@@ -51,12 +54,15 @@ const TOOLS: [(&str, &str, &[&str], &[&str]); 12] = [
     ),
     (
         "context_pack",
-        "Build a bounded evidence pack",
+        "Build a bounded evidence pack from symbols, files or changes. Use include_diff=true for the working tree.",
         &[],
         &[
             "query",
             "symbols",
             "files",
+            "changes",
+            "base_ref",
+            "include_diff",
             "lang",
             "budget_bytes",
             "max_anchors",
@@ -97,14 +103,21 @@ const TOOLS: [(&str, &str, &[&str], &[&str]); 12] = [
     ),
     (
         "select_tests",
-        "Plan tests for changed files. Use format markdown for compact output or json (default)",
-        &["changed_files"],
-        &["max_tests", "format"],
+        "Plan tests from changed_files, changes, base_ref or include_diff=true. Diff inputs include obligation coverage.",
+        &[],
+        &[
+            "changed_files",
+            "changes",
+            "base_ref",
+            "include_diff",
+            "max_tests",
+            "format",
+        ],
     ),
 ];
 fn schema(key: &str) -> Value {
     match key {
-        "sync" => json!({"type":"boolean"}),
+        "sync" | "include_diff" => json!({"type":"boolean"}),
         "format" => {
             json!({"type":"string","enum":["markdown","json"],"description":"Compact Markdown saves tokens. JSON returns structured data."})
         }
@@ -165,6 +178,7 @@ pub fn list() -> Value {
 #[serde(default)]
 pub struct Args {
     sync: bool,
+    include_diff: bool,
     query: String,
     symbol: String,
     lang: Option<String>,
@@ -220,6 +234,14 @@ pub fn validate(name: &str, mut value: Value) -> Result<Args> {
             .is_some_and(|s| !diff::validate_base(s))
     {
         return Err("invalid format or base_ref".into());
+    }
+    if name == "select_tests"
+        && a.changed_files.is_empty()
+        && a.changes.is_empty()
+        && a.base_ref.is_none()
+        && !a.include_diff
+    {
+        return Err("provide changed_files, changes, base_ref or include_diff=true".into());
     }
     Ok(a)
 }
@@ -281,7 +303,10 @@ impl Session {
             return Err("sync disabled in readonly mode".into());
         }
         let root = id.canonical_root();
-        let auto_diff = name == "review_brief" && a.changes.is_empty();
+        let auto_diff = a.changes.is_empty()
+            && (name == "review_brief"
+                || (matches!(name, "context_pack" | "select_tests")
+                    && (a.include_diff || a.base_ref.is_some())));
         if auto_diff {
             a.changes = diff::changes(root, a.base_ref.as_deref())?;
         }
@@ -392,7 +417,7 @@ impl Session {
                     },
                 )?,
             ),
-            "context_pack" => pack(view, a),
+            "context_pack" => pack(view, a, root, auto_diff),
             "read_evidence" => render(
                 markdown,
                 format::evidence,
@@ -413,15 +438,89 @@ impl Session {
             "select_tests" => render(
                 markdown,
                 format::tests,
-                &graph::select_minimal_tests(view, &[], &a.changed_files, None, tests)?,
+                &select_tests(view, a, root, tests)?,
             ),
             _ => Err("unknown tool".into()),
         }
     }
 }
-fn pack(view: ContextView<'_>, a: Args) -> Result<String> {
+fn load_base_files(root: &Path, a: &Args, requested: bool) -> Result<BTreeMap<String, String>> {
+    if a.changes.is_empty() || !requested {
+        return Ok(BTreeMap::new());
+    }
+    match diff::base_files(root, a.base_ref.as_deref(), &a.changes) {
+        Err(_) if a.base_ref.is_none() => Ok(BTreeMap::new()),
+        result => result,
+    }
+}
+
+fn select_tests(
+    view: ContextView<'_>,
+    a: Args,
+    root: &Path,
+    tests: usize,
+) -> Result<graph::ObligationTestPlan> {
+    if a.changes.is_empty() {
+        return Ok(graph::select_minimal_tests(
+            view,
+            &[],
+            &a.changed_files,
+            None,
+            tests,
+        )?);
+    }
+    let base_files = load_base_files(root, &a, true)?;
+    let mut paths = BTreeSet::new();
+    let mut add = |path: &str| {
+        let normalized = path
+            .trim()
+            .replace('\\', "/")
+            .split('/')
+            .filter(|p| !p.is_empty())
+            .skip_while(|p| *p == ".")
+            .collect::<Vec<_>>()
+            .join("/");
+        paths.insert(normalized);
+    };
+    for path in &a.changed_files {
+        add(path);
+    }
+    for c in &a.changes {
+        add(&c.rel_path);
+        if let context::DiffChangeKind::Renamed { from } = &c.kind {
+            add(from);
+        }
+    }
+    let report = graph::impact_between(
+        None,
+        view,
+        &graph::ImpactBetweenRequest {
+            changes: a.changes,
+            base_files,
+            max_tests: 0,
+            ..Default::default()
+        },
+    )?;
+    let merged_changed_files: Vec<_> = paths.into_iter().collect();
+    Ok(graph::select_minimal_tests(
+        view,
+        &report.obligations,
+        &merged_changed_files,
+        None,
+        tests,
+    )?)
+}
+
+fn pack(view: ContextView<'_>, a: Args, root: &Path, auto_diff: bool) -> Result<String> {
+    let base_files = load_base_files(
+        root,
+        &a,
+        auto_diff || a.include_diff || a.base_ref.is_some(),
+    )?;
     let d = graph::ContextRequestV3::default();
     let req = graph::ContextRequestV3 {
+        changes: a.changes,
+        base_files,
         query: (!a.query.is_empty()).then_some(a.query),
         symbols: a.symbols,
         files: a.files,
@@ -439,20 +538,12 @@ fn pack(view: ContextView<'_>, a: Args) -> Result<String> {
         Ok(graph::format_context_pack_v3(&pack, req.budget_bytes))
     }
 }
-fn review(
-    view: ContextView<'_>,
-    a: Args,
-    root: &std::path::Path,
-    auto_diff: bool,
-) -> Result<String> {
-    let base_files = if auto_diff || a.base_ref.is_some() {
-        match diff::base_files(root, a.base_ref.as_deref(), &a.changes) {
-            Err(_) if a.base_ref.is_none() => Default::default(),
-            result => result?,
-        }
-    } else {
-        Default::default()
-    };
+fn review(view: ContextView<'_>, a: Args, root: &Path, auto_diff: bool) -> Result<String> {
+    let base_files = load_base_files(
+        root,
+        &a,
+        auto_diff || a.include_diff || a.base_ref.is_some(),
+    )?;
     let changes = a.changes;
     let d = graph::ReviewBriefRequest::default();
     let req = graph::ReviewBriefRequest {

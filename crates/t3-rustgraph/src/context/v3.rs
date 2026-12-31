@@ -194,8 +194,12 @@ fn seeds(
         }
     }
     for c in &r.changes {
-        for s in file_symbols(a, cache, &normalize_rel_path(&c.rel_path))? {
-            if (c.new_line_start, c.new_line_end) == (0, 0)
+        let new_path = normalize_rel_path(&c.rel_path);
+        let moved =
+            matches!(&c.kind,DiffChangeKind::Renamed{from} if normalize_rel_path(from)!=new_path);
+        for s in file_symbols(a, cache, &new_path)? {
+            if moved
+                || (c.new_line_start, c.new_line_end) == (0, 0)
                 || s.line_start <= c.new_line_end && s.line_end >= c.new_line_start
             {
                 add(s);
@@ -446,9 +450,9 @@ pub fn context_pack_v3(view: ContextView<'_>, req: &ContextRequestV3) -> T3Resul
                 "fresh"
             }
             .into(),
-            coverage: if anchors.is_empty() {
+            coverage: if anchors.is_empty() && unresolved_obligations.is_empty() {
                 "none"
-            } else if unknowns.is_empty() && !truncated {
+            } else if !anchors.is_empty() && unknowns.is_empty() && !truncated {
                 "full"
             } else {
                 "partial"

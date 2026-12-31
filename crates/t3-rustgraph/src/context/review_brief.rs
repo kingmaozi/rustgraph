@@ -273,7 +273,13 @@ pub fn review_brief(
         }
     }
     let paths: Vec<_> = paths.into_iter().collect();
-    let report = impact_between(
+    let defaults = ArchRuleSet {
+        max_cycles: base.map(|_| 0),
+        check_new_cycles_only: true,
+        ..Default::default()
+    };
+    let rules = req.arch_rules.as_ref().unwrap_or(&defaults);
+    let (report, base_exports) = obligations::impact_between_with_exports(
         base,
         head,
         &ImpactBetweenRequest {
@@ -285,6 +291,8 @@ pub fn review_brief(
             max_tests: req.max_tests,
             ..Default::default()
         },
+        false,
+        base.is_none() && !req.base_files.is_empty() && rules.public_api_baseline.is_none(),
     )?;
     let mut peers = cochange_peers(head, &paths, 64)?;
     peers.retain(|p| {
@@ -327,12 +335,6 @@ pub fn review_brief(
             is_exported: s.is_exported,
         })
         .collect();
-    let defaults = ArchRuleSet {
-        max_cycles: base.map(|_| 0),
-        check_new_cycles_only: true,
-        ..Default::default()
-    };
-    let rules = req.arch_rules.as_ref().unwrap_or(&defaults);
     let (alerts, siblings) = with_adapter(head, |a| {
         let files = paths
             .iter()
@@ -340,7 +342,15 @@ pub fn review_brief(
             .collect::<T3Result<Files>>()?;
         let modified_ids = modified_ids(&files, &changed_symbols);
         let mut alerts = topology(a, base, &paths, rules)?;
-        file_alerts(head, a, base, &files, &modified_ids, rules, &mut alerts)?;
+        alerts.extend(file_alerts(
+            head,
+            a,
+            base,
+            &base_exports,
+            &files,
+            &modified_ids,
+            rules,
+        )?);
         for v in &mut alerts {
             v.severity = if rules.advisory_mode {
                 "advisory"
@@ -523,16 +533,24 @@ fn file_alerts(
     head: ContextView<'_>,
     a: &dyn ContextAdapter,
     base: Option<ContextView<'_>>,
+    base_exports: &[ExportedApiEntry],
     files: &Files,
     modified_ids: &HashSet<&str>,
     r: &ArchRuleSet,
-    out: &mut Vec<ArchViolation>,
-) -> T3Result<()> {
+) -> T3Result<Vec<ArchViolation>> {
+    let mut out = Vec::new();
     let old = if let Some(api) = &r.public_api_baseline {
         api.exported_symbols
             .iter()
-            .filter(|s| files.contains_key(&s.rel_path) && included(r, &s.rel_path))
-            .cloned()
+            .filter_map(|s| {
+                let rel_path = normalize_rel_path(&s.rel_path);
+                (files.contains_key(&rel_path) && included(r, &rel_path)).then(|| {
+                    ExportedApiEntry {
+                        rel_path,
+                        ..s.clone()
+                    }
+                })
+            })
             .collect()
     } else if let Some(v) = base {
         with_adapter(v, |before| {
@@ -543,7 +561,11 @@ fn file_alerts(
             Ok(old)
         })?
     } else {
-        vec![]
+        base_exports
+            .iter()
+            .filter(|s| files.contains_key(&s.rel_path) && included(r, &s.rel_path))
+            .cloned()
+            .collect()
     };
     let mut current = BTreeMap::new();
     let store_has_files = match head {
@@ -635,7 +657,7 @@ fn file_alerts(
             Some(&key.1),
         ));
     }
-    Ok(())
+    Ok(out)
 }
 
 fn roots(name: &str) -> Vec<String> {

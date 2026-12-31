@@ -1,5 +1,5 @@
-use crate::{Result, Session, diff, serve, tools};
-use serde_json::{Value, json};
+use crate::{Result, Session, serve, tools};
+use serde_json::json;
 use std::{env, path::PathBuf};
 use t3_core::VerifiedProjectIdentity;
 use t3_rustgraph::{RustGraph, context::ContextView, hook_recall_readonly};
@@ -13,9 +13,9 @@ const HELP: &str = "rustgraph [--root DIR] [--data-dir DIR] COMMAND
   impact SYMBOL [--depth N] [--format markdown|json]
   blast-siblings --target T... [--depth N] [--max-siblings N] [--max-tests N] [--format markdown|json]
   cochange-peers --path P... [--limit N] [--format markdown|json]
-  context-pack [--query Q] [--symbol S]... [--file F]... [--budget N] [--format markdown|json]
+  context-pack [--diff] [--base REF] [--changes-json JSON] [--query Q] [--symbol S]... [--file F]... [--budget N] [--format markdown|json]
   review-brief [--base REF] [--changes-json JSON] [--budget N] [--format markdown|json]
-  select-tests [--base REF] [--file F]... [--max-tests N] [--format markdown|json]
+  select-tests [--diff] [--base REF] [--changes-json JSON] [--file F]... [--max-tests N] [--format markdown|json]
   --version, -V | --help, -h";
 
 fn default_dir() -> PathBuf {
@@ -64,6 +64,7 @@ pub fn run() -> Result<()> {
             "--target" => targets.push(next()?),
             "--path" => paths.push(next()?),
             "--file" => files.push(next()?),
+            "--diff" => params["include_diff"] = true.into(),
             "--base" => params["base_ref"] = next()?.into(),
             "--changes-json" => params["changes"] = serde_json::from_str(&next()?)?,
             "--query" | "--lang" | "--kind" | "--format" => params[&arg[2..]] = next()?.into(),
@@ -145,15 +146,11 @@ pub fn run() -> Result<()> {
             println!("{payload}");
         }
         name => {
-            if name == "select_tests" {
-                let base = params.as_object_mut().and_then(|p| p.remove("base_ref"));
-                if params.get("changed_files").is_none() {
-                    let paths = diff::changes(&root, base.as_ref().and_then(Value::as_str))?
-                        .into_iter()
-                        .map(|c| c.rel_path)
-                        .collect::<std::collections::BTreeSet<_>>();
-                    params["changed_files"] = json!(paths);
-                }
+            if name == "select_tests"
+                && params.get("changed_files").is_none()
+                && params.get("changes").is_none()
+            {
+                params["include_diff"] = true.into();
             }
             let args = tools::validate(name, params)?;
             println!("{}", Session::new(root, data, false).call(name, args)?);
