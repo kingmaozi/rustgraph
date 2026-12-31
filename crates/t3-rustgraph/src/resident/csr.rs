@@ -447,10 +447,11 @@ pub(super) struct Loaded {
     pub hub_symbols: Box<[String]>,
     pub hub_positions: Box<[u32]>,
     pub visible_edges: u32,
-    pub oversized_files: Vec<crate::OversizedFileSignal>,
-    pub duplicate_wheels: Vec<crate::DuplicateWheelGroup>,
+    pub file_sizes: Box<[u64]>,
+    pub dup_groups: Box<[DupGroup]>,
 }
 
+pub(super) type DupGroup = (Box<str>, Box<[u32]>);
 enum Body {
     One(u32),
     Many(Vec<u32>),
@@ -463,16 +464,12 @@ impl Body {
         }
     }
 }
-fn duplicates(
-    bodies: HashMap<String, Body>,
-    symbols: &[SymbolRecord],
-    files: &[FileRecord],
-    pool: &Intern,
-) -> Vec<crate::DuplicateWheelGroup> {
+pub(super) fn duplicates(bodies: &[DupGroup], csr: &Csr) -> Vec<crate::DuplicateWheelGroup> {
+    let symbols = &csr.symbols;
+    let files = &csr.files;
     let mut groups: Vec<_> = bodies
-        .into_iter()
-        .filter_map(|(hash, body)| {
-            let Body::Many(nodes) = body else { return None };
+        .iter()
+        .filter_map(|(hash, nodes)| {
             let span = nodes.iter().map(|&n| symbols[n as usize].line_span).max()?;
             Some((std::cmp::Reverse(span), hash, nodes))
         })
@@ -483,20 +480,20 @@ fn duplicates(
         .into_iter()
         .map(|(std::cmp::Reverse(line_span), body_hash, nodes)| {
             let mut locations: Vec<_> = nodes
-                .into_iter()
-                .map(|n| {
+                .iter()
+                .map(|&n| {
                     let s = &symbols[n as usize];
                     format!(
                         "{}:{} ({})",
-                        pool.str_of(files[s.file as usize].path_str),
+                        csr.text(files[s.file as usize].path_str),
                         s.line_start,
-                        pool.str_of(s.qname_str)
+                        csr.text(s.qname_str)
                     )
                 })
                 .collect();
             locations.sort();
             crate::DuplicateWheelGroup {
-                body_hash,
+                body_hash: body_hash.to_string(),
                 line_span,
                 locations,
             }
@@ -577,7 +574,7 @@ pub(super) fn load(
     let scope_id = g.storage_wt();
     let wt = scope_id.as_str();
     let scope = VisibleScope::for_conn(c, wt)?;
-    let mut oversized_files = Vec::new();
+    let mut file_sizes = Vec::new();
     let mut pool = Intern::default();
     let mut files = Vec::with_capacity(file_count);
     let mut file_is_overlay = Vec::with_capacity(file_count);
@@ -601,14 +598,7 @@ pub(super) fn load(
             symbol_count: 0,
             flags: u32::from(is_test_rel_path(&path)),
         };
-        if file.line_count >= crate::query::BLOAT_FILE_LINES {
-            oversized_files.push(crate::OversizedFileSignal {
-                rel_path: path.clone(),
-                line_count: file.line_count,
-                size_bytes: u64::try_from(r.get::<_, i64>(5).map_err(sqlite_err)?)
-                    .unwrap_or_default(),
-            });
-        }
+        file_sizes.push(u64::try_from(r.get::<_, i64>(5).map_err(sqlite_err)?).unwrap_or_default());
         file_shas.insert(file.path_str, (files.len() as u32, pool.put(text(r, 3)?)));
         paths.insert(path, files.len() as u32);
         files.push(file);
@@ -618,9 +608,7 @@ pub(super) fn load(
         }
     }
 
-    oversized_files.sort_by_key(|f| std::cmp::Reverse(f.line_count));
-    oversized_files.truncate(25);
-    oversized_files.shrink_to_fit();
+    let file_sizes = file_sizes.into_boxed_slice();
     let mut hidden = Vec::new();
     if !wt.is_empty() {
         let mut stmt = c
@@ -771,7 +759,13 @@ pub(super) fn load(
         return Ok(None);
     };
     let symbol_bytes = packed - pool.mem_bytes();
-    let duplicate_wheels = duplicates(bodies, &symbols, &files, &pool);
+    let dup_groups = bodies
+        .into_iter()
+        .filter_map(|(hash, body)| match body {
+            Body::Many(nodes) => Some((hash.into_boxed_str(), nodes.into_boxed_slice())),
+            Body::One(_) => None,
+        })
+        .collect();
     let mut hubs = Hubs::default();
     let mut legacy_rank = if rank && !fan_in && has_deps {
         vec![0.; symbols.len()]
@@ -1254,8 +1248,8 @@ pub(super) fn load(
     }
     Ok(Some(Loaded {
         csr,
-        oversized_files,
-        duplicate_wheels,
+        file_sizes,
+        dup_groups,
         hub_symbols,
         hub_positions,
         visible_edges,

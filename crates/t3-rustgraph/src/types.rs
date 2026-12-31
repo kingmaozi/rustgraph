@@ -326,6 +326,26 @@ pub struct DuplicateWheelGroup {
     pub locations: Vec<String>,
 }
 
+/// Inclusive thresholds for structural health reports.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct BloatThresholds {
+    pub file_lines: u32,
+    pub func_lines: u32,
+    pub param_count: u32,
+}
+impl BloatThresholds {
+    pub const DEFAULT: Self = Self {
+        file_lines: crate::query::BLOAT_FILE_LINES,
+        func_lines: crate::query::BLOAT_FUNC_LINES,
+        param_count: crate::query::BLOAT_PARAM_COUNT,
+    };
+}
+impl Default for BloatThresholds {
+    fn default() -> Self {
+        Self::DEFAULT
+    }
+}
+
 /// Oversized source file detected by deterministic bloat check.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]

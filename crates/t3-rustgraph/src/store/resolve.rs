@@ -98,6 +98,16 @@ struct Binding {
     owned: bool,
     old_file: Option<String>,
 }
+impl Binding {
+    // A Rust module may re-export its namesake from the value namespace.
+    fn item(&self, src: &str) -> &str {
+        if self.original == "*" && lang_family(src) == LangFamily::Rust && !self.local.is_empty() {
+            member_name(&self.scope)
+        } else {
+            &self.original
+        }
+    }
+}
 fn dir(file: &str) -> &str {
     file.rsplit_once('/').map_or("", |(p, _)| p)
 }
@@ -263,31 +273,38 @@ impl Index {
         }
         // Site ownership is physical (base, overlay or shared revision).
         // Resolve only owners from this scope's visible symbol census.
-        let mut keys = HashMap::<String, HashSet<String>>::new();
-        let mut providers = tx
-            .prepare(&format!(
+        if tx
+            .query_row("SELECT EXISTS(SELECT 1 FROM cg_contract_sites)", [], |r| {
+                r.get::<_, bool>(0)
+            })
+            .map_err(sqlite_err)?
+        {
+            let mut keys = HashMap::<String, HashSet<String>>::new();
+            let mut providers = tx
+                .prepare(&format!(
                 "SELECT owner_symbol_id,contract_key FROM cg_contract_sites c WHERE role='provider'
              AND (contract_key GLOB 'rpc:*' OR evidence_kind='sql_ddl') AND {}",
                 scope.symbol_visible("c", 1)
             ))
-            .map_err(sqlite_err)?;
-        let mut sites = providers.query([wt]).map_err(sqlite_err)?;
-        while let Some(row) = sites.next().map_err(sqlite_err)? {
-            keys.entry(text_field(row, 0)?.into())
-                .or_default()
-                .insert(text_field(row, 1)?.into());
-        }
-        for sym in index.symbols.values().flatten() {
-            if matches!(sym.kind.as_str(), "table" | "view") && sym.exported {
-                index
-                    .sql_defs
-                    .entry(sym.name.to_ascii_lowercase())
+                .map_err(sqlite_err)?;
+            let mut sites = providers.query([wt]).map_err(sqlite_err)?;
+            while let Some(row) = sites.next().map_err(sqlite_err)? {
+                keys.entry(text_field(row, 0)?.into())
                     .or_default()
-                    .push(sym.clone());
+                    .insert(text_field(row, 1)?.into());
             }
-            if let Some(owned) = keys.remove(&sym.id) {
-                for key in owned {
-                    index.providers.entry(key).or_default().push(sym.clone());
+            for sym in index.symbols.values().flatten() {
+                if matches!(sym.kind.as_str(), "table" | "view") && sym.exported {
+                    index
+                        .sql_defs
+                        .entry(sym.name.to_ascii_lowercase())
+                        .or_default()
+                        .push(sym.clone());
+                }
+                if let Some(owned) = keys.remove(&sym.id) {
+                    for key in owned {
+                        index.providers.entry(key).or_default().push(sym.clone());
+                    }
                 }
             }
         }
@@ -506,6 +523,7 @@ impl Index {
         Some((file?, "*".to_owned()))
     }
     fn rust_target(&self, src: &str, name: &str, decl: bool) -> (Option<String>, String) {
+        let name = name.trim_start_matches("::");
         let segments = name.split("::").collect::<Vec<_>>();
         let mut parts = segments.as_slice();
         let missing = || (None, name.rsplit("::").next().unwrap_or("").to_owned());
@@ -817,7 +835,7 @@ impl Index {
                     || (inherit && path == file && b.scope != "mod" && !b.scope.starts_with("mod:"))
             }) {
                 let next = if b.local == item && !item.is_empty() {
-                    b.original.clone()
+                    b.item(&path).to_owned()
                 } else if b.original == "*" && b.local.is_empty() && item != "default" {
                     item.clone()
                 } else if !b.local.is_empty()
@@ -1727,7 +1745,7 @@ impl Index {
                 if qual.is_empty() && b.original == "*" && lang_family(src) == LangFamily::JsTs {
                     "default".to_owned()
                 } else if qual.is_empty() {
-                    b.original.clone()
+                    b.item(src).to_owned()
                 } else if b.original == "*" {
                     tail.to_owned()
                 } else {
@@ -2114,16 +2132,77 @@ pub(super) enum Edit {
 
 pub(super) fn classify_edit(
     tx: &Connection,
+    wt: &str,
     path: &str,
     output: &crate::extract::FileExtraction,
     facts: &[TypeFact],
 ) -> T3Result<Edit> {
-    let mut old=tx.prepare_cached("SELECT symbol_id,target,factory FROM cg_type_facts WHERE worktree_id='' AND rel_path=?1 AND target IS NOT NULL").map_err(sqlite_err)?;
-    let mut rows = old.query([path]).map_err(sqlite_err)?;
+    // Linked revisions salt every symbol and the file anchor with the content hash.
+    // Compare declarations by their stable structural identity before relabelling edges.
+    let mut ids = HashMap::<String, String>::new();
+    if !wt.is_empty() {
+        let new: HashMap<_, _> = output
+            .symbols
+            .iter()
+            .map(|s| {
+                (
+                    (s.qualified_name.as_str(), s.kind.as_str(), s.line_start),
+                    &s.id,
+                )
+            })
+            .collect();
+        if new.len() != output.symbols.len() {
+            return Ok(Edit::Global);
+        }
+        let mut q=tx.prepare_cached("SELECT id,qualified_name,kind,line_start FROM cg_symbols WHERE worktree_id=?1 AND rel_path=?2").map_err(sqlite_err)?;
+        let mut rows = q.query([wt, path]).map_err(sqlite_err)?;
+        while let Some(r) = rows.next().map_err(sqlite_err)? {
+            let Some(id) = new.get(&(
+                text_field(r, 1)?,
+                text_field(r, 2)?,
+                r.get(3).map_err(sqlite_err)?,
+            )) else {
+                return Ok(Edit::Global);
+            };
+            ids.insert(text_field(r, 0)?.into(), (*id).clone());
+        }
+        // A promoted caller can still point directly at a private revision.
+        if tx
+            .query_row(
+                "SELECT EXISTS(SELECT 1 FROM cg_edges WHERE dst_symbol_id IN
+            (SELECT id FROM cg_symbols WHERE worktree_id=?1 AND rel_path=?2)
+            AND worktree_id IN (SELECT source_wt FROM cg_wt_shares WHERE worktree_id=?1))",
+                [wt, path],
+                |r| r.get::<_, bool>(0),
+            )
+            .map_err(sqlite_err)?
+        {
+            return Ok(Edit::Global);
+        }
+        let declared: HashSet<_> = output.symbols.iter().map(|s| &s.id).collect();
+        if let Some(anchor) = output
+            .edges
+            .iter()
+            .map(|e| &e.src_symbol_id)
+            .find(|id| !declared.contains(id))
+        {
+            let mut q=tx.prepare_cached("SELECT DISTINCT src_symbol_id FROM cg_edges WHERE worktree_id=?1 AND src_rel_path=?2").map_err(sqlite_err)?;
+            for old in q
+                .query_map([wt, path], |r| r.get::<_, String>(0))
+                .map_err(sqlite_err)?
+            {
+                ids.entry(old.map_err(sqlite_err)?)
+                    .or_insert_with(|| anchor.clone());
+            }
+        }
+    }
+    let mut old=tx.prepare_cached("SELECT symbol_id,target,factory FROM cg_type_facts WHERE worktree_id=?2 AND rel_path=?1 AND target IS NOT NULL").map_err(sqlite_err)?;
+    let mut rows = old.query([path, wt]).map_err(sqlite_err)?;
     let mut remaining: HashMap<_, _> = facts.iter().map(|f| (f.symbol_id.as_str(), f)).collect();
     while let Some(row) = rows.next().map_err(sqlite_err)? {
-        let id: String = row.get(0).map_err(sqlite_err)?;
-        let Some(f) = remaining.remove(id.as_str()) else {
+        let old_id = text_field(row, 0)?;
+        let id = ids.get(old_id).map_or(old_id, String::as_str);
+        let Some(f) = remaining.remove(id) else {
             return Ok(Edit::Global);
         };
         if f.target != row.get::<_, String>(1).map_err(sqlite_err)?
@@ -2138,13 +2217,14 @@ pub(super) fn classify_edit(
     }
     let mut stmt = tx
         .prepare_cached(
-            "SELECT id,signature,is_exported,visibility FROM cg_symbols WHERE worktree_id='' AND rel_path=?1",
+            "SELECT id,signature,is_exported,visibility FROM cg_symbols WHERE worktree_id=?2 AND rel_path=?1",
         )
         .map_err(sqlite_err)?;
-    let mut rows = stmt.query([path]).map_err(sqlite_err)?;
+    let mut rows = stmt.query([path, wt]).map_err(sqlite_err)?;
     while let Some(row) = rows.next().map_err(sqlite_err)? {
-        let id: String = row.get(0).map_err(sqlite_err)?;
-        let Some(sym) = symbols.remove(id.as_str()) else {
+        let old_id = text_field(row, 0)?;
+        let id = ids.get(old_id).map_or(old_id, String::as_str);
+        let Some(sym) = symbols.remove(id) else {
             return Ok(Edit::Global);
         };
         if sym.signature != row.get::<_, String>(1).map_err(sqlite_err)?
@@ -2206,17 +2286,18 @@ pub(super) fn classify_edit(
             .map(|i| format!("instr(substr(dst_scope_rel,10),?{i})>0"))
             .collect::<Vec<_>>()
             .join(" OR ");
+        let scopes = VisibleScope::for_conn(tx, wt)?.file_scopes(names.len() + 1);
         let referenced: bool = tx
             .query_row(
                 &format!(
-                    "SELECT EXISTS(SELECT 1 FROM cg_edges WHERE {probes})
-             OR EXISTS(SELECT 1 FROM cg_type_facts WHERE worktree_id='' AND target GLOB '@obj:*' AND ({obj_probes}))
-             OR EXISTS(SELECT 1 FROM cg_type_facts WHERE factory=1 AND ({facts}))
-             OR EXISTS(SELECT 1 FROM cg_edges WHERE worktree_id='' AND src_symbol_id IN
-                 (SELECT symbol_id FROM cg_type_facts WHERE has_receiver=1 AND +worktree_id='')
+                    "SELECT EXISTS(SELECT 1 FROM cg_edges WHERE worktree_id IN ({scopes}) AND ({probes}))
+             OR EXISTS(SELECT 1 FROM cg_type_facts WHERE worktree_id IN ({scopes}) AND target GLOB '@obj:*' AND ({obj_probes}))
+             OR EXISTS(SELECT 1 FROM cg_type_facts WHERE worktree_id IN ({scopes}) AND factory=1 AND ({facts}))
+             OR EXISTS(SELECT 1 FROM cg_edges WHERE worktree_id IN ({scopes}) AND src_symbol_id IN
+                 (SELECT symbol_id FROM cg_type_facts WHERE has_receiver=1 AND +worktree_id IN ({scopes}))
                  AND dst_scope_rel GLOB '@factory:*' AND ({receivers}))"
                 ),
-                rusqlite::params_from_iter(names),
+                rusqlite::params_from_iter(names.into_iter().chain([wt])),
                 |r| r.get(0),
             )
             .map_err(sqlite_err)?;
@@ -2225,27 +2306,45 @@ pub(super) fn classify_edit(
         }
     }
     // IDs include line_start, so exact identity also preserves hub locations.
-    if same_edges(tx, path, output, false)? {
-        Ok(Edit::ReuseEdges {
-            added_symbols: !symbols.is_empty(),
-        })
-    } else if same_edges(tx, path, output, true)? {
-        Ok(Edit::Local)
-    } else {
-        Ok(Edit::Global)
+    let reuse = same_edges(tx, wt, path, output, &ids, false)?;
+    if !reuse && !same_edges(tx, wt, path, output, &ids, true)? {
+        return Ok(Edit::Global);
     }
+    for (old, new) in ids {
+        if reuse {
+            tx.prepare_cached(
+                "UPDATE cg_edges SET src_symbol_id=?1 WHERE src_symbol_id=?2 AND worktree_id=?3",
+            )
+            .and_then(|mut q| q.execute([&new, &old, wt]))
+            .map_err(sqlite_err)?;
+        }
+        tx.prepare_cached(
+            "UPDATE cg_edges SET dst_symbol_id=?1 WHERE dst_symbol_id=?2 AND worktree_id=?3",
+        )
+        .and_then(|mut q| q.execute([&new, &old, wt]))
+        .map_err(sqlite_err)?;
+    }
+    Ok(if reuse {
+        Edit::ReuseEdges {
+            added_symbols: !symbols.is_empty(),
+        }
+    } else {
+        Edit::Local
+    })
 }
 
 fn same_edges(
     tx: &Connection,
+    wt: &str,
     path: &str,
     output: &crate::extract::FileExtraction,
+    ids: &HashMap<String, String>,
     bindings_only: bool,
 ) -> T3Result<bool> {
     let mut stmt=tx.prepare_cached("SELECT edge_kind,dst_name,dst_qualifier,dst_scope_rel,src_symbol_id,line,confidence
-        FROM cg_edges WHERE worktree_id='' AND src_rel_path=?1 AND (?2=0 OR edge_kind IN ('imports','extends','implements')) ORDER BY id").map_err(sqlite_err)?;
+        FROM cg_edges WHERE worktree_id=?3 AND src_rel_path=?1 AND (?2=0 OR edge_kind IN ('imports','extends','implements')) ORDER BY id").map_err(sqlite_err)?;
     let mut rows = stmt
-        .query(params![path, bindings_only])
+        .query(params![path, bindings_only, wt])
         .map_err(sqlite_err)?;
     for e in output.edges.iter().filter(|e| {
         !bindings_only || matches!(e.edge_kind.as_str(), "imports" | "extends" | "implements")
@@ -2272,6 +2371,13 @@ fn same_edges(
             {
                 continue;
             }
+            if i == 4
+                && stored
+                    .as_ref()
+                    .is_ok_and(|old| ids.get(*old).is_some_and(|new| new == *value))
+            {
+                continue;
+            }
             if stored != Ok(*value) {
                 return Ok(false);
             }
@@ -2294,29 +2400,39 @@ fn inherited_overrides(
     wt: &str,
     index: &Index,
     restored: &HashSet<String>,
+    rebindings: &InheritedRebindings,
+    candidates: Option<&HashSet<String>>,
 ) -> T3Result<(HashSet<String>, HashSet<String>)> {
-    let rebindings = InheritedRebindings::load(tx, wt)?;
-    let mut counts = HashMap::<String, (bool, usize)>::new();
-    let mut stmt = tx
-        .prepare(&format!(
-            "SELECT src_rel_path,src_symbol_id,edge_kind,dst_name,dst_qualifier,
-                dst_scope_rel,dst_symbol_id,dst_rel_path,id
-         FROM cg_edges WHERE worktree_id<>?1 AND {}",
-            VisibleScope::for_conn(tx, wt)?.edge_visible("cg_edges", 1)
-        ))
-        .map_err(sqlite_err)?;
-    let mut rows = stmt.query([wt]).map_err(sqlite_err)?;
+    let mut counts = HashMap::<String, (bool, bool)>::new();
+    let filter = if candidates.is_some() {
+        "AND src_rel_path IN (SELECT value FROM json_each(?2))"
+    } else {
+        ""
+    };
+    let mut stmt=tx.prepare(&format!("SELECT src_rel_path,src_symbol_id,edge_kind,dst_name,dst_qualifier,
+                dst_scope_rel,dst_symbol_id,dst_rel_path,id,worktree_id
+         FROM cg_edges WHERE worktree_id IN (SELECT '' UNION SELECT source_wt FROM cg_wt_shares WHERE worktree_id=?1)
+         AND src_rel_path NOT IN (SELECT rel_path FROM cg_files WHERE worktree_id=?1) {filter}")).map_err(sqlite_err)?;
+    let mut rows = if let Some(paths) = candidates {
+        stmt.query(params![wt, json!(paths).to_string()])
+    } else {
+        stmt.query([wt])
+    }
+    .map_err(sqlite_err)?;
     while let Some(r) = rows.next().map_err(sqlite_err)? {
         let text = |i| text_field(r, i);
         let src = text(0)?;
+        if text(9)? != rebindings.shared_path(src) || counts.get(src) == Some(&(true, true)) {
+            continue;
+        }
         let kind = text(2)?;
         let (sym, path) = if kind == "imports" {
             let id: i64 = r.get(8).map_err(sqlite_err)?;
-            let Some(b) = index
-                .imports
-                .get(src)
-                .and_then(|bs| bs.iter().find(|b| b.id == id))
-            else {
+            let (local, scope) = (text(4)?, text(5)?);
+            let Some(b) = index.imports.get(src).and_then(|bs| {
+                bs.iter()
+                    .find(|b| b.id == id || (b.owned && b.local == local && b.scope == scope))
+            }) else {
                 continue;
             };
             index.import_target(src, b)
@@ -2342,7 +2458,7 @@ fn inherited_overrides(
             && (sym.is_some_and(|s| s.id == id)
                 || (sym.is_none() && index.suppress_builtin(src, text(3)?, text(4)?)));
         let (changed, surviving) = counts.entry(src.into()).or_default();
-        *surviving += usize::from(!suppress);
+        *surviving |= !suppress;
         if suppress
             || raw.is_some_and(|d| rebindings.hidden.contains(d))
             || effective != sym.map(|s| s.id.as_str())
@@ -2355,7 +2471,7 @@ fn inherited_overrides(
     let mut empty = HashSet::new();
     for (path, (changed, surviving)) in counts {
         if changed {
-            if surviving == 0 && !restored.contains(&path) {
+            if !surviving && !restored.contains(&path) {
                 empty.insert(path);
             } else {
                 sources.insert(path);
@@ -2377,7 +2493,7 @@ impl Index {
         let sym = unique(
             b.files
                 .iter()
-                .flat_map(|f| self.exported(f, &b.original, "imports")),
+                .flat_map(|f| self.exported(f, b.item(src), "imports")),
         );
         let path = unique(b.files.iter())
             .map(String::as_str)
@@ -2476,16 +2592,20 @@ fn shadow_refs(
     tx: &Connection,
     wt: &str,
     index: &Index,
-    dirty: &HashSet<String>,
+    (dirty, reused): (&HashSet<String>, &HashSet<String>),
+    aliases: &InheritedRebindings,
     guard: &SafePathGuard,
+    full: bool,
 ) -> T3Result<Vec<(String, crate::extract::ExtractedEdge)>> {
+    let mut scan_all = full;
     let mut shadows = HashMap::<LangFamily, HashSet<&str>>::new();
     for sym in index.symbols.values().flatten() {
-        if (wt.is_empty() && !dirty.contains(&sym.file)) || !accepts("type_ref", &sym.kind) {
+        if !accepts("type_ref", &sym.kind) {
             continue;
         }
         let family = lang_family(&sym.file);
         if builtin(family, &sym.name) {
+            scan_all |= dirty.contains(&sym.file);
             shadows.entry(family).or_default().insert(&sym.name);
         }
     }
@@ -2504,7 +2624,9 @@ fn shadow_refs(
     while let Some(row) = files.next().map_err(sqlite_err)? {
         let path = text_field(row, 0)?;
         let physical = text_field(row, 2)?;
-        if physical == wt && dirty.contains(path) {
+        if (!scan_all && !dirty.contains(path))
+            || (physical == wt && dirty.contains(path) && !reused.contains(path))
+        {
             continue;
         }
         let Some(lang) = crate::census::classify_source_path(path) else {
@@ -2522,6 +2644,11 @@ fn shadow_refs(
         if !names.iter().any(|n| source.contains(n)) || sha256_hex(&bytes) != text_field(row, 1)? {
             continue;
         }
+        let edge_wt = if !wt.is_empty() && aliases.has_override(path) {
+            wt
+        } else {
+            physical
+        };
         let parsed = crate::extract::extract_file(physical, path, lang, source)?;
         for mut e in parsed.edges.into_iter().filter(|e| {
             e.edge_kind == crate::EdgeKind::TypeRef && names.contains(e.dst_name.as_str())
@@ -2537,7 +2664,7 @@ fn shadow_refs(
             // In particular, don't clone an inherited edge set for those.
             if !index.suppress_builtin(path,&e.dst_name,&e.dst_qualifier)
                 && !tx.prepare_cached("SELECT EXISTS(SELECT 1 FROM cg_edges WHERE worktree_id=?1 AND src_symbol_id=?2 AND edge_kind='type_ref' AND dst_scope_rel=?3)")
-                    .map_err(sqlite_err)?.query_row(params![physical,e.src_symbol_id,e.dst_scope_rel],|r|r.get::<_,bool>(0)).map_err(sqlite_err)?{
+                    .map_err(sqlite_err)?.query_row(params![edge_wt,e.src_symbol_id,e.dst_scope_rel],|r|r.get::<_,bool>(0)).map_err(sqlite_err)?{
                 refs.push((path.to_owned(),e));
             }
         }
@@ -2545,18 +2672,95 @@ fn shadow_refs(
     Ok(refs)
 }
 
+// A retained override may have pruned a physical type reference when it
+// resolved to its own declaration or to a builtin in an earlier generation.
+fn restore_pruned_refs(
+    tx: &Connection,
+    wt: &str,
+    index: &Index,
+    aliases: &InheritedRebindings,
+    existing: &HashSet<String>,
+    sources: &HashSet<String>,
+) -> T3Result<()> {
+    let mut retained: Vec<_> = existing.intersection(sources).collect();
+    if retained.is_empty() {
+        return Ok(());
+    }
+    retained.sort_unstable();
+    let mut probe=tx.prepare_cached(
+        "SELECT p.id,p.src_symbol_id,p.dst_name,p.dst_qualifier,p.dst_scope_rel
+         FROM cg_edges p WHERE p.worktree_id=?1 AND p.src_rel_path=?2 AND p.edge_kind='type_ref'
+         AND NOT EXISTS(SELECT 1 FROM cg_edges o WHERE o.worktree_id=?3 AND o.src_rel_path=?2
+             AND o.edge_kind='type_ref' AND o.src_symbol_id=p.src_symbol_id AND o.dst_name=p.dst_name
+             AND o.dst_qualifier=p.dst_qualifier AND o.dst_scope_rel=p.dst_scope_rel AND o.line=p.line)
+         ORDER BY p.id").map_err(sqlite_err)?;
+    let mut missing = Vec::<i64>::new();
+    for path in retained {
+        let mut rows = probe
+            .query([aliases.shared_path(path), path, wt])
+            .map_err(sqlite_err)?;
+        while let Some(row) = rows.next().map_err(sqlite_err)? {
+            let src = text_field(row, 1)?;
+            let name = text_field(row, 2)?;
+            let qual = text_field(row, 3)?;
+            let sym = index.resolve(path, src, "type_ref", name, qual, text_field(row, 4)?);
+            if sym.is_some_and(|s| s.id == src)
+                || (sym.is_none() && index.suppress_builtin(path, name, qual))
+            {
+                continue;
+            }
+            missing.push(row.get(0).map_err(sqlite_err)?);
+        }
+    }
+    // Finish the probes before mutating their source table.
+    for id in missing {
+        tx.prepare_cached(
+            "INSERT INTO cg_edges(worktree_id,src_symbol_id,src_rel_path,dst_name,
+             dst_qualifier,dst_scope_rel,edge_kind,line,confidence)
+             SELECT ?1,src_symbol_id,src_rel_path,dst_name,dst_qualifier,dst_scope_rel,
+             edge_kind,line,confidence FROM cg_edges WHERE id=?2",
+        )
+        .and_then(|mut q| q.execute(params![wt, id]))
+        .map_err(sqlite_err)?;
+    }
+    Ok(())
+}
+
+fn incremental_probes(column: &str, qualifiers: bool, rust_modules: bool) -> String {
+    let receivers = if !qualifiers {
+        String::new()
+    } else {
+        format!(
+            " UNION SELECT {column} FROM cg_edges WHERE worktree_id=?1 AND edge_kind='calls' AND dst_qualifier IN (SELECT value FROM json_each(?5))"
+        )
+    };
+    let module_edges = if !rust_modules {
+        String::new()
+    } else {
+        format!(" UNION SELECT {column} FROM cg_edges WHERE worktree_id=?1 AND edge_kind IN ('calls','type_ref')
+          AND dst_scope_rel<>'' AND src_rel_path GLOB '*.rs'
+          AND (dst_scope_rel IN (SELECT value FROM json_each(?6))
+               OR EXISTS (SELECT 1 FROM json_each(?6) p WHERE instr(dst_scope_rel,p.value||'::')=1))")
+    };
+    format!(
+            "
+        SELECT {column} FROM cg_edges WHERE worktree_id=?1 AND src_rel_path IN (SELECT value FROM json_each(?2))
+        UNION SELECT {column} FROM cg_edges WHERE worktree_id=?1 AND src_symbol_id IN (SELECT symbol_id FROM cg_type_facts WHERE has_receiver=1 AND +worktree_id=?1) AND (dst_scope_rel GLOB '@factory:*' OR dst_scope_rel GLOB '@variant:*' OR dst_scope_rel GLOB '@field:*')
+        UNION SELECT {column} FROM cg_edges WHERE worktree_id=?1 AND dst_rel_path IN (SELECT value FROM json_each(?3))
+        UNION SELECT {column} FROM cg_edges WHERE worktree_id=?1 AND dst_name IN (SELECT value FROM json_each(?4)){receivers}{module_edges}")
+}
+
 pub(super) fn resolve_edges(
     tx: &Connection,
-    (manifest, guard): (&ManifestIndex, &SafePathGuard),
+    (manifest, guard, aliases): (&ManifestIndex, &SafePathGuard, &mut InheritedRebindings),
     wt: &str,
-    dirty: &HashSet<String>,
+    (dirty, reused): (&HashSet<String>, &HashSet<String>),
     removed_names: &HashSet<String>,
     full: bool,
     local: bool,
 ) -> T3Result<usize> {
-    let full = full || !wt.is_empty();
     let mut pruned = 0;
-    if !wt.is_empty() {
+    if !wt.is_empty() && full {
         pruned=tx.execute("DELETE FROM cg_edges WHERE worktree_id=?1 AND src_rel_path NOT IN (SELECT rel_path FROM cg_files WHERE worktree_id=?1)",[wt]).map_err(sqlite_err)?;
     }
     let mut index = Index::load(tx, wt, manifest, local.then_some(dirty))?;
@@ -2564,63 +2768,8 @@ pub(super) fn resolve_edges(
         if local || (full && wt.is_empty() && index.files.iter().all(|p| dirty.contains(p))) {
             Vec::new()
         } else {
-            shadow_refs(tx, wt, &index, dirty, guard)?
+            shadow_refs(tx, wt, &index, (dirty, reused), aliases, guard, full)?
         };
-    let mut sources = HashSet::new();
-    if !wt.is_empty() {
-        let paths = restored
-            .iter()
-            .map(|(path, _)| path.clone())
-            .collect::<HashSet<_>>();
-        let (clones, empty) = inherited_overrides(tx, wt, &index, &paths)?;
-        sources = clones;
-        if !empty.is_empty() {
-            for path in empty {
-                materialize_empty_overlay_file(tx, wt, &path, guard)?;
-            }
-            index = Index::load(tx, wt, manifest, None)?;
-            sources.extend(inherited_overrides(tx, wt, &index, &paths)?.0);
-        }
-        for path in &paths {
-            if !tx
-                .query_row(
-                    "SELECT EXISTS(SELECT 1 FROM cg_files WHERE worktree_id=?1 AND rel_path=?2)",
-                    [wt, path],
-                    |r| r.get::<_, bool>(0),
-                )
-                .map_err(sqlite_err)?
-            {
-                sources.insert(path.clone());
-            }
-        }
-        if !sources.is_empty() {
-            tx.execute(
-                "INSERT INTO cg_edges(worktree_id,src_symbol_id,src_rel_path,dst_name,
-                    dst_qualifier,dst_scope_rel,edge_kind,line,confidence)
-                 SELECT ?1,src_symbol_id,src_rel_path,dst_name,dst_qualifier,dst_scope_rel,
-                    edge_kind,line,confidence FROM cg_edges
-                 WHERE worktree_id=COALESCE((SELECT source_wt FROM cg_wt_shares WHERE worktree_id=?1 AND rel_path=cg_edges.src_rel_path),'') AND src_rel_path IN (SELECT value FROM json_each(?2)) ORDER BY id",
-                params![wt,json!(sources).to_string()]
-            ).map_err(sqlite_err)?;
-            index = Index::load(tx, wt, manifest, None)?;
-        }
-    }
-    for (path, e) in restored {
-        tx.prepare_cached("INSERT INTO cg_edges(worktree_id,src_symbol_id,src_rel_path,dst_name,dst_qualifier,dst_scope_rel,edge_kind,line,confidence)
-        VALUES(?1,?2,?3,?4,?5,?6,'type_ref',?7,?8)")
-        .map_err(sqlite_err)?.execute(params![wt,e.src_symbol_id,path,e.dst_name,e.dst_qualifier,e.dst_scope_rel,e.line,e.confidence]).map_err(sqlite_err)?;
-    }
-    let mut write_edge = tx
-        .prepare(
-            "UPDATE cg_edges SET dst_symbol_id=?1,dst_rel_path=?2
-         WHERE id=?3 AND (dst_symbol_id IS NOT ?1 OR dst_rel_path IS NOT ?2)",
-        )
-        .map_err(sqlite_err)?;
-    let mut update = |id: i64, symbol: Option<&Symbol>, file: Option<&str>| {
-        write_edge
-            .execute(params![symbol.map(|s| &s.id), file, id])
-            .map_err(sqlite_err)
-    };
     let (mut affected, descendant_quals) = if local {
         (dirty.clone(), HashSet::new())
     } else if full {
@@ -2633,62 +2782,15 @@ pub(super) fn resolve_edges(
     } else {
         HashSet::new()
     };
-    for (src, bindings) in &index.imports {
-        if !full && !affected.contains(src) {
-            continue;
-        }
-        for b in bindings.iter().filter(|b| b.owned) {
-            let (sym, path) = index.import_target(src, b);
-            update(b.id, sym, path)?;
-        }
-    }
-    // The incremental branch probes indexed source, previous destination and exact
-    // name keys. Materialize IDs before updating the destination index.
-
-    let select =
-        "SELECT id,src_rel_path,edge_kind,dst_name,dst_qualifier,dst_scope_rel,dst_symbol_id IS NULL AND dst_rel_path IS NULL,src_symbol_id FROM cg_edges
-                WHERE worktree_id=?1 AND edge_kind<>'imports'";
-    let receivers = if descendant_quals.is_empty() {
-        ""
-    } else {
-        " UNION SELECT id FROM cg_edges WHERE worktree_id=?1 AND edge_kind='calls' AND dst_qualifier IN (SELECT value FROM json_each(?5))"
-    };
     let modules = if full || local {
         HashSet::new()
     } else {
         dirty_rust_modules(&index, dirty, &affected)
     };
 
-    let module_edges = if modules.is_empty() {
-        ""
-    } else {
-        " UNION SELECT id FROM cg_edges WHERE worktree_id=?1 AND edge_kind IN ('calls','type_ref')
-          AND dst_scope_rel<>'' AND src_rel_path GLOB '*.rs'
-          AND (dst_scope_rel IN (SELECT value FROM json_each(?6))
-               OR EXISTS (SELECT 1 FROM json_each(?6) p WHERE instr(dst_scope_rel,p.value||'::')=1))"
-    };
-    let incremental=format!(
-            "{select} AND id IN (
-        SELECT id FROM cg_edges WHERE worktree_id=?1 AND src_rel_path IN (SELECT value FROM json_each(?2))
-        UNION SELECT id FROM cg_edges WHERE worktree_id=?1 AND src_symbol_id IN (SELECT symbol_id FROM cg_type_facts WHERE has_receiver=1 AND +worktree_id=?1) AND (dst_scope_rel GLOB '@factory:*' OR dst_scope_rel GLOB '@variant:*' OR dst_scope_rel GLOB '@field:*')
-        UNION SELECT id FROM cg_edges WHERE worktree_id=?1 AND dst_rel_path IN (SELECT value FROM json_each(?3))
-        UNION SELECT id FROM cg_edges WHERE worktree_id=?1 AND dst_name IN (SELECT value FROM json_each(?4)){receivers}{module_edges})");
-    let local_sql = format!("{select} AND src_rel_path IN (SELECT value FROM json_each(?2))");
-    let mut stmt = tx
-        .prepare(if full {
-            select
-        } else if local {
-            &local_sql
-        } else {
-            &incremental
-        })
-        .map_err(sqlite_err)?;
-    let mut rows = if full {
-        stmt.query([wt])
-    } else if local {
-        stmt.query(params![wt, json!(dirty).to_string()])
-    } else {
-        let mut changed_names = removed_names.clone();
+    let mut changed_names = HashSet::new();
+    if !full && !local {
+        changed_names = removed_names.clone();
         changed_names.extend(macro_names);
         if !removed_names.is_empty() && dirty.iter().any(|p| lang_family(p) == LangFamily::CCpp) {
             for name in removed_names {
@@ -2732,6 +2834,180 @@ pub(super) fn resolve_edges(
                 }
             }
         }
+    }
+    let mut sources = HashSet::new();
+    if !wt.is_empty() && !local {
+        let existing = if full {
+            HashSet::new()
+        } else {
+            aliases.overrides()
+        };
+        let mut candidates = existing.clone();
+        if !full {
+            // Reuse the same indexed probes for physical sources and private updates.
+            let mut q = tx
+                .prepare(&incremental_probes(
+                    "src_rel_path",
+                    !descendant_quals.is_empty(),
+                    !modules.is_empty(),
+                ))
+                .map_err(sqlite_err)?;
+            let filters = [
+                json!(affected),
+                json!(dirty),
+                json!(changed_names),
+                json!(descendant_quals),
+                json!(modules),
+            ]
+            .map(|x| x.to_string());
+            let n = q.parameter_count();
+            for scope in
+                std::iter::once("").chain(aliases.shared_sources.iter().map(String::as_str))
+            {
+                let args = std::iter::once(scope)
+                    .chain(filters.iter().map(String::as_str))
+                    .take(n);
+                for row in q
+                    .query_map(rusqlite::params_from_iter(args), |r| r.get::<_, String>(0))
+                    .map_err(sqlite_err)?
+                {
+                    candidates.insert(row.map_err(sqlite_err)?);
+                }
+            }
+        }
+        let paths = restored
+            .iter()
+            .map(|(path, _)| path.clone())
+            .collect::<HashSet<_>>();
+        candidates.extend(paths.iter().cloned());
+        let (clones, empty) = inherited_overrides(
+            tx,
+            wt,
+            &index,
+            &paths,
+            aliases,
+            (!full).then_some(&candidates),
+        )?;
+        sources = clones;
+        if !empty.is_empty() {
+            for path in empty {
+                materialize_empty_overlay_file(tx, wt, &path, guard)?;
+            }
+            index = Index::load(tx, wt, manifest, None)?;
+            *aliases = InheritedRebindings::load(tx, wt)?;
+            sources = inherited_overrides(tx, wt, &index, &paths, aliases, None)?.0;
+        }
+        for path in &paths {
+            if !tx
+                .query_row(
+                    "SELECT EXISTS(SELECT 1 FROM cg_files WHERE worktree_id=?1 AND rel_path=?2)",
+                    [wt, path],
+                    |r| r.get::<_, bool>(0),
+                )
+                .map_err(sqlite_err)?
+            {
+                sources.insert(path.clone());
+            }
+        }
+        // References restored from source have no corresponding physical row.
+        // Keep them across unrelated edits while their shadow still exists.
+        if !existing.is_empty() {
+            let mut q=tx.prepare("SELECT src_rel_path,dst_name,dst_qualifier FROM cg_edges WHERE worktree_id=?1 AND edge_kind='type_ref' AND src_rel_path IN (SELECT value FROM json_each(?2))").map_err(sqlite_err)?;
+            let mut rows = q
+                .query(params![wt, json!(existing).to_string()])
+                .map_err(sqlite_err)?;
+            while let Some(r) = rows.next().map_err(sqlite_err)? {
+                let (src, name, qual) = (text_field(r, 0)?, text_field(r, 1)?, text_field(r, 2)?);
+                if builtin(lang_family(src), name) && !index.suppress_builtin(src, name, qual) {
+                    sources.insert(src.into());
+                }
+            }
+        }
+        for path in existing.difference(&sources) {
+            // A later insert can reuse a deleted rowid. These imports are now inherited.
+            if let Some(bindings) = index.imports.get_mut(path) {
+                for b in bindings {
+                    b.owned = false;
+                }
+            }
+            pruned += tx
+                .prepare_cached("DELETE FROM cg_edges WHERE worktree_id=?1 AND src_rel_path=?2")
+                .and_then(|mut q| q.execute([wt, path]))
+                .map_err(sqlite_err)?;
+        }
+        let mut reload = false;
+        let mut additions: Vec<_> = sources.difference(&existing).collect();
+        additions.sort_unstable();
+        for path in additions {
+            tx.prepare_cached(
+                "INSERT INTO cg_edges(worktree_id,src_symbol_id,src_rel_path,dst_name,
+                    dst_qualifier,dst_scope_rel,edge_kind,line,confidence)
+                 SELECT ?1,src_symbol_id,src_rel_path,dst_name,dst_qualifier,dst_scope_rel,
+                    edge_kind,line,confidence FROM cg_edges
+                 WHERE worktree_id=?2 AND src_rel_path=?3 ORDER BY id",
+            )
+            .and_then(|mut q| q.execute([wt, aliases.shared_path(path), path]))
+            .map_err(sqlite_err)?;
+            reload |= index.imports.contains_key(path);
+        }
+        affected.extend(sources.iter().cloned());
+
+        if reload {
+            index = Index::load(tx, wt, manifest, None)?;
+        }
+        restore_pruned_refs(tx, wt, &index, aliases, &existing, &sources)?;
+        aliases.set_overrides(sources.clone());
+    }
+    for (path, e) in restored {
+        affected.insert(path.clone());
+        if tx.prepare_cached("SELECT EXISTS(SELECT 1 FROM cg_edges WHERE worktree_id=?1 AND src_symbol_id=?2 AND edge_kind='type_ref' AND dst_scope_rel=?3)").and_then(|mut q|q.query_row(params![wt,e.src_symbol_id,e.dst_scope_rel],|r|r.get::<_,bool>(0))).map_err(sqlite_err)?{continue}
+        tx.prepare_cached("INSERT INTO cg_edges(worktree_id,src_symbol_id,src_rel_path,dst_name,dst_qualifier,dst_scope_rel,edge_kind,line,confidence)
+        VALUES(?1,?2,?3,?4,?5,?6,'type_ref',?7,?8)")
+        .map_err(sqlite_err)?.execute(params![wt,e.src_symbol_id,path,e.dst_name,e.dst_qualifier,e.dst_scope_rel,e.line,e.confidence]).map_err(sqlite_err)?;
+    }
+    let mut write_edge = tx
+        .prepare(
+            "UPDATE cg_edges SET dst_symbol_id=?1,dst_rel_path=?2
+         WHERE id=?3 AND (dst_symbol_id IS NOT ?1 OR dst_rel_path IS NOT ?2)",
+        )
+        .map_err(sqlite_err)?;
+    let mut update = |id: i64, symbol: Option<&Symbol>, file: Option<&str>| {
+        write_edge
+            .execute(params![symbol.map(|s| &s.id), file, id])
+            .map_err(sqlite_err)
+    };
+    for (src, bindings) in &index.imports {
+        if !full && !affected.contains(src) {
+            continue;
+        }
+        for b in bindings.iter().filter(|b| b.owned) {
+            let (sym, path) = index.import_target(src, b);
+            update(b.id, sym, path)?;
+        }
+    }
+    // The incremental branch probes indexed source, previous destination and exact
+    // name keys. Materialize IDs before updating the destination index.
+
+    let select =
+        "SELECT id,src_rel_path,edge_kind,dst_name,dst_qualifier,dst_scope_rel,dst_symbol_id IS NULL AND dst_rel_path IS NULL,src_symbol_id FROM cg_edges
+                WHERE worktree_id=?1 AND edge_kind<>'imports'";
+    let probes = incremental_probes("id", !descendant_quals.is_empty(), !modules.is_empty());
+    let incremental = format!("{select} AND id IN ({probes})");
+    let local_sql = format!("{select} AND src_rel_path IN (SELECT value FROM json_each(?2))");
+    let mut stmt = tx
+        .prepare(if full {
+            select
+        } else if local {
+            &local_sql
+        } else {
+            &incremental
+        })
+        .map_err(sqlite_err)?;
+    let mut rows = if full {
+        stmt.query([wt])
+    } else if local {
+        stmt.query(params![wt, json!(dirty).to_string()])
+    } else {
         let args = params![
             wt,
             json!(affected).to_string(),
@@ -2813,6 +3089,7 @@ pub(super) fn resolve_edges(
                 materialize_empty_overlay_file(tx, wt, &path, guard)?;
             }
             index = Index::load(tx, wt, manifest, None)?;
+            *aliases = InheritedRebindings::load(tx, wt)?;
         }
     }
     if !local {

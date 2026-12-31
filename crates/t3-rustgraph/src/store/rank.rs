@@ -6,6 +6,7 @@ pub(super) fn compute_and_store_pagerank(
     wt: &str,
     now: i64,
     full: bool,
+    aliases: &InheritedRebindings,
 ) -> T3Result<()> {
     let scope = VisibleScope::for_conn(tx, wt)?;
     let mut symbols = tx
@@ -26,7 +27,7 @@ pub(super) fn compute_and_store_pagerank(
         .collect();
     // Inherited calls into an overridden file follow the same qualified symbol
     // and kind as the skeleton query. Tombstones have no replacement.
-    let aliases = InheritedRebindings::load(tx, wt)?;
+
     for (base, target) in &aliases.base_to_overlay {
         if let Some(&i) = index.get(target.as_str()) {
             index.insert(base, i);

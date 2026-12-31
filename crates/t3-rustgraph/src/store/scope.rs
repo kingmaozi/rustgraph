@@ -161,11 +161,26 @@ pub(crate) struct InheritedRebindings {
     pub(crate) hidden: HashSet<String>,
 }
 impl InheritedRebindings {
+    pub(crate) fn has_override(&self, path: &str) -> bool {
+        self.edge_override_paths.contains(path)
+    }
+    pub(super) fn shared_path(&self, path: &str) -> &str {
+        self.shared_paths.get(path).map_or("", String::as_str)
+    }
+    pub(super) fn overrides(&self) -> HashSet<String> {
+        self.edge_override_paths
+            .difference(&self.owned_files)
+            .cloned()
+            .collect()
+    }
+    pub(super) fn set_overrides(&mut self, paths: HashSet<String>) {
+        self.edge_override_paths = paths;
+    }
     // Mirrors VisibleScope::edge_visible, including paths overridden by edges alone.
     pub(crate) fn is_edge_visible(&self, wt: &str, edge_wt: &str, path: &str) -> bool {
         edge_wt == wt
             || (!self.owned_files.contains(path)
-                && !self.edge_override_paths.contains(path)
+                && !self.has_override(path)
                 && edge_wt == self.shared_paths.get(path).map_or("", String::as_str))
     }
 

@@ -23,9 +23,9 @@ pub use store::{
     legacy_codegraph_dir_for, rustgraph_dir_for,
 };
 pub use types::{
-    BloatReport, CodeGraphStatus, DuplicateWheelGroup, EdgeHit, EdgeKind, ImpactReport, Language,
-    ModuleCycle, ModuleSummary, OversizedFileSignal, OversizedSymbolSignal, ProjectSkeleton,
-    RustGraphStatus, SymbolHit, SymbolKind, SyncReport,
+    BloatReport, BloatThresholds, CodeGraphStatus, DuplicateWheelGroup, EdgeHit, EdgeKind,
+    ImpactReport, Language, ModuleCycle, ModuleSummary, OversizedFileSignal, OversizedSymbolSignal,
+    ProjectSkeleton, RustGraphStatus, SymbolHit, SymbolKind, SyncReport,
 };
 
 /// Crate version exported for CLI diagnostics.

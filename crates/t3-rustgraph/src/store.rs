@@ -173,9 +173,17 @@ impl ReadState {
     }
 }
 
+#[derive(Default)]
+pub(crate) struct HealthCache {
+    generation: (String, i64, i64, u64),
+    pub cycles: Option<Vec<crate::ModuleCycle>>,
+    pub bloat: HashMap<crate::BloatThresholds, crate::BloatReport>,
+}
+
 /// Handle to a project-bound SQLite RustGraph (`graph.sqlite`).
 pub struct RustGraph {
     read_state: std::cell::RefCell<ReadState>,
+    health: std::cell::RefCell<HealthCache>,
     pub(crate) lock_busy: bool,
     pub(crate) conn: Connection,
     pub(crate) synced_changes: u64,
@@ -371,11 +379,35 @@ impl RustGraph {
         Self::finish_open(conn, db_path, identity, true).map(Some)
     }
 
+    pub(crate) fn health_cache(&self) -> T3Result<std::cell::RefMut<'_, HealthCache>> {
+        let state = self.read_state.borrow();
+        let schema = if self.read_only {
+            state.schema_cookie
+        } else {
+            cookie(&self.conn, "PRAGMA schema_version")?
+        };
+        let data = state.data_cookie;
+        let generation = (
+            state.active_worktree_id.clone(),
+            schema,
+            data,
+            self.conn.total_changes(),
+        );
+        let mut cache = self.health.borrow_mut();
+        if cache.generation != generation {
+            *cache = HealthCache {
+                generation,
+                ..Default::default()
+            }
+        }
+        Ok(cache)
+    }
+
     // Pin the read generation before comparing cookies. Nested consumers
     // share the outer transaction and its already resolved storage scope.
     pub(crate) fn read_snapshot(&self) -> T3Result<ReadSnapshot<'_>> {
         let snap = ReadSnapshot::begin(&self.conn)?;
-        if !self.read_only || !snap.owns_tx() {
+        if !snap.owns_tx() {
             return Ok(snap);
         }
         let data = cookie(&self.conn, "PRAGMA data_version")?;
@@ -385,7 +417,13 @@ impl RustGraph {
         let schema = cookie(&self.conn, "PRAGMA schema_version")?;
         let mut state = self.read_state.borrow_mut();
         if schema != state.schema_cookie {
-            *state = ReadState::load(&self.conn, &self.public_worktree_id, true, data, schema)?;
+            *state = ReadState::load(
+                &self.conn,
+                &self.public_worktree_id,
+                self.read_only,
+                data,
+                schema,
+            )?;
         } else {
             if self.is_linked_worktree && state.layout.has_worktrees {
                 state.active_worktree_id = storage_id(&self.conn, &self.public_worktree_id)?;
@@ -483,6 +521,7 @@ impl RustGraph {
         Ok(Self {
             public_worktree_id,
             read_state: std::cell::RefCell::new(state),
+            health: Default::default(),
             lock_busy: false,
             synced_changes: conn.total_changes(),
             conn,
@@ -534,31 +573,43 @@ impl RustGraph {
             Err(err) => return Err(err),
         };
 
-        let (conn, (report, head), changed) = sync_database(&dir, |conn| {
-            let result = if wt.is_linked_worktree {
-                let base_root = identity.canonical_project_path();
-                if base_needs_sync(conn, base_root)? {
-                    let (_, base_head) = sync_tree_scope(conn, base_root, "", None)?;
-                    cochange::refresh(conn, base_root, "", &base_head)?;
-                }
-                let base_shas = load_scope_shas(conn, "")?;
-                sync_tree_scope(
-                    conn,
-                    identity.canonical_root(),
-                    &wt.worktree_id,
-                    Some(&base_shas),
-                )
-            } else {
-                sync_tree_scope(conn, identity.canonical_root(), "", None)
-            }?;
-            let scope = if wt.is_linked_worktree {
-                storage_id(conn, &wt.worktree_id)?
-            } else {
-                String::new()
-            };
-            cochange::refresh(conn, identity.canonical_root(), &scope, &result.1)?;
-            Ok(result)
-        })?;
+        // The writer lock keeps published scopes stable while Git enumerates
+        // siblings. Recheck a suspected removal immediately before pruning.
+        let (synced, live) = std::thread::scope(|scope| {
+            let listing = wt
+                .is_linked_worktree
+                .then(|| scope.spawn(|| live_worktrees(identity)));
+            let synced = sync_database(&dir, |conn| {
+                let result = if wt.is_linked_worktree {
+                    let base_root = identity.canonical_project_path();
+                    if base_needs_sync(conn, base_root)? {
+                        let (_, base_head) = sync_tree_scope(conn, base_root, "", None)?;
+                        cochange::refresh(conn, base_root, "", &base_head)?;
+                    }
+                    let base_shas = load_scope_shas(conn, "")?;
+                    sync_tree_scope(
+                        conn,
+                        identity.canonical_root(),
+                        &wt.worktree_id,
+                        Some(&base_shas),
+                    )
+                } else {
+                    sync_tree_scope(conn, identity.canonical_root(), "", None)
+                }?;
+                let scope = if wt.is_linked_worktree {
+                    storage_id(conn, &wt.worktree_id)?
+                } else {
+                    String::new()
+                };
+                cochange::refresh(conn, identity.canonical_root(), &scope, &result.1)?;
+                Ok(result)
+            });
+            (
+                synced,
+                listing.and_then(|worker| worker.join().ok().flatten()),
+            )
+        });
+        let (conn, (report, head), changed) = synced?;
 
         let meta_doc = json!({
             "schemaVersion": SCHEMA_VERSION,
@@ -573,7 +624,7 @@ impl RustGraph {
         }
 
         let mut graph = Self::finish_open(conn, db_path, identity, false)?;
-        graph.prune_removed_worktrees(identity)?;
+        graph.prune_removed_worktrees(identity, live)?;
         let mut report = report;
         report.is_worktree_overlay = wt.is_linked_worktree;
         report.elapsed_ms = u64::try_from(start.elapsed().as_millis()).unwrap_or(u64::MAX);
@@ -837,22 +888,31 @@ impl RustGraph {
         self.prune_locked(keep_worktree_ids, false)
     }
 
-    fn prune_removed_worktrees(&mut self, identity: &VerifiedProjectIdentity) -> T3Result<()> {
+    fn prune_removed_worktrees(
+        &mut self,
+        identity: &VerifiedProjectIdentity,
+        observed: Option<HashSet<String>>,
+    ) -> T3Result<()> {
         // The sync writer lock is already held. Published overlays have a summary
         // even when they contain no edited files. Avoid scanning FTS on normal sync.
         let ids = scope_ids(&self.conn, false)?;
+        let prefetched = observed.is_some();
         let active = self.storage_wt();
         if ids
             .iter()
             .any(|id| *id != active && (linked_id(id) || compact_slot(id)))
-            && let Some(keep) = live_worktrees(identity)
+            && let Some(keep) = observed.or_else(|| live_worktrees(identity))
         {
             let live = retained_scopes(&self.conn, &keep)?;
             if ids
                 .iter()
                 .any(|id| (compact_slot(id) || linked_id(id)) && !live.contains(id))
             {
-                self.prune_locked(&keep, true)?;
+                if !prefetched {
+                    self.prune_locked(&keep, true)?;
+                } else if let Some(confirmed) = live_worktrees(identity) {
+                    self.prune_locked(&confirmed, true)?;
+                }
             }
         }
         Ok(())
@@ -877,7 +937,7 @@ impl RustGraph {
         if !ids.is_empty() {
             delete_scopes(&tx, &ids, true)?;
         }
-        let gc = gc_orphan_shared_files(&tx)?;
+        let gc = gc_orphan_shared_files(&tx, None)?;
         tx.commit().map_err(sqlite_err)?;
         if gc > 0 || !ids.is_empty() {
             crate::schema::reclaim_freelist(&self.conn, 1024)?;
@@ -995,7 +1055,7 @@ fn base_needs_sync(conn: &Connection, base_root: &Path) -> T3Result<bool> {
 
 /// Bumped whenever cross-file edge resolution rules change so existing `graph.sqlite`
 /// databases re-resolve edges in place on the next sync without re-parsing unchanged files.
-pub(crate) const EDGE_RESOLVER_VERSION: &str = "13";
+pub(crate) const EDGE_RESOLVER_VERSION: &str = "14";
 // The same source hash can produce different symbols in different builds.
 // Preserve the historical marker for the complete grammar set.
 const fn extractor_version(systems: bool, apple: bool, jvm: bool) -> &'static str {
@@ -1145,18 +1205,32 @@ fn shared_slot(id: &str) -> bool {
     })
 }
 
-fn share_candidates(conn: &Connection, wt: &str) -> T3Result<HashMap<(String, String), String>> {
+fn share_candidates(
+    conn: &Connection,
+    wt: &str,
+    filter: Option<&[&str]>,
+) -> T3Result<HashMap<(String, String), String>> {
     let mut result = HashMap::new();
-    if !wt.is_empty() {
+    if !wt.is_empty() && filter.is_none_or(|paths| !paths.is_empty()) {
+        let predicate = if filter.is_some() {
+            "AND f.rel_path IN (SELECT value FROM json_each(?3))"
+        } else {
+            ""
+        };
         let mut q = conn
-            .prepare(
+            .prepare(&format!(
                 "SELECT f.rel_path,f.content_sha,f.worktree_id FROM cg_files f
             JOIN cg_meta m ON m.key='extractor_version:'||f.worktree_id AND m.value=?2
-            WHERE f.worktree_id<>'' AND f.worktree_id<>?1 AND f.deleted=0
-            ORDER BY f.worktree_id",
-            )
+            WHERE (f.worktree_id GLOB 's[1-9]*' OR f.worktree_id GLOB 'w[1-9]*')
+            AND f.worktree_id<>?1 AND f.deleted=0 {predicate} ORDER BY f.worktree_id"
+            ))
             .map_err(sqlite_err)?;
-        let mut rows = q.query([wt, EXTRACTOR_VERSION]).map_err(sqlite_err)?;
+        let mut rows = if let Some(paths) = filter {
+            q.query(params![wt, EXTRACTOR_VERSION, json!(paths).to_string()])
+        } else {
+            q.query([wt, EXTRACTOR_VERSION])
+        }
+        .map_err(sqlite_err)?;
         while let Some(r) = rows.next().map_err(sqlite_err)? {
             let src = text_field(r, 2)?;
             if shared_slot(src) || compact_slot(src) {
@@ -1238,16 +1312,17 @@ fn promote_file(tx: &Connection, src: &str, path: &str) -> T3Result<String> {
 // A borrowed call may still resolve through the identity of an orphaned
 // target. Freeze the effective IDs for those callers before removing that
 // identity. Unaffected paths and the shared edge rows stay untouched.
-fn preserve_borrowed_calls(tx: &Connection) -> T3Result<()> {
+fn preserve_borrowed_calls(tx: &Connection, orphans: &[(String, String)]) -> T3Result<()> {
     let mut orphan_ids = HashSet::new();
-    let mut targets=tx.prepare(
-        "SELECT d.id,d.worktree_id FROM cg_symbols d WHERE d.worktree_id GLOB 's[1-9]*'
-         AND NOT EXISTS(SELECT 1 FROM cg_wt_shares t WHERE t.source_wt=d.worktree_id AND t.rel_path=d.rel_path)"
-    ).map_err(sqlite_err)?;
-    let mut rows = targets.query([]).map_err(sqlite_err)?;
-    while let Some(r) = rows.next().map_err(sqlite_err)? {
-        if shared_slot(text_field(r, 1)?) {
-            orphan_ids.insert(text_field(r, 0)?.to_owned());
+    let mut targets = tx
+        .prepare_cached("SELECT id FROM cg_symbols WHERE worktree_id=?1 AND rel_path=?2")
+        .map_err(sqlite_err)?;
+    for (slot, path) in orphans {
+        if shared_slot(slot) {
+            let mut rows = targets.query([slot, path]).map_err(sqlite_err)?;
+            while let Some(row) = rows.next().map_err(sqlite_err)? {
+                orphan_ids.insert(text_field(row, 0)?.to_owned());
+            }
         }
     }
     if orphan_ids.is_empty() {
@@ -1303,17 +1378,37 @@ fn preserve_borrowed_calls(tx: &Connection) -> T3Result<()> {
     Ok(())
 }
 
-fn gc_orphan_shared_files(tx: &Connection) -> T3Result<usize> {
-    let mut files=tx.prepare(
+fn gc_orphan_shared_files(
+    tx: &Connection,
+    released: Option<&[(String, String)]>,
+) -> T3Result<usize> {
+    let orphans = if let Some(targets) = released {
+        let mut q = tx
+            .prepare_cached(
+                "SELECT NOT EXISTS(SELECT 1 FROM cg_wt_shares WHERE source_wt=?1 AND rel_path=?2)",
+            )
+            .map_err(sqlite_err)?;
+        let mut files = Vec::new();
+        for (slot, path) in targets {
+            if q.query_row([slot, path], |r| r.get::<_, bool>(0))
+                .map_err(sqlite_err)?
+            {
+                files.push((slot.clone(), path.clone()))
+            }
+        }
+        files
+    } else {
+        let mut files=tx.prepare(
         "SELECT f.worktree_id,f.rel_path FROM cg_files f WHERE f.worktree_id GLOB 's[1-9]*'
          AND NOT EXISTS(SELECT 1 FROM cg_wt_shares sh WHERE sh.source_wt=f.worktree_id AND sh.rel_path=f.rel_path)"
     ).map_err(sqlite_err)?;
-    let orphans = files
-        .query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))
-        .and_then(Iterator::collect::<rusqlite::Result<Vec<_>>>)
-        .map_err(sqlite_err)?;
+        files
+            .query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))
+            .and_then(Iterator::collect::<rusqlite::Result<Vec<_>>>)
+            .map_err(sqlite_err)?
+    };
     if !orphans.is_empty() {
-        preserve_borrowed_calls(tx)?;
+        preserve_borrowed_calls(tx, &orphans)?;
     }
     let mut deleted = 0;
     for (slot, path) in orphans {
@@ -1392,7 +1487,7 @@ fn sync_tree_scope(
         )
         .map_err(sqlite_err)?;
     let manifest_key = scope_key("manifest_fingerprint", worktree_id);
-    let (manifest, fingerprint, ignore) = manifest_and_rules(&guard);
+    let (manifest, fingerprint, mut ignore) = manifest_and_rules(&guard);
     let filter_key = scope_key("filter_version", worktree_id);
     let filter_stale = !version_matches(conn, &filter_key, FILTER_VERSION)?;
     let full = filter_stale
@@ -1401,7 +1496,24 @@ fn sync_tree_scope(
         || base_changed
         || reextract
         || !version_matches(conn, &resolver_key, EDGE_RESOLVER_VERSION)?;
-    let (head, snapshot) = match crate::census::git_snapshot(root, &ignore) {
+    // A linked .git file has no local exclude stamp, so dirty_union cannot
+    // skip the census. Run the two independent read-only Git probes together.
+    let (git, scan) = if (full || !worktree_id.is_empty()) && crate::census::has_git_marker(root) {
+        let mut stamp = IgnoreRules::default();
+        stamp.fingerprint.clone_from(&ignore.fingerprint);
+        std::thread::scope(|scope| {
+            let status = scope.spawn(|| crate::census::git_snapshot(root, &stamp));
+            let files = crate::census::scan(
+                &guard,
+                std::mem::take(&mut ignore),
+                crate::census::MAX_INDEXED_FILES,
+            );
+            (status.join().ok().flatten(), Some(files))
+        })
+    } else {
+        (crate::census::git_snapshot(root, &ignore), None)
+    };
+    let (head, snapshot) = match git {
         Some((head, snapshot)) if !head.is_empty() => (head, Some(snapshot)),
         _ => (read_git_head(root), None),
     };
@@ -1423,7 +1535,8 @@ fn sync_tree_scope(
     let mut snapshot_json = json!(bounded).to_string();
     // At most 64 paths per snapshot. Leave room for both sets so a
     // partial census cannot cross the full census truncation boundary.
-    let delta = if !full
+    let delta = if scan.is_none()
+        && !full
         && !head_changed
         && !rank_stale
         && !existing.is_empty()
@@ -1433,7 +1546,9 @@ fn sync_tree_scope(
     } else {
         None
     };
-    let census = if let Some(paths) = &delta {
+    let census = if let Some(files) = scan {
+        files
+    } else if let Some(paths) = &delta {
         unchanged_files = existing.keys().filter(|p| !paths.contains(*p)).count();
         let mut census = crate::census::Census::new(ignore);
         for path in paths {
@@ -1493,7 +1608,7 @@ fn sync_tree_scope(
     // Do not drop and recreate its indexes on every unchanged sync.
     let cold = full && worktree_id.is_empty() && existing.is_empty() && !discovered.is_empty();
     if cold {
-        conn.execute_batch("PRAGMA cache_size=-27000")
+        conn.execute_batch("PRAGMA cache_size=-64000")
             .map_err(sqlite_err)?;
         begin(conn, &mut transaction)?;
         for ddl in crate::schema::SECONDARY_INDEXES_SQL.lines() {
@@ -1506,9 +1621,15 @@ fn sync_tree_scope(
             }
         }
     }
-    let reusable = share_candidates(conn, worktree_id)?;
+    let filter = (candidates.len() <= 64).then(|| {
+        candidates
+            .iter()
+            .map(|(p, _)| p.as_str())
+            .collect::<Vec<_>>()
+    });
+    let reusable = share_candidates(conn, worktree_id, filter.as_deref())?;
     let mut freelist_dirty = false;
-    let mut released = false;
+    let mut released = Vec::new();
     let prepare = |&(path, info): &(&String, &DiscoveredFile)| -> T3Result<_> {
         let Ok(bytes) = guard.read_regular_limited(Path::new(path), MAX_READ_BYTES) else {
             return Ok(FileObservation::Unreadable);
@@ -1579,12 +1700,30 @@ fn sync_tree_scope(
                 [worktree_id, path],
             )
             .map_err(sqlite_err)?;
-            released = true;
+            released.push((src.to_owned(), path.to_owned()));
         } else {
             delete_file_rows(conn, names, worktree_id, path)?;
         }
         Ok(())
     };
+    let old_scope = |path: &str| {
+        existing
+            .get(path)
+            .map_or("", |m| m.shared.as_deref().unwrap_or(worktree_id))
+    };
+    let track_providers =
+        |changes: &mut HashSet<String>, path: &str, new_scope: &str| -> T3Result<()> {
+            if !full {
+                for scope in [old_scope(path), new_scope] {
+                    for (_, key) in provider_keys(conn, scope, path)? {
+                        if let Some(("sql" | "rpc", name)) = key.split_once(':') {
+                            changes.insert(name.to_owned());
+                        }
+                    }
+                }
+            }
+            Ok(())
+        };
     let mut bundles = Vec::new();
     let mut write = |(rel_path, file_info): (&String, &DiscoveredFile),
                      result: T3Result<FileObservation>|
@@ -1613,6 +1752,8 @@ fn sync_tree_scope(
             }
             FileObservation::Share { sha, source_wt } => {
                 begin(conn, &mut transaction)?;
+                track_providers(&mut provider_changes, rel_path, &source_wt)?;
+                let before = conn.total_changes();
                 if existing.contains_key(rel_path) {
                     remove(&mut removed_names, rel_path)?;
                 } else {
@@ -1624,9 +1765,10 @@ fn sync_tree_scope(
                     .map_err(sqlite_err)?;
                 }
                 let target = promote_file(conn, &source_wt, rel_path)?;
+                freelist_dirty |= conn.total_changes() != before;
                 debug_assert_eq!(reusable.get(&(rel_path.clone(), sha)), Some(&source_wt));
                 borrow_file(conn, worktree_id, rel_path, &target)?;
-                freelist_dirty = true;
+
                 dirty.insert(rel_path.clone());
                 indexed_files += 1;
                 return Ok(());
@@ -1634,8 +1776,10 @@ fn sync_tree_scope(
             FileObservation::Inherit => {
                 if existing.contains_key(rel_path) {
                     begin(conn, &mut transaction)?;
+                    track_providers(&mut provider_changes, rel_path, "")?;
+                    let before = conn.total_changes();
                     remove(&mut removed_names, rel_path)?;
-                    freelist_dirty = true;
+                    freelist_dirty |= conn.total_changes() != before;
                     dirty.insert(rel_path.clone());
                 }
                 unchanged_files += 1;
@@ -1657,8 +1801,8 @@ fn sync_tree_scope(
         };
         begin(conn, &mut transaction)?;
         let tx = &*conn;
-        if !full && worktree_id.is_empty() {
-            let old = provider_keys(tx, rel_path)?;
+        if !full {
+            let old = provider_keys(tx, old_scope(rel_path), rel_path)?;
             let new = side
                 .providers()
                 .map(|(owner, key, _, _)| (owner.to_owned(), key.to_owned()))
@@ -1680,13 +1824,18 @@ fn sync_tree_scope(
             .map(|e| e.src_symbol_id.clone())
             .collect();
         if existing.contains_key(rel_path) {
-            if !full && worktree_id.is_empty() && dirty.len() < 16 {
-                let edit = resolve::classify_edit(tx, rel_path, &extracted, &facts)?;
+            if !full
+                && existing
+                    .get(rel_path)
+                    .is_some_and(|m| m.shared.is_none() && !m.deleted)
+                && dirty.len() < 16
+            {
+                let edit = resolve::classify_edit(tx, worktree_id, rel_path, &extracted, &facts)?;
                 if !matches!(edit, resolve::Edit::Global) {
                     local_edits.insert(rel_path.clone());
                 }
                 if let resolve::Edit::ReuseEdges { added_symbols } = edit {
-                    nodes_added |= added_symbols;
+                    nodes_added |= added_symbols || !worktree_id.is_empty();
                     reused.insert(rel_path.clone());
                     extracted.edges.clear();
                 }
@@ -1762,8 +1911,8 @@ fn sync_tree_scope(
     {
         let mut delete_paths = |path: &String, tombstone: bool| -> T3Result<()> {
             begin(conn, &mut transaction)?;
-            if !full && worktree_id.is_empty() {
-                for (_, key) in provider_keys(tx, path)? {
+            if !full {
+                for (_, key) in provider_keys(tx, old_scope(path), path)? {
                     if let Some(("rpc" | "sql", name)) = key.split_once(':') {
                         provider_changes.insert(name.to_owned());
                     }
@@ -1824,8 +1973,8 @@ fn sync_tree_scope(
         ));
     }
     begin(conn, &mut transaction)?;
-    if released || migrated {
-        freelist_dirty |= gc_orphan_shared_files(tx)? > 0;
+    if !released.is_empty() || migrated {
+        freelist_dirty |= gc_orphan_shared_files(tx, (!migrated).then_some(&released))? > 0;
     }
     if previous != snapshot_json {
         set_meta(tx, &dirty_key, &snapshot_json)?;
@@ -1836,7 +1985,7 @@ fn sync_tree_scope(
     if !provider_changes.is_empty() {
         // Standalone SQL preserves identifier case. Include its exact spellings
         // in the indexed name probe even when the previous edge was unresolved.
-        let mut q=tx.prepare("SELECT DISTINCT dst_name FROM cg_edges WHERE worktree_id='' AND edge_kind='sql_table' AND edge_kind<>'calls' AND lower(dst_name) IN (SELECT value FROM json_each(?1))").map_err(sqlite_err)?;
+        let mut q=tx.prepare("SELECT DISTINCT dst_name FROM cg_edges WHERE edge_kind='sql_table' AND edge_kind<>'calls' AND lower(dst_name) IN (SELECT value FROM json_each(?1))").map_err(sqlite_err)?;
         let mut rows = q
             .query([json!(provider_changes).to_string()])
             .map_err(sqlite_err)?;
@@ -1845,16 +1994,25 @@ fn sync_tree_scope(
         }
         removed_names.extend(provider_changes);
     }
+    let mut aliases = if resolve_needed || nodes_added || rank_stale {
+        InheritedRebindings::load(tx, worktree_id)?
+    } else {
+        InheritedRebindings::default()
+    };
     if full || !dirty.is_empty() {
         if resolve_needed {
             freelist_dirty |= resolve::resolve_edges(
                 tx,
-                (&manifest, &guard),
+                (&manifest, &guard, &mut aliases),
                 worktree_id,
-                &dirty,
+                (&dirty, &reused),
                 &removed_names,
                 full,
-                !full && removed_names.is_empty() && dirty == local_edits,
+                !full
+                    && removed_names.is_empty()
+                    && dirty == local_edits
+                    && released.is_empty()
+                    && deleted_files == 0,
             )? > 0;
         }
         if worktree_id.is_empty() {
@@ -1879,7 +2037,7 @@ fn sync_tree_scope(
     }
 
     if resolve_needed || nodes_added || rank_stale {
-        rank::compute_and_store_pagerank(tx, worktree_id, now_ms, full || rank_stale)?;
+        rank::compute_and_store_pagerank(tx, worktree_id, now_ms, full || rank_stale, &aliases)?;
         if cold {
             tx.execute_batch(crate::schema::SECONDARY_INDEXES_SQL)
                 .map_err(sqlite_err)?;
@@ -1923,14 +2081,14 @@ fn sync_tree_scope(
     ))
 }
 
-fn provider_keys(tx: &Connection, path: &str) -> T3Result<HashSet<(String, String)>> {
+fn provider_keys(tx: &Connection, wt: &str, path: &str) -> T3Result<HashSet<(String, String)>> {
     tx.prepare_cached(
         "SELECT owner_symbol_id,contract_key FROM cg_contract_sites
-        WHERE worktree_id='' AND role='provider' AND owner_symbol_id IN
-        (SELECT id FROM cg_symbols WHERE worktree_id='' AND rel_path=?1)",
+        WHERE worktree_id=?2 AND role='provider' AND owner_symbol_id IN
+        (SELECT id FROM cg_symbols WHERE worktree_id=?2 AND rel_path=?1)",
     )
     .map_err(sqlite_err)?
-    .query_map([path], |r| Ok((r.get(0)?, r.get(1)?)))
+    .query_map([path, wt], |r| Ok((r.get(0)?, r.get(1)?)))
     .map_err(sqlite_err)?
     .collect::<rusqlite::Result<_>>()
     .map_err(sqlite_err)
@@ -2019,7 +2177,7 @@ fn materialize_empty_overlay_file(
       WHERE old.worktree_id=?3 AND new.worktree_id=?1 AND old.rel_path=?2 AND e.worktree_id=?1 AND e.dst_symbol_id=old.id",
       [wt,path,&physical]).map_err(sqlite_err)?;
     if shared_slot(&physical) {
-        gc_orphan_shared_files(tx)?;
+        gc_orphan_shared_files(tx, Some(&[(physical, path.to_owned())]))?;
     }
     Ok(())
 }

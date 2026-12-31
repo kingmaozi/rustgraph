@@ -15,7 +15,7 @@ use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
 use t3_core::T3Result;
 
 pub(crate) use crate::types::LangFamily;
-pub use crate::types::extract_prompt_code_tokens;
+pub use crate::types::{BloatThresholds, extract_prompt_code_tokens};
 
 fn family_names(lang: &str) -> String {
     let family = LangFamily::from_storage(lang);
@@ -522,6 +522,7 @@ impl RustGraph {
         let mut truncated = false;
         let mut seen_edges = HashSet::new();
 
+        let mut tests = Vec::new();
         while let Some((sym_id, sym_name, depth)) = queue.pop_front() {
             if results.len() >= limit {
                 truncated = true;
@@ -567,7 +568,7 @@ impl RustGraph {
                         &sym_id,
                         &sym_name,
                         self.edge_features(),
-                        step_limit,
+                        (step_limit, false),
                     )?;
                     truncated |= step_truncated;
                     edges
@@ -617,6 +618,15 @@ impl RustGraph {
                 if !seen_edges.insert(dedup) {
                     continue;
                 }
+                if incoming
+                    && impact.is_none()
+                    && crate::store::is_test_rel_path(&edge.src_rel_path)
+                {
+                    if tests.len() < limit - results.len() {
+                        tests.push(edge)
+                    }
+                    continue;
+                }
                 if incoming {
                     if !edge.src_symbol_id.is_empty()
                         && visited_nodes.insert(edge.src_symbol_id.clone())
@@ -636,6 +646,20 @@ impl RustGraph {
                 if results.len() >= limit {
                     truncated = true;
                     break;
+                }
+            }
+            if queue.front().is_none_or(|v| v.2 != depth) {
+                for edge in tests.drain(..).take(limit - results.len()) {
+                    if !edge.src_symbol_id.is_empty()
+                        && visited_nodes.insert(edge.src_symbol_id.clone())
+                    {
+                        queue.push_back((
+                            edge.src_symbol_id.clone(),
+                            edge.src_name.clone(),
+                            next_depth,
+                        ));
+                    }
+                    results.push(edge);
                 }
             }
         }
@@ -822,15 +846,32 @@ impl RustGraph {
     /// Detects circular module dependencies via Tarjan's strongly connected components.
     pub fn detect_cycles(&self) -> T3Result<Vec<ModuleCycle>> {
         let _snapshot = self.read_snapshot()?;
-        cycles(&self.conn, &self.storage_wt())
+        self.with_cycles(Clone::clone)
+    }
+
+    fn with_cycles<T>(&self, f: impl FnOnce(&Vec<ModuleCycle>) -> T) -> T3Result<T> {
+        let mut cache = self.health_cache()?;
+        if let Some(c) = &cache.cycles {
+            return Ok(f(c));
+        }
+        Ok(f(cache
+            .cycles
+            .insert(cycles(&self.conn, &self.storage_wt())?)))
     }
 
     /// Produces deterministic anti-bloat and anti-blowup structural signals.
     pub fn bloat_signals(&self) -> T3Result<BloatReport> {
+        self.bloat_signals_with_thresholds(BloatThresholds::DEFAULT)
+    }
+
+    pub fn bloat_signals_with_thresholds(&self, t: BloatThresholds) -> T3Result<BloatReport> {
         let _snapshot = self.read_snapshot()?;
         let scope_id = self.storage_wt();
         let wt = scope_id.as_str();
 
+        if let Some(report) = self.health_cache()?.bloat.get(&t) {
+            return Ok(report.clone());
+        }
         let oversized_files = {
             let mut stmt = self
                 .conn
@@ -838,12 +879,12 @@ impl RustGraph {
                     "SELECT rel_path, line_count, size_bytes FROM cg_files \
                      WHERE line_count >= ?1 \
                      AND {}
-                     ORDER BY line_count DESC LIMIT 25",
+                     ORDER BY line_count DESC, rel_path LIMIT 25",
                     self.visible_scope(wt).file_visible("cg_files", 2, true)
                 ))
                 .map_err(sqlite_err)?;
             let rows = stmt
-                .query_map(params![i64::from(BLOAT_FILE_LINES), wt], |r| {
+                .query_map(params![i64::from(t.file_lines), wt], |r| {
                     Ok(OversizedFileSignal {
                         rel_path: r.get(0)?,
                         line_count: u32::try_from(r.get::<_, i64>(1)?).unwrap_or(0),
@@ -862,7 +903,7 @@ impl RustGraph {
                 .prepare_cached(&format!(
                 "SELECT qualified_name,rel_path,line_start,line_span,param_count FROM cg_symbols
                  WHERE kind IN ('function','method') AND {metric}>=?1 AND {visible}
-                 ORDER BY {metric} DESC LIMIT 25"))
+                 ORDER BY {metric} DESC, rel_path,line_start,qualified_name LIMIT 25"))
                 .map_err(sqlite_err)?;
             stmt.query_map(params![threshold, wt], |r| {
                 Ok(OversizedSymbolSignal {
@@ -876,8 +917,8 @@ impl RustGraph {
             .and_then(Iterator::collect)
             .map_err(sqlite_err)
         };
-        let oversized_functions = oversized("line_span", BLOAT_FUNC_LINES)?;
-        let high_param_functions = oversized("param_count", BLOAT_PARAM_COUNT)?;
+        let oversized_functions = oversized("line_span", t.func_lines)?;
+        let high_param_functions = oversized("param_count", t.param_count)?;
 
         let duplicate_wheels = {
             // Index order also preserves the hash tie-breaker for equal spans.
@@ -935,15 +976,21 @@ impl RustGraph {
             dupes
         };
 
-        let module_cycles = cycles(&self.conn, wt)?;
+        let module_cycles = self.with_cycles(Clone::clone)?;
 
-        Ok(BloatReport {
+        let report = BloatReport {
             oversized_files,
             oversized_functions,
             high_param_functions,
             duplicate_wheels,
             module_cycles,
-        })
+        };
+        let mut cache = self.health_cache()?;
+        if cache.bloat.len() >= 16 {
+            cache.bloat.clear()
+        }
+        cache.bloat.insert(t, report.clone());
+        Ok(report)
     }
 
     /// Builds a compact architectural skeleton for hooks, MCP `initialize`, and `context-pack`.
@@ -1037,7 +1084,7 @@ impl RustGraph {
         let (_, _, fan_in) = crate::store::side_table_capabilities(&self.conn, wt)?;
         let edge_count = visible_edge_count(&self.conn, wt, fan_in)?;
         let stamp = SnapshotStamp::load(&self.conn, wt)?;
-        let cycle_count = cycles(&self.conn, wt)?.len();
+        let cycle_count = self.with_cycles(Vec::len)?;
 
         Ok(RustGraphStatus {
             ok: true,
@@ -1489,7 +1536,7 @@ fn edge_scopes(wt: &str, param: usize, shared: bool) -> String {
 }
 
 fn probe_limit(wt: &str, limit: usize) -> String {
-    if wt.is_empty() {
+    if wt.is_empty() && limit > 0 {
         format!("LIMIT {limit}")
     } else {
         String::new()
@@ -1826,7 +1873,7 @@ fn query_incoming_edges(
         dst_symbol_id,
         dst_name,
         has_qualifier,
-        100,
+        (100, true),
     )
     .map(|(edges, _)| edges)
 }
@@ -1838,9 +1885,15 @@ fn query_incoming_edges_with_limit(
     dst_symbol_id: &str,
     dst_name: &str,
     has_qualifier: EdgeFeatures,
-    step_limit: usize,
+    (step_limit, prod_first): (usize, bool),
 ) -> T3Result<(Vec<EdgeHit>, bool)> {
     let mut out = Vec::new();
+    let sql_limit = if prod_first { 0 } else { step_limit };
+    let mut tests = Vec::new();
+    let finish = |mut prod: Vec<EdgeHit>, tests: Vec<EdgeHit>, capped: bool| {
+        prod.extend(tests.into_iter().take(step_limit - prod.len()));
+        (prod, capped)
+    };
     let mut seen_ids = HashSet::new();
     let mut probe = |sql: &str,
                      args: &[&dyn rusqlite::ToSql],
@@ -1870,9 +1923,15 @@ fn query_incoming_edges_with_limit(
                 if remap {
                     hit.dst_symbol_id = Some(dst_symbol_id.to_owned());
                 }
-                out.push(hit);
+                if prod_first && crate::store::is_test_rel_path(&hit.src_rel_path) {
+                    if tests.len() < step_limit {
+                        tests.push(hit)
+                    }
+                } else {
+                    out.push(hit)
+                }
             }
-            if stmt_rows >= step_limit || out.len() >= step_limit {
+            if (!prod_first && stmt_rows >= step_limit) || out.len() >= step_limit {
                 return Ok(true);
             }
         }
@@ -1891,35 +1950,35 @@ fn query_incoming_edges_with_limit(
                 )
                 .map_err(sqlite_err)?
         {
-            return Ok((out, false));
+            return Ok(finish(out,tests, false));
         }
         let step_truncated = probe(
             &incoming_sql_with_limit(
                 wt,
                 "e.dst_name=?1",
                 None,
-                step_limit,
+                sql_limit,
                 !rebindings.shared_sources.is_empty(),
             ),
             params![dst_name, wt],
             false,
             None,
         )?;
-        return Ok((out, step_truncated));
+        return Ok(finish(out, tests, step_truncated));
     }
     if probe(
         &incoming_sql_with_limit(
             wt,
             "e.dst_symbol_id=?1",
             None,
-            step_limit,
+            sql_limit,
             !rebindings.shared_sources.is_empty(),
         ),
         params![dst_symbol_id, wt],
         false,
         None,
     )? {
-        return Ok((out, true));
+        return Ok(finish(out, tests, true));
     }
     if let Some(meta) = load_target_symbol_meta(conn, dst_symbol_id)? {
         for base_id in rebindings.originals(dst_symbol_id) {
@@ -1929,7 +1988,7 @@ fn query_incoming_edges_with_limit(
                         wt,
                         "e.dst_symbol_id=?1 AND +e.worktree_id<>?2",
                         None,
-                        step_limit,
+                        sql_limit,
                         !rebindings.shared_sources.is_empty(),
                     ),
                     params![base_id, wt],
@@ -1937,14 +1996,14 @@ fn query_incoming_edges_with_limit(
                     None,
                 )?
             {
-                return Ok((out, true));
+                return Ok(finish(out, tests, true));
             }
         }
         let step_truncated = probe(
             &incoming_unresolved_sql_with_limit(
                 wt,
                 has_qualifier,
-                step_limit,
+                sql_limit,
                 !rebindings.shared_sources.is_empty(),
             ),
             params![
@@ -1957,9 +2016,9 @@ fn query_incoming_edges_with_limit(
             false,
             Some(&meta),
         )?;
-        return Ok((out, step_truncated));
+        return Ok(finish(out, tests, step_truncated));
     }
-    Ok((out, false))
+    Ok(finish(out, tests, false))
 }
 
 #[cfg(test)]

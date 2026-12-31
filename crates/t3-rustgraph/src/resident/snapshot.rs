@@ -3,8 +3,8 @@ use super::{
     csr::{self, Csr, EXTERNAL, EdgeRecord, NONE, REBOUND, lexemes},
 };
 use crate::{
-    BloatReport, EdgeHit, ImpactReport, ModuleCycle, ModuleSummary, ProjectSkeleton, RustGraph,
-    RustGraphStatus, SymbolHit,
+    BloatReport, BloatThresholds, EdgeHit, ImpactReport, ModuleCycle, ModuleSummary,
+    ProjectSkeleton, RustGraph, RustGraphStatus, SymbolHit,
     census::module_bucket_for_path,
     query::LangFamily,
     schema::{has_table, sqlite_err},
@@ -14,7 +14,7 @@ use std::{
     collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque},
     mem::size_of_val,
     path::PathBuf,
-    sync::Arc,
+    sync::{Arc, Mutex, OnceLock},
 };
 use t3_core::T3Result;
 
@@ -74,7 +74,7 @@ impl ResidentStamp {
     }
 }
 
-/// A read handle owns no connection, mutex or mutable generation state.
+/// A read handle owns immutable graph data and generation-local query caches.
 pub struct GraphSnapshot {
     pub(super) csr: Csr,
     modules: Box<[ModuleSummary]>,
@@ -84,40 +84,16 @@ pub struct GraphSnapshot {
     has_module_deps: bool,
     pub(crate) has_fts: bool,
     status: RustGraphStatus,
-    bloat: BloatReport,
+    file_sizes: Box<[u64]>,
+    dup_groups: Box<[csr::DupGroup]>,
+    cycles_cache: OnceLock<Vec<ModuleCycle>>,
+    bloat_default_cache: OnceLock<BloatReport>,
+    bloat_custom_cache: Mutex<HashMap<BloatThresholds, BloatReport>>,
     pub(super) stamp: ResidentStamp,
     _permit: MemoryPermit,
 }
 
-fn heap<T>(v: &Vec<T>) -> usize {
-    v.capacity() * size_of::<T>()
-}
-fn strings(v: &Vec<String>) -> usize {
-    heap(v) + v.iter().map(String::capacity).sum::<usize>()
-}
-fn bloat_bytes(b: &BloatReport) -> usize {
-    let mut n = heap(&b.oversized_files) + heap(&b.module_cycles) + heap(&b.duplicate_wheels);
-    for f in &b.oversized_files {
-        n += f.rel_path.capacity();
-    }
-    for v in [&b.oversized_functions, &b.high_param_functions] {
-        n += heap(v);
-        for f in v {
-            n += f.qualified_name.capacity() + f.rel_path.capacity();
-        }
-    }
-    for c in &b.module_cycles {
-        n += strings(&c.modules);
-    }
-    for d in &b.duplicate_wheels {
-        n += d.body_hash.capacity() + strings(&d.locations);
-    }
-    n
-}
-fn summaries(
-    csr: &Csr,
-    deps: &[(String, String, u32)],
-) -> (Box<[ModuleSummary]>, Vec<ModuleCycle>) {
+fn summaries(csr: &Csr, deps: &[(String, String, u32)]) -> Box<[ModuleSummary]> {
     let mut modules = HashMap::new();
     for f in &csr.files {
         let name = csr.text(f.module_str);
@@ -131,7 +107,7 @@ fn summaries(
         m.file_count += 1;
         m.symbol_count += f.symbol_count;
     }
-    let mut adj = BTreeMap::<&str, Vec<&str>>::new();
+
     for (src, dst, count) in deps {
         if let Some(m) = modules.get_mut(src.as_str()) {
             m.outgoing_deps += count;
@@ -139,8 +115,6 @@ fn summaries(
         if let Some(m) = modules.get_mut(dst.as_str()) {
             m.incoming_deps += count;
         }
-        adj.entry(src).or_default().push(dst);
-        adj.entry(dst).or_default();
     }
     let mut modules: Vec<_> = modules.into_values().collect();
     modules.sort_unstable_by(|a, b| {
@@ -149,7 +123,7 @@ fn summaries(
             .then(b.incoming_deps.cmp(&a.incoming_deps))
             .then_with(|| a.module.cmp(&b.module))
     });
-    (modules.into_boxed_slice(), tarjan_scc(&adj))
+    modules.into_boxed_slice()
 }
 
 // Keep the same SCC and output ordering as query::cycles. Dependency
@@ -236,26 +210,31 @@ fn oversized(
     metric: impl Fn(&csr::SymbolRecord) -> u32,
     threshold: u32,
 ) -> Vec<crate::OversizedSymbolSignal> {
-    // SQL uses the worktree/file index for ties, then rowid within a file.
-    let mut matches: Vec<_> = csr
-        .symbols
-        .iter()
-        .enumerate()
-        .filter_map(|(node, s)| {
-            let value = metric(s);
-            (value >= threshold && matches!(csr.text(s.kind_str), "function" | "method"))
-                .then_some((std::cmp::Reverse(value), s.file, node))
-        })
-        .collect();
+    let mut matches: Vec<_> =
+        csr.symbols
+            .iter()
+            .enumerate()
+            .filter_map(|(node, s)| {
+                let value = metric(s);
+                (value >= threshold && matches!(csr.text(s.kind_str), "function" | "method"))
+                    .then_some((
+                        std::cmp::Reverse(value),
+                        csr.text(csr.files[s.file as usize].path_str),
+                        s.line_start,
+                        csr.text(s.qname_str),
+                        node,
+                    ))
+            })
+            .collect();
     matches.sort_unstable();
     matches
         .into_iter()
         .take(25)
-        .map(|(_, file, node)| {
+        .map(|(_, path, _, _, node)| {
             let s = &csr.symbols[node];
             crate::OversizedSymbolSignal {
                 qualified_name: csr.text(s.qname_str).to_owned(),
-                rel_path: csr.text(csr.files[file as usize].path_str).to_owned(),
+                rel_path: path.to_owned(),
                 line_start: s.line_start,
                 line_span: s.line_span,
                 param_count: s.param_count,
@@ -304,7 +283,10 @@ pub(crate) fn build(
         .query_row(&counts, [wt], |r| Ok((r.get(0)?, r.get(1)?)))
         .map_err(sqlite_err)?;
     let edge_hint = cached_edges.unwrap_or_default() as usize;
-    let minimum = base + file_count as usize * 24 + symbol_count as usize * 68 + edge_hint * 36;
+    let minimum = base
+        + file_count as usize * (size_of::<csr::FileRecord>() + size_of::<u64>())
+        + symbol_count as usize * 68
+        + edge_hint * 36;
     if minimum > max {
         return Ok(None);
     }
@@ -316,8 +298,8 @@ pub(crate) fn build(
     };
     let Some(csr::Loaded {
         csr,
-        oversized_files,
-        duplicate_wheels,
+        file_sizes,
+        dup_groups,
         hub_symbols,
         hub_positions,
         visible_edges,
@@ -359,8 +341,7 @@ pub(crate) fn build(
         Box::default()
     };
 
-    let (modules, module_cycles) = summaries(&csr, &module_deps);
-    let cycle_count = module_cycles.len();
+    let modules = summaries(&csr, &module_deps);
     let mut languages = BTreeMap::<String, u32>::new();
     for file in &csr.files {
         let lang = csr.text(file.lang_str);
@@ -384,15 +365,8 @@ pub(crate) fn build(
         symbol_count,
         edge_count,
         module_count: u32::try_from(modules.len()).unwrap_or(u32::MAX),
-        cycle_count,
+        cycle_count: 0,
         languages,
-    };
-    let bloat = BloatReport {
-        oversized_files,
-        duplicate_wheels,
-        module_cycles,
-        oversized_functions: oversized(&csr, |s| s.line_span, crate::query::BLOAT_FUNC_LINES),
-        high_param_functions: oversized(&csr, |s| s.param_count, crate::query::BLOAT_PARAM_COUNT),
     };
     let mut bytes = base
         + csr_bytes
@@ -419,7 +393,12 @@ pub(crate) fn build(
             .iter()
             .map(|(s, d, _)| s.capacity() + d.capacity())
             .sum::<usize>()
-        + bloat_bytes(&bloat);
+        + size_of_val(&*file_sizes)
+        + size_of_val(&*dup_groups)
+        + dup_groups
+            .iter()
+            .map(|(h, n)| h.len() + size_of_val(&**n))
+            .sum::<usize>();
     if bytes > max || !permit.resize(bytes, &reserve) {
         return Ok(None);
     };
@@ -432,7 +411,11 @@ pub(crate) fn build(
         has_module_deps,
         has_fts,
         status,
-        bloat,
+        file_sizes,
+        dup_groups,
+        cycles_cache: OnceLock::new(),
+        bloat_default_cache: OnceLock::new(),
+        bloat_custom_cache: Mutex::default(),
         stamp,
         _permit: permit,
     })))
@@ -451,13 +434,75 @@ impl GraphSnapshot {
         self._permit.bytes
     }
     pub fn status(&self) -> RustGraphStatus {
-        self.status.clone()
+        RustGraphStatus {
+            cycle_count: self.cached_cycles().len(),
+            ..self.status.clone()
+        }
+    }
+    fn cached_cycles(&self) -> &Vec<ModuleCycle> {
+        self.cycles_cache.get_or_init(|| {
+            let mut adj = BTreeMap::<&str, Vec<&str>>::new();
+            for (src, dst, _) in &self.module_deps {
+                adj.entry(src).or_default().push(dst);
+                adj.entry(dst).or_default();
+            }
+            tarjan_scc(&adj)
+        })
+    }
+    fn compute_bloat(&self, t: BloatThresholds) -> BloatReport {
+        let csr = &self.csr;
+        let mut files: Vec<_> = csr
+            .files
+            .iter()
+            .zip(&self.file_sizes)
+            .filter(|(f, _)| f.line_count >= t.file_lines)
+            .map(|(f, &size)| (std::cmp::Reverse(f.line_count), csr.text(f.path_str), size))
+            .collect();
+        files.sort_unstable();
+        BloatReport {
+            oversized_files: files
+                .into_iter()
+                .take(25)
+                .map(|(std::cmp::Reverse(line_count), path, size_bytes)| {
+                    crate::OversizedFileSignal {
+                        rel_path: path.into(),
+                        line_count,
+                        size_bytes,
+                    }
+                })
+                .collect(),
+            duplicate_wheels: csr::duplicates(&self.dup_groups, csr),
+            module_cycles: self.detect_cycles(),
+            oversized_functions: oversized(csr, |s| s.line_span, t.func_lines),
+            high_param_functions: oversized(csr, |s| s.param_count, t.param_count),
+        }
     }
     pub fn bloat_signals(&self) -> BloatReport {
-        self.bloat.clone()
+        self.bloat_default_cache
+            .get_or_init(|| self.compute_bloat(BloatThresholds::DEFAULT))
+            .clone()
+    }
+    pub fn bloat_signals_with_thresholds(&self, t: BloatThresholds) -> BloatReport {
+        if t == BloatThresholds::DEFAULT {
+            return self.bloat_signals();
+        }
+        let mut cache = self
+            .bloat_custom_cache
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        if let Some(report) = cache.get(&t) {
+            return report.clone();
+        }
+        if cache.len() >= 16 {
+            cache.clear()
+        }
+        cache
+            .entry(t)
+            .or_insert_with(|| self.compute_bloat(t))
+            .clone()
     }
     pub fn detect_cycles(&self) -> Vec<ModuleCycle> {
-        self.bloat.module_cycles.clone()
+        self.cached_cycles().clone()
     }
     pub(crate) fn symbols_in_file(&self, rel_path: &str) -> Vec<SymbolHit> {
         let Some(path_str) = self.csr.find(rel_path) else {
@@ -560,7 +605,7 @@ impl GraphSnapshot {
             total_files: self.status.file_count,
             total_symbols: self.status.symbol_count,
             total_edges: self.status.edge_count,
-            cycle_count: self.status.cycle_count,
+            cycle_count: self.cached_cycles().len(),
             top_modules: self.modules.iter().take(max_modules).cloned().collect(),
             hub_symbols: self
                 .hub_symbols
@@ -705,6 +750,7 @@ impl GraphSnapshot {
         if seeds.is_empty() && incoming {
             queue.push_back((NONE, 0));
         }
+        let mut tests = Vec::new();
         while let Some((n, d)) = queue.pop_front() {
             if results.len() >= limit {
                 truncated = true;
@@ -740,7 +786,8 @@ impl GraphSnapshot {
             let step_edges = if step_limit == 100 && impact.is_none() {
                 c.step(n, target, incoming)
             } else {
-                let (edges, step_truncated) = c.step_limited(n, target, incoming, step_limit);
+                let (edges, step_truncated) =
+                    c.step_limited(n, target, incoming, step_limit, false);
                 truncated |= step_truncated;
                 edges
             };
@@ -793,10 +840,7 @@ impl GraphSnapshot {
                 } else {
                     e.dst_node_or_none
                 };
-                if next != NONE && visited.insert(next) {
-                    queue.push_back((next, d + 1));
-                }
-                results.push(EdgeHit {
+                let edge = EdgeHit {
                     depth: (d + 1) as u32,
                     edge_kind: kind.into(),
                     src_symbol_id: c.text(src_id).into(),
@@ -810,10 +854,28 @@ impl GraphSnapshot {
                     dst_rel_path: (e.dst_rel_str != NONE).then(|| c.text(e.dst_rel_str).into()),
                     line: e.line,
                     confidence: f64::from(e.conf_x1000) / 1000.,
-                });
+                };
+                if incoming && impact.is_none() && file.flags & 1 != 0 {
+                    if tests.len() < limit - results.len() {
+                        tests.push((next, edge))
+                    }
+                    continue;
+                }
+                if next != NONE && visited.insert(next) {
+                    queue.push_back((next, d + 1))
+                }
+                results.push(edge);
                 if results.len() >= limit {
                     truncated = true;
                     break;
+                }
+            }
+            if queue.front().is_none_or(|v| v.1 != d) {
+                for (next, edge) in tests.drain(..).take(limit - results.len()) {
+                    if next != NONE && visited.insert(next) {
+                        queue.push_back((next, d + 1))
+                    }
+                    results.push(edge);
                 }
             }
         }
@@ -932,7 +994,7 @@ impl Csr {
                 && LangFamily::from_storage(lang) == LangFamily::from_storage(src))
     }
     fn step(&self, n: u32, target: &str, incoming: bool) -> Vec<(u32, bool)> {
-        self.step_limited(n, target, incoming, 100).0
+        self.step_limited(n, target, incoming, 100, true).0
     }
     fn step_limited(
         &self,
@@ -940,6 +1002,7 @@ impl Csr {
         target: &str,
         incoming: bool,
         step_limit: usize,
+        prod_first: bool,
     ) -> (Vec<(u32, bool)>, bool) {
         // Record the raw probe size before traversal filters or deduplicates edges.
         let finish = |out: Vec<_>| {
@@ -947,26 +1010,36 @@ impl Csr {
             (out, truncated)
         };
         if incoming {
-            let Some(s) = self.symbols.get(n as usize) else {
-                let out = self
-                    .find(target)
-                    .filter(|id| self.hidden.binary_search(id).is_err())
-                    .map(|id| self.by_destination.get(id))
-                    .into_iter()
-                    .flatten()
-                    .take(step_limit)
-                    .map(|&id| (id, false))
-                    .collect();
-                return finish(out);
+            let mut prod = Vec::new();
+            let mut tests = Vec::new();
+            let mut collect = |id: u32| {
+                if prod_first
+                    && self.files[self.edges[id as usize].src_file as usize].flags & 1 != 0
+                {
+                    if tests.len() < step_limit {
+                        tests.push((id, false))
+                    }
+                } else {
+                    prod.push((id, false))
+                }
+                prod.len() >= step_limit
             };
-            let unresolved = self.lexical_incoming(n, s);
-            let out = self
-                .incoming(n)
-                .chain(unresolved)
-                .take(step_limit)
-                .map(|i| (i, false))
-                .collect();
-            return finish(out);
+            if let Some(s) = self.symbols.get(n as usize) {
+                self.incoming(n)
+                    .chain(self.lexical_incoming(n, s))
+                    .any(collect);
+            } else if let Some(id) = self
+                .find(target)
+                .filter(|id| self.hidden.binary_search(id).is_err())
+            {
+                self.by_destination
+                    .get(id)
+                    .iter()
+                    .copied()
+                    .any(&mut collect);
+            }
+            prod.extend(tests.into_iter().take(step_limit - prod.len()));
+            return finish(prod);
         }
         let mut out = Vec::new();
         let mut spelling = HashMap::new();

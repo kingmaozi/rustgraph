@@ -211,7 +211,7 @@ impl<'a> WalkCtx<'a> {
                 } else {
                     &full
                 };
-                let path: String = s.split_whitespace().collect();
+                let path: String = s.trim_start_matches("::").split_whitespace().collect();
                 let wild = k == "use_wildcard" || raw == "*" || path.ends_with("::*");
                 let al = self
                     .f(n, "alias")
