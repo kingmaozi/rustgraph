@@ -4,12 +4,12 @@ This document defines the versioning contract, release thresholds, 9-gate verifi
 
 ## 1. Semantic Versioning and Dual-Track ABI
 
-RustGraph maintains a strict dual-track versioning contract so external users receive clear milestone tags while downstream Rust host embeddings experience zero ABI or manifest drift:
+RustGraph maintains a strict dual-track versioning contract so external users receive clear milestone tags while downstream Rust library consumers experience zero ABI or manifest drift:
 
 | Track | Identifier | Policy |
 |---|---|---|
 | Public Release Tag | `vX.Y.Z` (e.g. `v0.2.0`) | Follows Semantic Versioning for the standalone `rustgraph` CLI, MCP server, and release archives. |
-| Core Engine Crate (`t3-rustgraph`) | `0.1.0` (locked) | Fixed at `0.1.0` in `[workspace.package]` and `[workspace.dependencies]` (`path = "crates/t3-rustgraph"`) for zero-drift host ABI compatibility. |
+| Core Engine Crate (`t3-rustgraph`) | `0.1.0` (locked) | Fixed at `0.1.0` in `[workspace.package]` and `[workspace.dependencies]` (`path = "crates/t3-rustgraph"`) for zero-drift library ABI compatibility. |
 | Rust Edition & Toolchain | Edition `2024`, Toolchain `1.100.1` | Pinned in `Cargo.toml` and `rust-toolchain.toml`; all CI and release builds use the exact pinned toolchain. |
 | SQLite Storage Schema | `schema_version = 3` | Backward-compatible storage contract with `STRICT` tables, `DELETE` journal mode, and zero-write `t3_strict_ro` readonly access. |
 
@@ -41,10 +41,10 @@ Every release must pass all 9 fail-closed gates. Gates G1 through G8 run locally
 | Gate | Scope | Fail-Closed Check |
 |---|---|---|
 | **G1** | Repo & Version Lock | Clean Git working tree, `t3-rustgraph` locked at `0.1.0` (`path = "crates/t3-rustgraph"`), `rust-toolchain.toml` channel `1.100.1`, unique tag locally and on `origin` (fail-closed if `origin` is unconfigured), verified commit author/committer identity across `<prev_tag>..HEAD`, and at least one source/manifest code change under `crates/`. |
-| **G2** | Privacy & Secret Scan | Scans `CHANGELOG.md`, all `README*.md`, `docs/RELEASE_POLICY.md`, committed/working-tree diff added lines, and untracked text files for home-directory paths, API/VCS tokens, PEM private keys, and any non-whitelisted email address. Zero hits required. |
+| **G2** | Privacy & Secret Scan + Public-Repo Anti-Reflow Guard | Scans `CHANGELOG.md`, all `README*.md`, `docs/RELEASE_POLICY.md`, committed/working-tree diff added lines, and untracked text files for home-directory paths, API/VCS tokens, PEM private keys, and any non-whitelisted email address. Zero hits required. Also fail-closed: Git must not track any internal-only file, and tracked public documents (`CHANGELOG.md`, root `README*.md`, `docs/**/*.md`) must contain zero internal-workspace references. Any hit exits `1`. |
 | **G3** | Changelog, Measured Improvement & 5-Language README Symmetry | Validates `## [X.Y.Z] - YYYY-MM-DD` with non-empty body and reference links in `CHANGELOG.md`. Automatically resolves the strictly-less SemVer predecessor tag `vPrev` (first release `v0.1.0` has no predecessor); whenever `vPrev` exists, enforces that `### Measured Improvement vs <vPrev>` appears before all other `###` subsections (with no duplicate `### Measured Improvement` heading) and contains at least 1 valid Markdown table (header + separator + `>= 1` non-empty quantitative data row) with real performance, size, memory, token, precision, or bug/FP/flake reduction signals (e.g. `6 FP -> 0 FP`, `3 bugs -> 0`, `1/20 fail -> 20/20 pass`), strictly forbidding `TBD`/`TODO`/`PLACEHOLDER`/`FIXME` and digitless `N/A` placeholders. Also verifies all 5 READMEs (`README.md`, `README.zh-CN.md`, `README.ja.md`, `README.ko.md`, `README.es.md`) contain matching release badges/links, identical heading sequences, identical table dimensions, and zero broken or escaping relative file links. |
 | **G4** | Local Zero-Trust Gate | Executes `./scripts/rust-gate.sh` (`cargo fmt`, `cargo clippy -D warnings`, `cargo nextest` with `> 0` tests, `cargo test --doc`, `cargo deny check`, and anti-cheat checks). Propagates exit code `2` if any tool is missing. |
-| **G5** | Host ABI Zero-Drift | Runs `./scripts/wire-t3-hub.sh --check` when a sibling host workspace is present; explicitly prints `SKIP` in standalone open-source environments. |
+| **G5** | Public API & ABI Contract | Runs the core engine (`t3-rustgraph`) public API, ABI, and zero-write readonly contract test suite, requiring `>= 1 passed`, `0 failed`, and `0 ignored` (verified from the actual test output; any shortfall exits `1`). |
 | **G6** | 3x Workspace Test Soak | Runs `cargo test --workspace` 3 consecutive times to confirm zero test flakiness. |
 | **G7** | Release Binary & 12-Tool MCP Live Smoke | Builds `cargo build --release -p rustgraph-mcp`, verifies `--version`, `index` + `status` JSON (`ok`, `available`, `fileCount > 0`, `symbolCount > 0`, `dbPath`), strict zero-write `hook` (identical directory snapshot, zero `-wal`/`-shm`/`-journal` sidecars, unchanged `graph.sqlite` SHA-256), diff-aware `review-brief` (`<= 4096` UTF-8 bytes), and stdio MCP handshake + exact 12-tool list with cold-start latency measurement. |
 | **G8** | Remote CI Green Check | Enabled with `--check-ci`; queries `gh run list` for `ci.yml` on `HEAD` and requires the latest run to be `completed` with `success`. |

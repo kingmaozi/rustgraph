@@ -289,7 +289,7 @@ rustgraph --root /path/to/repo mcp --readonly
 
 ## Measured Impact, Benchmarks & Footprint
 
-All measurements below come from Release builds on Apple Silicon (macOS) in isolated temporary directories, recorded in [docs/BENCHMARK_VS_CODEGRAPH.md](docs/BENCHMARK_VS_CODEGRAPH.md) and [CHANGELOG.md](CHANGELOG.md). Strictly apples-to-apples same-repo benchmarks come first, and latency tiers (in-process resident CSR, persistent MCP stdio, and fresh CLI subprocess) are reported separately so cold-process wall time is never mixed with in-process microseconds.
+All measurements below come from Release builds on Apple Silicon (macOS) in isolated temporary directories, recorded in [CHANGELOG.md](CHANGELOG.md) and the reproducible test suites in this repository (`crates/t3-rustgraph/tests/`). Strictly apples-to-apples same-repo benchmarks come first, and latency tiers (in-process resident CSR, persistent MCP stdio, and fresh CLI subprocess) are reported separately so cold-process wall time is never mixed with in-process microseconds.
 
 ### 1. Head-to-Head vs. Mainstream CodeGraph Tools (Apples-to-Apples)
 
@@ -362,9 +362,9 @@ On a smaller **29-file Rust repo** (~890 symbols / ~6.5k edges), the same primit
 - **Controlled fixture — diff-aware `review_brief` & `public_api_guard`**: Automatically loads in-memory baselines via single-process `git cat-file --batch` (up to 64 files, graceful non-git/unborn fallback) for `SignatureChanged` / `Deleted` / `Renamed` detection, residual caller/contract-consumer recall, and `base_files`-mode `public_api_guard` — achieving **`0% -> 100%`** recall on breaking export deletions/signature changes even with `0` internal callers, **`100%`** recall on 3 escaped-bug fixture classes, **`0`** false positives on comment/whitespace-only edits, and **`0%`** pre-existing noise leakage on the public regression suite ([r11_diff_context_and_api_guard.rs](crates/t3-rustgraph/tests/r11_diff_context_and_api_guard.rs)).
 - **Controlled fixture — obligation-aware minimal test selection (`select_minimal_tests`)**: Combines 3-hop reverse call traversal (`direct_call > transitive_call > profile_coverage > test_import > module_or_stem`), test-file import affinity, and R11 real diff `impact_between` obligations (deleted callers, renamed importers, cross-language `routes.ts -> client.ts -> client.test.ts` contract consumers) to lift controlled diff-obligation fixture coverage and targeted test recall from **`0% -> 100%`**.
 - **Strict Git worktree isolation & zero-write safety**: Linked worktrees overlay the base scope via compact slots (`cg_worktrees`) with strict per-worktree deletion tombstones and zero cross-worktree/cross-project leakage; readonly hooks use `t3_strict_ro` (real SQLite `SHARED` locks, never `immutable=1`), macOS single-syscall `O_NOFOLLOW_ANY`, and a fail-closed 20-byte WAL header guard (`0.205 ms` P50 / `0.389 ms` P95 for `open_readonly_offline + project_skeleton`, well under the `< 5 ms` budget).
-- **Honest scope boundary (structural vs. conceptual queries)**: Lexical/structural FTS5 achieves `100%` file-level Hit@5 on symbol/identifier queries, while purely conceptual cross-language queries are outside pure FTS5 by design; optional semantic-vector architecture remains strictly opt-in and off by default (see [docs/VECTOR_HYBRID_ANALYSIS.md](docs/VECTOR_HYBRID_ANALYSIS.md)).
+- **Honest scope boundary (structural vs. conceptual queries)**: Lexical/structural FTS5 achieves `100%` file-level Hit@5 on symbol/identifier queries, while purely conceptual cross-language queries are outside pure FTS5 by design. RustGraph by default sticks to pure lexical/structural retrieval, with zero embedded model weights or external inference dependencies.
 
-Full methodology, per-phase evolution, and raw measurement tables live in [docs/BENCHMARK_VS_CODEGRAPH.md](docs/BENCHMARK_VS_CODEGRAPH.md).
+Per-version measured comparison tables and schema notes live in [CHANGELOG.md](CHANGELOG.md), and release gates and the version contract are defined in [docs/RELEASE_POLICY.md](docs/RELEASE_POLICY.md).
 
 ## Workspace and storage
 
@@ -376,10 +376,8 @@ Storage uses `STRICT` SQLite tables (`WITHOUT ROWID` on 12 auxiliary tables) wit
 
 ## Documentation
 
-- [docs/BENCHMARK_VS_CODEGRAPH.md](docs/BENCHMARK_VS_CODEGRAPH.md) — benchmark methodology and measured results.
-- [docs/VECTOR_HYBRID_ANALYSIS.md](docs/VECTOR_HYBRID_ANALYSIS.md) — optional semantic-vector analysis (off by default).
-- [docs/T3_HUB_INTEGRATION.md](docs/T3_HUB_INTEGRATION.md) — host embedding contract and storage paths.
-- [CHANGELOG.md](CHANGELOG.md) — release notes and schema notes.
+- [CHANGELOG.md](CHANGELOG.md) — release notes, per-version measured comparisons, and schema notes.
+- [docs/RELEASE_POLICY.md](docs/RELEASE_POLICY.md) — release gates and version contract.
 
 ## License
 

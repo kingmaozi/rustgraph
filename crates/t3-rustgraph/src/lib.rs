@@ -1,4 +1,4 @@
-//! Local Rust + SQLite + Tree-sitter RustGraph engine for T3 Hub.
+//! Local Rust + SQLite + Tree-sitter code graph engine.
 //!
 //! Provides subproject- and worktree-isolated structural indexing (`graph.sqlite`),
 //! non-blocking `flock`-guarded incremental Lazy Sync, zero-write `t3_strict_ro`

@@ -52,7 +52,7 @@ if git rev-parse --is-inside-work-tree >/dev/null 2>&1; then
     fi
 
   if [ "$have_base" -eq 1 ]; then
-    locked_diff="$(git diff --name-only "$BASE_REF" -- clippy.toml deny.toml rust-toolchain.toml scripts/rust-gate.sh .t3-risk.json)"
+    locked_diff="$(git diff --name-only "$BASE_REF" -- clippy.toml deny.toml rust-toolchain.toml scripts/rust-gate.sh)"
     if [ -n "$locked_diff" ]; then
         echo "[gate] BLOCKED: locked gate config changed vs $BASE_REF:" >&2
         printf '%s\n' "$locked_diff" >&2

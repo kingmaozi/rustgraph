@@ -289,7 +289,7 @@ rustgraph --root /path/to/repo mcp --readonly
 
 ## Impacto medido, benchmarks y huella de recursos
 
-Todas las mediciones provienen de compilaciones Release en Apple Silicon (macOS) dentro de directorios temporales aislados, documentadas en [docs/BENCHMARK_VS_CODEGRAPH.md](docs/BENCHMARK_VS_CODEGRAPH.md) y [CHANGELOG.md](CHANGELOG.md). Primero se presentan las comparaciones estrictamente equivalentes (apples-to-apples) sobre el mismo repositorio, y los niveles de latencia (CSR residente en proceso, MCP stdio persistente y subproceso CLI en frío) se informan por separado sin mezclar escalas.
+Todas las mediciones provienen de compilaciones Release en Apple Silicon (macOS) dentro de directorios temporales aislados, documentadas en [CHANGELOG.md](CHANGELOG.md) y en las suites de pruebas reproducibles de este repositorio (`crates/t3-rustgraph/tests/`). Primero se presentan las comparaciones estrictamente equivalentes (apples-to-apples) sobre el mismo repositorio, y los niveles de latencia (CSR residente en proceso, MCP stdio persistente y subproceso CLI en frío) se informan por separado sin mezclar escalas.
 
 ### 1. Comparativa directa frente a herramientas CodeGraph populares (apples-to-apples)
 
@@ -362,9 +362,9 @@ En un **repositorio Rust más pequeño de 29 archivos** (~890 símbolos / ~6.5k 
 - **Suite de regresión controlada — `review_brief` consciente del diff y `public_api_guard`**: Carga automáticamente líneas base en memoria con un solo proceso `git cat-file --batch` (hasta 64 archivos, degradación controlada fuera de Git o sin commits) para detectar `SignatureChanged` / `Deleted` / `Renamed`, localizar llamadores residuales y consumidores de contrato, y ejecutar `public_api_guard` en modo `base_files` — alcanzando en la suite pública de regresión ([r11_diff_context_and_api_guard.rs](crates/t3-rustgraph/tests/r11_diff_context_and_api_guard.rs)) **`0% -> 100%`** de recall en eliminaciones o cambios de firma de exportaciones públicas incluso con `0` llamadores internos, **`100%`** de recall en 3 clases frecuentes de bugs escapados, **`0`** falsos positivos en ediciones solo de comentarios/espacios y **`0%`** de fuga de ruido preexistente.
 - **Suite de regresión controlada — selección mínima de pruebas consciente de obligaciones (`select_minimal_tests`)**: Combina recorrido inverso de 3 saltos (`direct_call > transitive_call > profile_coverage > test_import > module_or_stem`), afinidad de importaciones de pruebas y obligaciones reales `impact_between` de R11 (llamadores eliminados, importadores tras renombrado y consumidores de contrato entre lenguajes `routes.ts -> client.ts -> client.test.ts`), elevando en la suite controlada de obligaciones diff la cobertura y el recall de pruebas selectivas de **`0% -> 100%`**.
 - **Aislamiento estricto de `worktrees` de Git y cero escrituras**: Los `worktrees` enlazados se superponen al ámbito base mediante ranuras compactas (`cg_worktrees`) con lápidas de borrado estrictas por `worktree` y cero contaminación cruzada entre `worktrees` o proyectos; los hooks de solo lectura emplean `t3_strict_ro` (bloqueos reales `SHARED` de SQLite, nunca `immutable=1`), llamada única `O_NOFOLLOW_ANY` en macOS y guardia fail-closed de cabecera WAL de 20 bytes (`0.205 ms` P50 / `0.389 ms` P95 en `open_readonly_offline + project_skeleton`, muy por debajo del presupuesto de `< 5 ms`).
-- **Límite de alcance transparente (consultas estructurales vs. conceptuales)**: El motor FTS5 léxico/estructural alcanza `100%` de Hit@5 a nivel de archivo en búsquedas por símbolo/identificador, mientras que las consultas puramente conceptuales entre idiomas quedan fuera de FTS5 por diseño; la arquitectura opcional de vectores semánticos permanece estrictamente opt-in y desactivada por defecto (ver [docs/VECTOR_HYBRID_ANALYSIS.md](docs/VECTOR_HYBRID_ANALYSIS.md)).
+- **Límite de alcance transparente (consultas estructurales vs. conceptuales)**: El motor FTS5 léxico/estructural alcanza `100%` de Hit@5 a nivel de archivo en búsquedas por símbolo/identificador, mientras que las consultas puramente conceptuales entre idiomas quedan fuera de FTS5 por diseño. RustGraph se mantiene por defecto en la recuperación puramente léxica/estructural, sin pesos de modelo embebidos ni dependencias de inferencia externa.
 
-La metodología completa, la evolución por fases y las tablas de mediciones en crudo se encuentran en [docs/BENCHMARK_VS_CODEGRAPH.md](docs/BENCHMARK_VS_CODEGRAPH.md).
+Las tablas de comparación medidas por versión y las notas de esquema se encuentran en [CHANGELOG.md](CHANGELOG.md), y las puertas de publicación y el contrato de versiones se definen en [docs/RELEASE_POLICY.md](docs/RELEASE_POLICY.md).
 
 ## Espacio de trabajo y almacenamiento
 
@@ -376,10 +376,8 @@ El almacenamiento utiliza tablas SQLite `STRICT` (`WITHOUT ROWID` en 12 tablas a
 
 ## Documentación
 
-- [docs/BENCHMARK_VS_CODEGRAPH.md](docs/BENCHMARK_VS_CODEGRAPH.md) — metodología de benchmarks y resultados medidos.
-- [docs/VECTOR_HYBRID_ANALYSIS.md](docs/VECTOR_HYBRID_ANALYSIS.md) — análisis opcional de vectores semánticos (desactivado por defecto).
-- [docs/T3_HUB_INTEGRATION.md](docs/T3_HUB_INTEGRATION.md) — contrato de integración con host y rutas de almacenamiento.
-- [CHANGELOG.md](CHANGELOG.md) — notas de versión y detalles de esquema.
+- [CHANGELOG.md](CHANGELOG.md) — notas de versión, comparaciones medidas por versión y detalles de esquema.
+- [docs/RELEASE_POLICY.md](docs/RELEASE_POLICY.md) — puertas de publicación y contrato de versiones.
 
 ## Licencia
 

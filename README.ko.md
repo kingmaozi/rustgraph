@@ -289,7 +289,7 @@ rustgraph --root /path/to/repo mcp --readonly
 
 ## 실측 효과, 벤치마크 및 리소스 점유량
 
-아래 모든 수치는 Apple Silicon(macOS) 격리 임시 디렉터리에서 Release 빌드로 실측되었으며, 상세 방법론과 원시 표는 [docs/BENCHMARK_VS_CODEGRAPH.md](docs/BENCHMARK_VS_CODEGRAPH.md) 및 [CHANGELOG.md](CHANGELOG.md)에 수록되어 있습니다. 완전 동일 조건(apples-to-apples)의 동종 비교를 먼저 제시하고, 지연 시간은 3단계 계층(인프로세스 상주 CSR 조회 / 영구 MCP stdio / 신규 CLI 서브프로세스)으로 엄격히 분리 표기했습니다.
+아래 모든 수치는 Apple Silicon(macOS) 격리 임시 디렉터리에서 Release 빌드로 실측되었으며, 기록은 [CHANGELOG.md](CHANGELOG.md)와 이 저장소의 재현 가능한 테스트 스위트(`crates/t3-rustgraph/tests/`)에 있습니다. 완전 동일 조건(apples-to-apples)의 동종 비교를 먼저 제시하고, 지연 시간은 3단계 계층(인프로세스 상주 CSR 조회 / 영구 MCP stdio / 신규 CLI 서브프로세스)으로 엄격히 분리 표기했습니다.
 
 ### 1. 주요 오픈소스 CodeGraph 도구와의 동일 저장소 비교(완전 동일 조건 apples-to-apples)
 
@@ -362,9 +362,9 @@ Apple Silicon(macOS) 격리 디렉터리에서 동일한 **598개 파일 다중 
 - **통제 회귀 픽스처 — Diff 인식 `review_brief` 및 `public_api_guard`**: 단일 프로세스 `git cat-file --batch`로 인메모리 베이스라인을 자동 로드(최대 64개 파일, 비 Git·초기 커밋 전 환경 안전 폴백)해 `SignatureChanged` / `Deleted` / `Renamed` 탐지, 잔여 호출자·계약 소비자 추적, `base_files` 모드 `public_api_guard`를 제공하며, 공개 회귀 스위트([r11_diff_context_and_api_guard.rs](crates/t3-rustgraph/tests/r11_diff_context_and_api_guard.rs))에서 내부 호출자 `0`개여도 공개 export 삭제·시그니처 변경 **`0% -> 100%`** 탐지, 빈출 누락 버그 3유형 **`100%`** 재현율, 주석·공백 전용 변경 오탐 **`0`**, 기존 노이즈 유출 **`0%`** 달성.
 - **통제 회귀 픽스처 — 의무 인식 최소 테스트 선택(`select_minimal_tests`)**: 3홉 역방향 호출 탐색(`direct_call > transitive_call > profile_coverage > test_import > module_or_stem`), 테스트 파일 import 친화도, R11 실제 Diff `impact_between` 의무(삭제된 호출자, 리네임된 import 참조자, 언어 간 `routes.ts -> client.ts -> client.test.ts` 계약 소비자)를 결합해 통제 Diff 의무 픽스처에서 의무 커버리지와 정밀 테스트 재현율을 **`0% -> 100%`**로 높입니다.
 - **엄격한 Git worktree 격리 및 무쓰기 안전성**: linked worktree는 `cg_worktrees` 컴팩트 슬롯을 통해 베이스 스코프에 오버레이되며 삭제 툼스톤은 해당 worktree에만 국한되어 교차 worktree·교차 프로젝트 오염이 발생하지 않습니다. 읽기 전용 Hook은 `t3_strict_ro`(실제 SQLite `SHARED` 락, `immutable=1` 미사용), macOS 단일 시스템콜 `O_NOFOLLOW_ANY`, fail-closed 20바이트 WAL 헤더 가드를 사용하며 `open_readonly_offline + project_skeleton`이 `0.205 ms` P50 / `0.389 ms` P95로 `< 5 ms` 예산을 크게 밑돕니다.
-- **투명한 적용 범위(구조적 검색 vs 개념적 의미 검색)**: 어휘·구조 기반 FTS5는 심볼·식별자 질의에서 파일 수준 Hit@5 **`100%`**를 달성하지만 순수 개념적·다국어 의미 질의는 설계상 FTS5 범위를 벗어납니다. 선택적 시맨틱 벡터 아키텍처는 기본 비활성 옵트인으로 유지됩니다([docs/VECTOR_HYBRID_ANALYSIS.md](docs/VECTOR_HYBRID_ANALYSIS.md) 참조).
+- **투명한 적용 범위(구조적 검색 vs 개념적 의미 검색)**: 어휘·구조 기반 FTS5는 심볼·식별자 질의에서 파일 수준 Hit@5 **`100%`**를 달성하지만 순수 개념적·다국어 의미 질의는 설계상 FTS5 범위를 벗어납니다. RustGraph는 기본적으로 순수 어휘·구조 검색을 유지하며, 내장 모델 가중치나 외부 추론 의존성은 전혀 없습니다.
 
-전체 방법론, 단계별 변화 및 원시 측정 표는 [docs/BENCHMARK_VS_CODEGRAPH.md](docs/BENCHMARK_VS_CODEGRAPH.md)에서 확인할 수 있습니다.
+버전별 실측 비교 표와 스키마 안내는 [CHANGELOG.md](CHANGELOG.md)에, 릴리스 게이트와 버전 계약은 [docs/RELEASE_POLICY.md](docs/RELEASE_POLICY.md)에 있습니다.
 
 ## 워크스페이스 및 스토리지
 
@@ -376,10 +376,8 @@ Apple Silicon(macOS) 격리 디렉터리에서 동일한 **598개 파일 다중 
 
 ## 문서
 
-- [docs/BENCHMARK_VS_CODEGRAPH.md](docs/BENCHMARK_VS_CODEGRAPH.md) — 벤치마크 방법론 및 실측 결과.
-- [docs/VECTOR_HYBRID_ANALYSIS.md](docs/VECTOR_HYBRID_ANALYSIS.md) — 선택적 시맨틱 벡터 분석(기본 비활성).
-- [docs/T3_HUB_INTEGRATION.md](docs/T3_HUB_INTEGRATION.md) — 호스트 임베딩 계약 및 스토리지 경로.
-- [CHANGELOG.md](CHANGELOG.md) — 릴리스 노트 및 스키마 안내.
+- [CHANGELOG.md](CHANGELOG.md) — 릴리스 노트, 버전별 실측 비교 및 스키마 안내.
+- [docs/RELEASE_POLICY.md](docs/RELEASE_POLICY.md) — 릴리스 게이트 및 버전 계약.
 
 ## 라이선스
 

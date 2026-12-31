@@ -289,7 +289,7 @@ rustgraph --root /path/to/repo mcp --readonly
 
 ## 实测提升效果与资源占用
 
-以下数据均来自 Apple Silicon（macOS）隔离临时目录中的 Release 构建实测，完整过程与原始表格见 [docs/BENCHMARK_VS_CODEGRAPH.md](docs/BENCHMARK_VS_CODEGRAPH.md) 与 [CHANGELOG.md](CHANGELOG.md)。下文优先展示**完全同口径（apples-to-apples）**的同仓对比，并将查询延迟严格按三档口径（进程内常驻 CSR 查表 / 持久 MCP 端到端 / 冷启 CLI 子进程）分别标注，不混比进程内微秒与冷进程墙钟。
+以下数据均来自 Apple Silicon（macOS）隔离临时目录中的 Release 构建实测，记录见 [CHANGELOG.md](CHANGELOG.md) 与本仓可复现测试套件（`crates/t3-rustgraph/tests/`）。下文优先展示**完全同口径（apples-to-apples）**的同仓对比，并将查询延迟严格按三档口径（进程内常驻 CSR 查表 / 持久 MCP 端到端 / 冷启 CLI 子进程）分别标注，不混比进程内微秒与冷进程墙钟。
 
 ### 1. 与主流开源 CodeGraph 工具同仓对比（完全同口径 apples-to-apples）
 
@@ -362,9 +362,9 @@ Apple Silicon（macOS）独立隔离目录实测：同一份 **598 文件真实�
 - **受控回归夹具 — Diff 感知 `review_brief` 与 `public_api_guard`**：自动通过单进程 `git cat-file --batch` 加载内存基线（上限 64 文件，非 Git / 未提交仓库优雅降级），实现 `SignatureChanged` / `Deleted` / `Renamed` 识别、残余调用方/契约消费方召回以及 `base_files` 模式 `public_api_guard`——在公开回归夹具上实现公共导出删除/签名破坏召回 **`0% -> 100%`**（即使 `0` 内部调用方也能拦住）、3 类高频漏网 Bug **`100%` 召回**、纯注释/空白改动 **`0` 误报**、存量噪音 **`0%` 泄露**（[r11_diff_context_and_api_guard.rs](crates/t3-rustgraph/tests/r11_diff_context_and_api_guard.rs)）。
 - **受控回归夹具 — 义务感知最小测试选择（`select_minimal_tests`）**：融合 3 跳反向调用链（`direct_call > transitive_call > profile_coverage > test_import > module_or_stem`）、测试文件导入亲和度与 R11 Diff 真实 `impact_between` 义务（删除调用方、重命名导入方、跨语言 `routes.ts -> client.ts -> client.test.ts` 契约消费方），在受控 Diff 义务夹具上将义务覆盖与精准测试召回由 **`0% -> 100%`**。
 - **Worktree 严格隔离与零写入安全**：linked worktree 经 `cg_worktrees` 紧凑槽位叠加 base scope，删除墓碑仅在本 worktree 生效、绝不跨 worktree 或跨项目污染；只读路径采用 `t3_strict_ro` 零写只读 VFS（真实 SQLite `SHARED` 锁、永不 `immutable=1`）、macOS 单系统调用 `O_NOFOLLOW_ANY` 及 fail-closed 20 字节 WAL 文件头守卫（`open_readonly_offline + project_skeleton` 实测 `0.205 ms` P50 / `0.389 ms` P95，远低于 `< 5 ms` 预算）。
-- **透明的能力边界（结构检索 vs 语义概念检索）**：纯 FTS5 在精确/结构类符号检索上已达 `100%` 文件级 Hit@5，纯概念/跨语种语义提问则天然超出词法检索范围；可选语义向量架构保持默认关闭、按需启用，详见 [docs/VECTOR_HYBRID_ANALYSIS.md](docs/VECTOR_HYBRID_ANALYSIS.md)。
+- **透明的能力边界（结构检索 vs 语义概念检索）**：纯 FTS5 在精确/结构类符号检索上已达 `100%` 文件级 Hit@5，纯概念/跨语种语义提问则天然超出词法检索范围。RustGraph 默认坚持纯词法/结构检索，零内嵌模型权重或外部推理依赖。
 
-完整方法学、阶段演进与原始表格见 [docs/BENCHMARK_VS_CODEGRAPH.md](docs/BENCHMARK_VS_CODEGRAPH.md)。
+每版实测对比表与 Schema 说明见 [CHANGELOG.md](CHANGELOG.md)，发版门禁与版本契约见 [docs/RELEASE_POLICY.md](docs/RELEASE_POLICY.md)。
 
 ## 工作区与存储
 
@@ -376,10 +376,8 @@ Apple Silicon（macOS）独立隔离目录实测：同一份 **598 文件真实�
 
 ## 文档导航
 
-- [docs/BENCHMARK_VS_CODEGRAPH.md](docs/BENCHMARK_VS_CODEGRAPH.md) — 对标方法学与实测结果。
-- [docs/VECTOR_HYBRID_ANALYSIS.md](docs/VECTOR_HYBRID_ANALYSIS.md) — 可选语义向量分析（默认关闭）。
-- [docs/T3_HUB_INTEGRATION.md](docs/T3_HUB_INTEGRATION.md) — 宿主嵌入契约与存储路径。
-- [CHANGELOG.md](CHANGELOG.md) — 发版记录与 Schema 说明。
+- [CHANGELOG.md](CHANGELOG.md) — 发版记录、每版实测对比与 Schema 说明。
+- [docs/RELEASE_POLICY.md](docs/RELEASE_POLICY.md) — 发版门禁与版本契约。
 
 ## 协议
 

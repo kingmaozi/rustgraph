@@ -289,7 +289,7 @@ rustgraph --root /path/to/repo mcp --readonly
 
 ## 実測効果・ベンチマーク・リソース占有量
 
-以下の数値はすべて Apple Silicon（macOS）の隔離一時ディレクトリ上で Release ビルドにより実測したものです。手順と生データは [docs/BENCHMARK_VS_CODEGRAPH.md](docs/BENCHMARK_VS_CODEGRAPH.md) および [CHANGELOG.md](CHANGELOG.md) に記録されています。まず完全同一条件（apples-to-apples）の同リポジトリ比較を先頭に置き、レイテンシは 3 階層（プロセス内常駐 CSR 参照／永続 stdio MCP／新規 CLI サブプロセス）に分けて記載しています。
+以下の数値はすべて Apple Silicon（macOS）の隔離一時ディレクトリ上で Release ビルドにより実測したものです。記録は [CHANGELOG.md](CHANGELOG.md) と本リポジトリの再現可能なテストスイート（`crates/t3-rustgraph/tests/`）にあります。まず完全同一条件（apples-to-apples）の同リポジトリ比較を先頭に置き、レイテンシは 3 階層（プロセス内常駐 CSR 参照／永続 stdio MCP／新規 CLI サブプロセス）に分けて記載しています。
 
 ### 1. 主流オープンソース CodeGraph ツールとの同一リポジトリ比較（完全同一条件 apples-to-apples）
 
@@ -362,9 +362,9 @@ Apple Silicon（macOS）の独立隔離ディレクトリで、同一の **598 �
 - **統制回帰フィクスチャ — Diff 認識 `review_brief` と `public_api_guard`**：単一プロセス `git cat-file --batch` でメモリ内ベースラインを自動取得（最大 64 ファイル、非 Git／初回コミット前でも安全にフォールバック）し、`SignatureChanged` / `Deleted` / `Renamed` 検出、残存呼び出し元・契約コンシューマ抽出、および `base_files` モードの `public_api_guard` を提供——公開回帰スイート（[r11_diff_context_and_api_guard.rs](crates/t3-rustgraph/tests/r11_diff_context_and_api_guard.rs)）上で、内部呼び出し元 `0` 件でも公開エクスポート削除・シグネチャ破壊を **`0% -> 100%`** 検知、頻出見逃しバグ 3 類型で **`100%`** 再現率、コメント／空白のみの変更で誤検知 **`0`**、既存ノイズ漏洩 **`0%`**。
 - **統制回帰フィクスチャ — 義務認識最小テスト選択（`select_minimal_tests`）**：3 ホップ逆呼び出し追跡（`direct_call > transitive_call > profile_coverage > test_import > module_or_stem`）、テストファイルのインポート親和性、R11 の実 Diff `impact_between` 義務（削除呼び出し元、リネーム後の旧インポート元、言語横断 `routes.ts -> client.ts -> client.test.ts` 契約コンシューマ）を統合し、統制 Diff 義務フィクスチャ上の義務カバレッジと精密テスト再現率を **`0% -> 100%`** へ向上。
 - **厳格な Git worktree 隔離とゼロ書き込み保証**：linked worktree は `cg_worktrees` のコンパクトスロットでベーススコープ上にオーバーレイされ、削除トゥームストーンは当該 worktree のみに閉じ、別 worktree や別プロジェクトへ一切漏れません。読み取り専用 Hook は `t3_strict_ro`（本物の SQLite `SHARED` ロック、`immutable=1` 不使用）、macOS 単一システムコール `O_NOFOLLOW_ANY`、fail-closed 20 バイト WAL ヘッダガードを備え、`open_readonly_offline + project_skeleton` は `0.205 ms` P50 / `0.389 ms` P95 と `< 5 ms` 予算を大きく下回ります。
-- **明確な適用境界（構造検索 vs 概念的セマンティック検索）**：語彙・構造ベースの FTS5 はシンボル／識別子検索でファイル単位 Hit@5 **`100%`** に達する一方、純粋な概念的・言語横断クエリは設計上 FTS5 の範囲外です。オプションのセマンティックベクトル構成はデフォルト無効のオプトイン設計としています（詳細は [docs/VECTOR_HYBRID_ANALYSIS.md](docs/VECTOR_HYBRID_ANALYSIS.md) を参照）。
+- **明確な適用境界（構造検索 vs 概念的セマンティック検索）**：語彙・構造ベースの FTS5 はシンボル／識別子検索でファイル単位 Hit@5 **`100%`** に達する一方、純粋な概念的・言語横断クエリは設計上 FTS5 の範囲外です。RustGraph はデフォルトで純粋な語彙／構造検索を堅持し、埋め込みモデル重みも外部推論依存も一切持ちません。
 
-詳細な計測手法・フェーズ別推移・生データ表は [docs/BENCHMARK_VS_CODEGRAPH.md](docs/BENCHMARK_VS_CODEGRAPH.md) を参照してください。
+バージョンごとの実測比較表とスキーマ説明は [CHANGELOG.md](CHANGELOG.md) に、リリースゲートとバージョン契約は [docs/RELEASE_POLICY.md](docs/RELEASE_POLICY.md) に記載されています。
 
 ## ワークスペース構成とストレージ
 
@@ -376,10 +376,8 @@ Apple Silicon（macOS）の独立隔離ディレクトリで、同一の **598 �
 
 ## ドキュメント
 
-- [docs/BENCHMARK_VS_CODEGRAPH.md](docs/BENCHMARK_VS_CODEGRAPH.md) — ベンチマーク手法と実測結果。
-- [docs/VECTOR_HYBRID_ANALYSIS.md](docs/VECTOR_HYBRID_ANALYSIS.md) — オプションのセマンティックベクトル分析（デフォルト無効）。
-- [docs/T3_HUB_INTEGRATION.md](docs/T3_HUB_INTEGRATION.md) — ホスト組み込み契約とストレージパス仕様。
-- [CHANGELOG.md](CHANGELOG.md) — リリースノートおよびスキーマ変更履歴。
+- [CHANGELOG.md](CHANGELOG.md) — リリースノート、バージョンごとの実測比較およびスキーマ説明。
+- [docs/RELEASE_POLICY.md](docs/RELEASE_POLICY.md) — リリースゲートとバージョン契約。
 
 ## ライセンス
 

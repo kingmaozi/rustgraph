@@ -395,7 +395,7 @@ pub struct SyncReport {
 /// Compatibility alias for the diagnostic summary.
 pub type CodeGraphStatus = RustGraphStatus;
 
-/// Diagnostic summary returned by `codegraph_status` and `t3-hub codegraph status`.
+/// Diagnostic summary returned by status queries and CLI status commands.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct RustGraphStatus {

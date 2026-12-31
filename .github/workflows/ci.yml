@@ -26,8 +26,18 @@ jobs:
         run: cargo fmt --all -- --check
       - name: Clippy
         run: cargo clippy --workspace --all-targets -- -D warnings
-      - name: Test
-        run: cargo test --workspace
+      - name: Test (workspace debug)
+        run: cargo test --workspace -- --skip hook_summary_fast_path_matches_legacy_skeleton
+      - name: Test (release hook P95 latency)
+        run: |
+          set -euo pipefail
+          tmp_log="$(mktemp)"
+          trap 'rm -f "${tmp_log}"' EXIT
+          cargo test --release -p t3-rustgraph --test m1_overlay_snapshot -- hook_summary_fast_path_matches_legacy_skeleton --exact --test-threads=1 --nocapture 2>&1 | tee "${tmp_log}"
+          if ! grep -Eq '^test result: ok\. 1 passed; 0 failed; 0 ignored;' "${tmp_log}"; then
+            echo "FAIL: expected hook_summary_fast_path_matches_legacy_skeleton to execute 1 passed test" >&2
+            exit 1
+          fi
       - name: Build release binary
         run: cargo build --release -p rustgraph-mcp
       - name: Smoke test (version and MCP handshake)
@@ -37,11 +47,17 @@ jobs:
           import json
           import os
           import select
+          import sys
           import time
           import shutil
           import subprocess
           import tempfile
           from pathlib import Path
+
+          def require(cond, msg):
+              if not cond:
+                  print(f"MCP smoke FAIL: {msg}", file=sys.stderr)
+                  sys.exit(1)
 
           binary = str(Path("./target/release/rustgraph").resolve())
           version_out = subprocess.run(
@@ -85,7 +101,7 @@ jobs:
                       if not remaining or not select.select([proc.stdout], [], [], remaining)[0]:
                           raise subprocess.TimeoutExpired(proc.args, 15)
                       chunk = os.read(proc.stdout.fileno(), 65536)
-                      assert chunk, "server closed stdout unexpectedly"
+                      require(bool(chunk), "server closed stdout unexpectedly")
                       pending.extend(chunk)
                   line, _, rest = pending.partition(b"\n")
                   pending[:] = rest
@@ -99,13 +115,13 @@ jobs:
               })
               init = recv()
               info = init["result"]["serverInfo"]
-              assert info["name"] == "rustgraph", info
-              assert info["version"] == expected_version, (info, expected_version)
+              require(info["name"] == "rustgraph", f"unexpected server info: {info}")
+              require(info["version"] == expected_version, f"unexpected version: {(info, expected_version)}")
               send({"jsonrpc": "2.0", "method": "notifications/initialized"})
               send({"jsonrpc": "2.0", "id": 2, "method": "tools/list", "params": {}})
               tools = recv()
               names = sorted(tool["name"] for tool in tools["result"]["tools"])
-              assert names == sorted(expected_tools), names
+              require(names == sorted(expected_tools), f"unexpected tools: {names}")
               print("MCP smoke OK:", info["name"], info["version"], len(names), "tools")
           finally:
               if proc is not None:

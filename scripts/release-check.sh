@@ -517,9 +517,65 @@ def scan_diff_added(prefix: str, diff_text: str) -> None:
         scan_lines(label, [(lineno, body)], check_emails=True)
 
 
+# Public-repo anti-reflow guards (fail-closed). Forbidden names and
+# patterns are built by concatenation so this script never self-matches.
+_forbidden_tracked = {
+    ("AG" + "ENTS.md").lower(),
+    ("." + "t3" + "-risk.json").lower(),
+    ("scripts/wire-" + "t3" + "-hub.sh").lower(),
+    ("just" + "file").lower(),
+    ("docs/" + "T3" + "_HUB_" + "INTEGRATION.md").lower(),
+    "docs/benchmark_vs_codegraph.md",
+    "docs/github_ecosystem_survey.md",
+    "docs/vector_hybrid_analysis.md",
+}
+_internal_rules = [
+    ("internal_ref_1", re.compile("t3" + r"-hub", re.IGNORECASE)),
+    ("internal_ref_2", re.compile("t3" + r"\s+hub", re.IGNORECASE)),
+    ("internal_ref_3", re.compile("t3" + r"\s+code", re.IGNORECASE)),
+    ("internal_ref_4", re.compile("wire-" + "t3" + r"-hub", re.IGNORECASE)),
+    ("internal_ref_5", re.compile("AG" + r"ENTS\.md", re.IGNORECASE)),
+]
+
+
+def _ls_files(extra_args) -> list[str]:
+    raw = subprocess.run(
+        ["git", "ls-files", "-z"] + list(extra_args),
+        check=True,
+        capture_output=True,
+    ).stdout
+    return [os.fsdecode(e) for e in raw.split(b"\x00") if e]
+
+
+def _is_public_doc(rel: str) -> bool:
+    low = rel.lower()
+    if "/" not in rel:
+        return low == "changelog.md" or (low.startswith("readme") and low.endswith(".md"))
+    return low.startswith("docs/") and low.endswith(".md")
+
+
+_tracked_rels = _ls_files([])
+_forbidden_hits = [r for r in _tracked_rels if r.lower() in _forbidden_tracked]
+if _forbidden_hits:
+    print("[release-check] G2 FAIL: forbidden internal file(s) tracked by git:", file=sys.stderr)
+    for _rel in _forbidden_hits:
+        print(f"  {_rel} [forbidden_tracked_file]", file=sys.stderr)
+    sys.exit(1)
+
+public_doc_rels = [r for r in _tracked_rels if _is_public_doc(r)]
+if allow_dirty:
+    for _rel in _ls_files(["--others", "--exclude-standard"]):
+        if _is_public_doc(_rel) and _rel not in public_doc_rels:
+            public_doc_rels.append(_rel)
+for _rel in public_doc_rels:
+    if not (root / _rel).is_file():
+        print(f"[release-check] G2 FAIL: public document missing on disk: {_rel}", file=sys.stderr)
+        sys.exit(1)
+
 # 1. Full text of doc files
 doc_files = [root / "CHANGELOG.md", root / "docs" / "RELEASE_POLICY.md"]
 doc_files.extend(sorted(root.glob("README*.md")))
+doc_files.extend(root / _rel for _rel in public_doc_rels)
 seen_docs = set()
 for p in doc_files:
     if p.is_file() and p not in seen_docs:
@@ -572,6 +628,19 @@ if allow_dirty:
                 continue
             text = raw_bytes.decode("utf-8", errors="replace")
             scan_lines(f"untracked:{rel}", list(enumerate(text.splitlines(), 1)), check_emails=True)
+
+_internal_hits = []
+for _rel in public_doc_rels:
+    _text = (root / _rel).read_text(encoding="utf-8", errors="replace")
+    for _lineno, _line in enumerate(_text.splitlines(), 1):
+        for _rule_name, _rx in _internal_rules:
+            if _rx.search(_line):
+                _internal_hits.append((_rel, _lineno, _rule_name))
+if _internal_hits:
+    print(f"[release-check] G2 FAIL: {len(_internal_hits)} internal-workspace reference hit(s) in public documents:", file=sys.stderr)
+    for _rel, _lineno, _rule_name in _internal_hits[:50]:
+        print(f"  {_rel}:{_lineno} [{_rule_name}]", file=sys.stderr)
+    sys.exit(1)
 
 if hits:
     print(f"[release-check] G2 FAIL: {len(hits)} privacy/secret pattern hit(s) detected:", file=sys.stderr)
@@ -1122,18 +1191,23 @@ fi
 echo "[release-check] G4 PASS"
 
 # ==============================================================================
-# G5: Host ABI zero-drift (optional sibling ../t3-hub)
+# G5: Public API & ABI contract (core engine contract test suite)
 # ==============================================================================
-if [ -d "${REPO_ROOT}/../t3-hub" ]; then
-    echo "[release-check] G5 host ABI zero-drift: running ./scripts/wire-t3-hub.sh --check"
-    if ! ./scripts/wire-t3-hub.sh --check; then
-        echo "[release-check] G5 FAIL: ./scripts/wire-t3-hub.sh --check failed" >&2
-        exit 1
-    fi
-    echo "[release-check] G5 PASS"
-else
-    echo "[release-check] G5 SKIP: ../t3-hub not present (external open-source environment)"
+echo "[release-check] G5 public API & ABI contract: starting"
+g5_log="$(mktemp)"
+g5_cleanup() { rm -f "${g5_log:-}"; }
+trap g5_cleanup EXIT
+if ! cargo test -p t3-rustgraph --test t3_hub_native_contract 2>&1 | tee "$g5_log"; then
+    echo "[release-check] G5 FAIL: contract test suite exited non-zero" >&2
+    exit 1
 fi
+if ! grep -Eq '^test result: ok\. [1-9][0-9]* passed; 0 failed; 0 ignored;' "$g5_log"; then
+    echo "[release-check] G5 FAIL: contract test suite did not report >= 1 passed, 0 failed, 0 ignored" >&2
+    exit 1
+fi
+rm -f "$g5_log"
+trap - EXIT
+echo "[release-check] G5 PASS"
 
 # ==============================================================================
 # G6: 3x workspace test soak
