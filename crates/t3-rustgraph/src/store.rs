@@ -182,6 +182,7 @@ pub(crate) struct HealthCache {
 
 /// Handle to a project-bound SQLite RustGraph (`graph.sqlite`).
 pub struct RustGraph {
+    pub(crate) publication: crate::resident::Publication,
     pub(crate) project_root: PathBuf,
     read_state: std::cell::RefCell<ReadState>,
     health: std::cell::RefCell<HealthCache>,
@@ -351,6 +352,7 @@ fn acquire_first_build_lock(
     hub: &Path,
     id: &VerifiedProjectIdentity,
 ) -> T3Result<FlockGuard> {
+    crate::resident::Publication::wait_for(state.anchor());
     let scope = scope_dir_name(id);
     let deadline = Instant::now() + std::time::Duration::from_secs(1);
     for _ in 0..50 {
@@ -532,6 +534,7 @@ impl RustGraph {
             )
         };
         Ok(Self {
+            publication: Default::default(),
             project_root: identity.canonical_root().to_owned(),
             public_worktree_id,
             read_state: std::cell::RefCell::new(state),
@@ -565,7 +568,7 @@ impl RustGraph {
         let state_guard = SafePathGuard::open_or_create_dir_no_follow(&dir.join("_state"))?;
         let db_path = dir.join("graph.sqlite");
         let wt = identity.worktree();
-        let _lock = match acquire_first_build_lock(&state_guard, hub_dir, identity) {
+        let lock = match acquire_first_build_lock(&state_guard, hub_dir, identity) {
             Ok(guard) => guard,
             Err(err @ T3Error::LockBusy { .. }) => {
                 if let Some(mut ro) = Self::open_readonly_offline(hub_dir, identity)? {
@@ -633,15 +636,56 @@ impl RustGraph {
             "indexedHead": head,
             "updatedAtMs": now_epoch_ms(),
         });
-        if changed
-            && !serde_json::to_vec_pretty(&meta_doc)
-                .is_ok_and(|bytes| dir_guard.atomic_write_0600("_meta.json", &bytes).is_ok())
-        {
-            sync_directory(&dir);
-        }
-
         let mut graph = Self::finish_open(conn, db_path, identity, false)?;
         graph.prune_removed_worktrees(identity, live)?;
+        let previous = dir_guard.metadata_regular_nofollow("graph.csr.bin").ok();
+        // A sparse refresh leaves the committed database immediately usable.
+        // Transfer the lock to the packer. It publishes before the writer is
+        // dropped (including CLI exit) or used to build a resident snapshot.
+        let incremental = changed
+            && !wt.is_linked_worktree
+            && report.unchanged_files > report.indexed_files
+            && previous.is_some();
+        let metadata = || {
+            if !serde_json::to_vec_pretty(&meta_doc)
+                .is_ok_and(|bytes| dir_guard.atomic_write_0600("_meta.json", &bytes).is_ok())
+            {
+                sync_directory(&dir);
+            }
+        };
+        if incremental {
+            let lock = std::sync::Arc::new(lock);
+            let pack_lock = lock.clone();
+            let hub = hub_dir.to_owned();
+            let id = identity.clone();
+            let graph_dir = dir.clone();
+            let worker = std::thread::Builder::new()
+                .name("graph-cache".into())
+                .spawn(move || {
+                    let _lock = pack_lock;
+                    if let Ok(Some(reader)) = Self::open_readonly_offline(&hub, &id)
+                        && let Ok(dir) = SafePathGuard::open_existing_dir_no_follow(&graph_dir)
+                    {
+                        crate::resident::publish(&reader, &dir);
+                    }
+                });
+            if let Ok(worker) = worker {
+                graph.publication = crate::resident::Publication::new(state_guard.anchor(), worker);
+            } else {
+                crate::resident::publish(&graph, &dir_guard);
+            }
+            metadata();
+            drop(lock);
+        } else {
+            std::thread::scope(|scope| {
+                if changed {
+                    scope.spawn(metadata);
+                }
+                if changed || wt.is_linked_worktree || previous.is_none() {
+                    crate::resident::publish(&graph, &dir_guard);
+                }
+            });
+        }
         let mut report = report;
         report.is_worktree_overlay = wt.is_linked_worktree;
         report.elapsed_ms = u64::try_from(start.elapsed().as_millis()).unwrap_or(u64::MAX);
@@ -901,6 +945,8 @@ impl RustGraph {
             .parent()
             .ok_or_else(|| T3Error::Other("missing graph directory".into()))?;
         let state = SafePathGuard::open_existing_dir_no_follow(&dir.join("_state"))?;
+        self.publication.finish();
+        crate::resident::Publication::wait_for(state.anchor());
         let _lock = FlockGuard::try_lock_exclusive_in_guard(&state, LOCK_FILE_NAME)?;
         self.prune_locked(keep_worktree_ids, false)
     }
@@ -1054,6 +1100,7 @@ fn base_needs_sync(conn: &Connection, base_root: &Path) -> T3Result<bool> {
         || !version_matches(conn, "filter_version", FILTER_VERSION)?
         || !version_matches(conn, "pagerank_version", PAGERANK_VERSION)?
         || !version_matches(conn, "extractor_version", EXTRACTOR_VERSION)?
+        || !version_matches(conn, "doc_version", DOC_VERSION)?
         || !version_matches(conn, "extractor_rev", EXTRACTOR_REV)?
     {
         return Ok(true);
@@ -1076,6 +1123,7 @@ fn base_needs_sync(conn: &Connection, base_root: &Path) -> T3Result<bool> {
 /// databases re-resolve edges in place on the next sync without re-parsing unchanged files.
 pub(crate) const EDGE_RESOLVER_VERSION: &str = "15";
 pub(crate) const EXTRACTOR_REV: &str = "1";
+pub(crate) const DOC_VERSION: &str = "1";
 // The same source hash can produce different symbols in different builds.
 // Preserve the historical marker for the complete grammar set.
 const fn extractor_version(systems: bool, apple: bool, jvm: bool) -> &'static str {
@@ -1233,7 +1281,7 @@ fn share_candidates(
     let mut result = HashMap::new();
     if !wt.is_empty() && filter.is_none_or(|paths| !paths.is_empty()) {
         let predicate = if filter.is_some() {
-            "AND f.rel_path IN (SELECT value FROM json_each(?4))"
+            "AND f.rel_path IN (SELECT value FROM json_each(?5))"
         } else {
             ""
         };
@@ -1242,6 +1290,7 @@ fn share_candidates(
                 "SELECT f.rel_path,f.content_sha,f.worktree_id FROM cg_files f
             JOIN cg_meta m ON m.key='extractor_version:'||f.worktree_id AND m.value=?2
             JOIN cg_meta rev ON rev.key='extractor_rev:'||f.worktree_id AND rev.value=?3
+            JOIN cg_meta doc ON doc.key='doc_version:'||f.worktree_id AND doc.value=?4
             WHERE (f.worktree_id GLOB 's[1-9]*' OR f.worktree_id GLOB 'w[1-9]*')
             AND f.worktree_id<>?1 AND f.deleted=0 {predicate} ORDER BY f.worktree_id"
             ))
@@ -1251,10 +1300,11 @@ fn share_candidates(
                 wt,
                 EXTRACTOR_VERSION,
                 EXTRACTOR_REV,
+                DOC_VERSION,
                 json!(paths).to_string()
             ])
         } else {
-            q.query([wt, EXTRACTOR_VERSION, EXTRACTOR_REV])
+            q.query([wt, EXTRACTOR_VERSION, EXTRACTOR_REV, DOC_VERSION])
         }
         .map_err(sqlite_err)?;
         while let Some(r) = rows.next().map_err(sqlite_err)? {
@@ -1289,9 +1339,10 @@ fn promote_file(tx: &Connection, src: &str, path: &str) -> T3Result<String> {
             "SELECT (SELECT substr(key,length('extractor_version:')+1) AS slot FROM cg_meta
         WHERE key GLOB 'extractor_version:s[1-9]*' AND value=?1
         AND EXISTS(SELECT 1 FROM cg_meta rev WHERE rev.key='extractor_rev:'||substr(cg_meta.key,length('extractor_version:')+1) AND rev.value=?3)
+        AND EXISTS(SELECT 1 FROM cg_meta doc WHERE doc.key='doc_version:'||substr(cg_meta.key,length('extractor_version:')+1) AND doc.value=?4)
         AND NOT EXISTS(SELECT 1 FROM cg_files WHERE worktree_id=substr(key,length('extractor_version:')+1) AND rel_path=?2)
         ORDER BY length(key),key LIMIT 1)",
-            [EXTRACTOR_VERSION, path,EXTRACTOR_REV],
+            [EXTRACTOR_VERSION, path, EXTRACTOR_REV, DOC_VERSION],
             |r| r.get(0),
         )
         .map_err(sqlite_err)?;
@@ -1311,6 +1362,7 @@ fn promote_file(tx: &Connection, src: &str, path: &str) -> T3Result<String> {
             EXTRACTOR_VERSION,
         )?;
         set_meta(tx, &scope_key("extractor_rev", &slot), EXTRACTOR_REV)?;
+        set_meta(tx, &scope_key("doc_version", &slot), DOC_VERSION)?;
         slot
     };
     for table in [
@@ -1505,7 +1557,9 @@ fn sync_tree_scope(
     let mut nodes_added = false;
     let extractor_key = scope_key("extractor_version", worktree_id);
     let rev_key = scope_key("extractor_rev", worktree_id);
-    let reextract = !version_matches(conn, &extractor_key, EXTRACTOR_VERSION)?
+    let doc_key = scope_key("doc_version", worktree_id);
+    let reextract = !version_matches(conn, &doc_key, DOC_VERSION)?
+        || !version_matches(conn, &extractor_key, EXTRACTOR_VERSION)?
         || !version_matches(conn, &rev_key, EXTRACTOR_REV)?;
 
     let resolver_key = scope_key("edge_resolver_version", worktree_id);
@@ -1591,6 +1645,7 @@ fn sync_tree_scope(
     } else {
         crate::census::scan(&guard, ignore, crate::census::MAX_INDEXED_FILES)
     };
+
     let mut complete = !census.truncated;
     let discovered = census.files;
     let candidates: Vec<_> = discovered
@@ -1726,12 +1781,13 @@ fn sync_tree_scope(
         let output = extract_with_facts(&id_scope, path, info.lang, source, &mut facts, &mut side)?;
         Ok(FileObservation::Replace {
             sha,
-            writes: SymbolWrites::new(worktree_id, path, &output),
+            writes: SymbolWrites::new(worktree_id, path, &output, source),
             output,
             side,
             facts,
         })
     };
+
     let mut remove = |names: &mut HashSet<String>, path: &str| -> T3Result<()> {
         if let Some(src) = existing.get(path).and_then(|m| m.shared.as_deref()) {
             collect_symbol_names(conn, names, src, path)?;
@@ -1908,6 +1964,7 @@ fn sync_tree_scope(
                 && dirty.len() < 16
             {
                 let edit = resolve::classify_edit(tx, worktree_id, rel_path, &extracted, &facts)?;
+
                 if !matches!(edit, resolve::Edit::Global) {
                     local_edits.insert(rel_path.clone());
                 }
@@ -1917,6 +1974,7 @@ fn sync_tree_scope(
                     extracted.edges.clear();
                 }
             }
+
             let mut old_names = HashSet::new();
             if reused.contains(rel_path) {
                 delete_file_symbols(tx, worktree_id, rel_path)?;
@@ -1927,6 +1985,7 @@ fn sync_tree_scope(
                 old_names.remove(&sym.name);
                 old_names.remove(&sym.qualified_name);
             }
+
             removed_names.extend(old_names);
         } else if !worktree_id.is_empty()
             && base_shas.is_some_and(|b| b.get(rel_path).is_some_and(|m| !m.deleted))
@@ -2035,6 +2094,7 @@ fn sync_tree_scope(
     if !complete {
         snapshot_json = "null".to_owned();
     }
+
     let tx = &*conn;
     {
         let mut delete_paths = |path: &String, tombstone: bool| -> T3Result<()> {
@@ -2171,6 +2231,7 @@ fn sync_tree_scope(
         }
         if reextract && complete {
             set_meta(tx, &extractor_key, EXTRACTOR_VERSION)?;
+            set_meta(tx, &doc_key, DOC_VERSION)?;
             set_meta(tx, &rev_key, EXTRACTOR_REV)?;
         }
         set_meta(tx, &resolver_key, EDGE_RESOLVER_VERSION)?;
@@ -2187,6 +2248,7 @@ fn sync_tree_scope(
                 None,
             )?;
         }
+
         if cold {
             if !buffered {
                 // Resolution grows variable-width destination columns in place. Pack
@@ -2340,7 +2402,11 @@ fn materialize_empty_overlay_file(
         &sha,
         &output,
         stamp,
-        (&HashMap::new(), false, SymbolWrites::new(wt, path, &output)),
+        (
+            &HashMap::new(),
+            false,
+            SymbolWrites::new(wt, path, &output, source),
+        ),
     )?;
     side.insert(tx, wt, path)?;
     insert_type_facts(tx, wt, path, facts)?;
@@ -2432,16 +2498,28 @@ fn insert_sites(tx: &Connection, edge: i64, lines: &[u32]) -> T3Result<()> {
 
 // Tokenization and hashing run on the parser workers, off the SQLite writer.
 struct SymbolWrites {
+    docs: Vec<(String, String)>,
     path_tokens: String,
     rows: Vec<(usize, String, String)>,
 }
 impl SymbolWrites {
-    fn new(worktree_id: &str, rel_path: &str, extracted: &crate::extract::FileExtraction) -> Self {
+    fn new(
+        worktree_id: &str,
+        rel_path: &str,
+        extracted: &crate::extract::FileExtraction,
+        source: &str,
+    ) -> Self {
+        let lines = source.lines().collect::<Vec<_>>();
+        let mut docs = Vec::new();
         let mut rows = Vec::with_capacity(extracted.symbols.len());
         let mut seen = HashSet::with_capacity(extracted.symbols.len());
         // Keep the final declaration per ID, in extraction order.
         for (i, sym) in extracted.symbols.iter().enumerate().rev() {
             if seen.insert(&sym.id) {
+                let doc = crate::query::hybrid::doc(&lines, sym.line_start);
+                if !doc.is_empty() {
+                    docs.push((sym.id.clone(), doc));
+                }
                 let tokens = if sym.name == sym.qualified_name {
                     IdentifierTokens::new(&[&sym.name]).joined()
                 } else {
@@ -2462,6 +2540,7 @@ impl SymbolWrites {
         rows.reverse();
         Self {
             rows,
+            docs,
             path_tokens: split_identifier_tokens(rel_path),
         }
     }
@@ -2542,6 +2621,15 @@ fn insert_file(
         insert_key
             .execute(params![sym.id, worktree_id, rel_path, key])
             .map_err(sqlite_err)?;
+    }
+
+    if !writes.docs.is_empty() {
+        let mut insert = tx
+            .prepare_cached("INSERT INTO cg_symbol_docs(symbol_id,comment) VALUES (?1,?2)")
+            .map_err(sqlite_err)?;
+        for (key, doc) in writes.docs {
+            insert.execute(params![key, doc]).map_err(sqlite_err)?;
+        }
     }
 
     if extracted.edges.is_empty() {

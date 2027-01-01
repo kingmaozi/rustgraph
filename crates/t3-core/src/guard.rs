@@ -387,6 +387,13 @@ impl SafePathGuard {
         Ok(out)
     }
     pub fn atomic_write_0600(&self, file_name: &str, bytes: &[u8]) -> T3Result<()> {
+        self.replace_0600(file_name, bytes, true)
+    }
+    /// Publish a disposable cache by atomic rename. A crash may lose the file.
+    pub fn atomic_cache_0600(&self, file_name: &str, bytes: &[u8]) -> T3Result<()> {
+        self.replace_0600(file_name, bytes, false)
+    }
+    fn replace_0600(&self, file_name: &str, bytes: &[u8], durable: bool) -> T3Result<()> {
         single(Path::new(file_name))?;
         self.verify()?;
         let dest = self.anchor.join(file_name);
@@ -409,11 +416,15 @@ impl SafePathGuard {
         };
         let result = (|| {
             f.write_all(bytes)?;
-            f.sync_all()?;
+            if durable {
+                f.sync_all()?;
+            }
             self.check_file(&tmp, &f)?;
             writable(&dest)?;
             fs::rename(&tmp, dest)?;
-            let _ = File::open(&self.anchor).and_then(|dir| dir.sync_all());
+            if durable {
+                let _ = File::open(&self.anchor).and_then(|dir| dir.sync_all());
+            }
             Ok(())
         })();
         if result.is_err() && self.check_file(&tmp, &f).is_ok() {

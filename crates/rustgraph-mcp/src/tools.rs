@@ -24,9 +24,9 @@ const TOOLS: [(&str, &str, &[&str], &[&str]); 12] = [
     ),
     (
         "search",
-        "Find symbols by name",
+        "Find symbols by name, path or terms. Use withBody for up to three bodies",
         &["query"],
-        &["lang", "kind", "limit", "format"],
+        &["lang", "kind", "limit", "with_body", "format"],
     ),
     (
         "callers",
@@ -54,7 +54,7 @@ const TOOLS: [(&str, &str, &[&str], &[&str]); 12] = [
     ),
     (
         "context_pack",
-        "Build a bounded evidence pack. Top-3 source snippets are on by default. Set inline_snippets: false to disable. Batch additional refs in one read_evidence call. Use include_diff=true for the working tree.",
+        "Build a bounded evidence pack. Up to four bodies and one caller are included by default. Set inline_snippets: false to disable. Batch additional refs in one read_evidence call. Use include_diff=true for the working tree.",
         &[],
         &[
             "query",
@@ -119,6 +119,7 @@ const TOOLS: [(&str, &str, &[&str], &[&str]); 12] = [
 ];
 fn schema(key: &str) -> Value {
     match key {
+        "with_body" => json!({"type":"boolean","default":false}),
         "inline_snippets" => json!({"type":"boolean","default":true}),
         "sync" | "include_diff" => json!({"type":"boolean"}),
         "format" => {
@@ -183,6 +184,9 @@ pub struct Args {
     sync: bool,
     include_diff: bool,
     inline_snippets: Option<bool>,
+    with_body: bool,
+    #[serde(skip)]
+    points: Vec<usize>,
     query: String,
     symbol: String,
     lang: Option<String>,
@@ -234,6 +238,7 @@ fn aliases(key: &str) -> &'static [&'static str] {
     match key {
         "project_root" => &["projectRoot"],
         "budget_bytes" => &["budgetBytes"],
+        "with_body" => &["withBody"],
         "inline_snippets" => &["inlineSnippets"],
         "include_diff" => &["includeDiff"],
         "base_ref" => &["baseRef"],
@@ -424,6 +429,7 @@ fn check_size(value: &Value) -> Result<()> {
 }
 fn parse_args(name: &str, mut value: Value) -> Result<Args> {
     check_size(&value)?;
+    let mut points = Vec::new();
     let (_, _, required, optional) = TOOLS.iter().find(|t| t.0 == name).ok_or("unknown tool")?;
     let fields = value.as_object_mut().ok_or("arguments must be an object")?;
     for &key in required
@@ -438,7 +444,20 @@ fn parse_args(name: &str, mut value: Value) -> Result<Args> {
                     *v = Value::Array(vec![v.take()]);
                 }
                 if let Value::Array(items) = v {
-                    for item in items {
+                    for (i, item) in items.iter_mut().enumerate() {
+                        if key == "refs"
+                            && (item
+                                .as_str()
+                                .and_then(|s| s.rsplit_once(':'))
+                                .is_some_and(|(_, lines)| !lines.contains('-'))
+                                || item.as_object().is_some_and(|m| {
+                                    !["lineEnd", "endLine", "end", "line_end", "end_line"]
+                                        .iter()
+                                        .any(|k| m.contains_key(*k))
+                                }))
+                        {
+                            points.push(i);
+                        }
                         range(item, key == "refs")?;
                     }
                 }
@@ -471,6 +490,7 @@ fn parse_args(name: &str, mut value: Value) -> Result<Args> {
         }
     }
     let mut a: Args = serde_json::from_value(value)?;
+    a.points = points;
     for path in a
         .files
         .iter_mut()
@@ -636,14 +656,29 @@ impl Session {
             "search" => {
                 let lang = a.lang.as_deref();
                 let kind = a.kind.as_deref();
-                render(
-                    markdown,
-                    format::search,
-                    &match view {
-                        ContextView::Resident(g) => g.search(&a.query, lang, kind, limit),
-                        ContextView::Store(g) => g.search(&a.query, lang, kind, limit)?,
-                    },
-                )
+                let hits = match view {
+                    ContextView::Resident(g) => g.search(&a.query, lang, kind, limit),
+                    ContextView::Store(g) => g.search(&a.query, lang, kind, limit)?,
+                };
+                if !a.with_body {
+                    return render(markdown, format::search, &hits);
+                }
+                let snippets = context::search_bodies(view, &hits)?;
+                if !markdown {
+                    return encode(json!({"hits":hits,"inlineSnippets":snippets}));
+                }
+                let mut text = format::search(&hits);
+                if !snippets.is_empty() {
+                    text.push('\n');
+                    text.push_str(&graph::format_read_evidence_markdown(
+                        &graph::ReadEvidenceReport {
+                            snippets,
+                            ..Default::default()
+                        },
+                        0,
+                    ));
+                }
+                Ok(text)
             }
             "callers" => render(
                 markdown,
@@ -685,12 +720,16 @@ impl Session {
             "context_pack" => pack(view, a, root, auto_diff),
             "read_evidence" => {
                 let budget = size(a.max_total_bytes, 32768);
+                context::expand_points(view, &mut a.refs, &a.points)?;
                 let report = graph::read_evidence_fair(
                     id.canonical_root(),
                     &a.refs,
                     &a.prev_stamps,
                     budget,
-                    size(a.max_bytes_per_snippet, 4096),
+                    size(
+                        a.max_bytes_per_snippet,
+                        if a.points.is_empty() { 4096 } else { budget },
+                    ),
                 )?;
                 if markdown {
                     Ok(format::evidence(&report, budget))
@@ -795,13 +834,20 @@ fn pack(view: ContextView<'_>, a: Args, root: &Path, auto_diff: bool) -> Result<
         symbols: a.symbols,
         files: a.files,
         lang: a.lang,
-        budget_bytes: size(a.budget_bytes, d.budget_bytes),
+        budget_bytes: size(
+            a.budget_bytes,
+            if a.inline_snippets.unwrap_or(true) {
+                10240
+            } else {
+                d.budget_bytes
+            },
+        ),
         max_anchors: size(a.max_anchors, d.max_anchors),
         max_evidence: size(a.max_evidence, d.max_evidence),
         max_tests: size(a.max_tests, d.max_tests),
         ..d
     };
-    let pack = graph::context_pack_v3(view, &req)?;
+    let pack = context::tool_context_pack(view, &req)?;
     if a.format == "json" {
         encode(pack)
     } else {

@@ -173,6 +173,12 @@ fn seeds(
             ids.push(s.id.clone());
         }
     };
+    let query = r.query.as_deref().unwrap_or_default().trim();
+    if !query.is_empty() {
+        for s in a.search(query, r.lang.as_deref(), None, 12)? {
+            add(&s);
+        }
+    }
     for t in r
         .symbols
         .iter()
@@ -314,6 +320,19 @@ fn evidence(a: &dyn ContextAdapter, p: &ContextPackV3, cap: u32) -> T3Result<Vec
 }
 /// Build a layered summary from one shared reverse traversal.
 pub fn context_pack_v3(view: ContextView<'_>, req: &ContextRequestV3) -> T3Result<ContextPackV3> {
+    pack_with_limit(view, req, inline::MAX_SNIPPETS, false)
+}
+
+/// Interactive tools can spend their larger budget on four bodies and one caller.
+pub fn tool_context_pack(view: ContextView<'_>, req: &ContextRequestV3) -> T3Result<ContextPackV3> {
+    pack_with_limit(view, req, 4, true)
+}
+fn pack_with_limit(
+    view: ContextView<'_>,
+    req: &ContextRequestV3,
+    limit: usize,
+    caller: bool,
+) -> T3Result<ContextPackV3> {
     let _pin = pin(view)?;
     with_adapter(view, |a| {
         let mut unknowns = vec![];
@@ -521,46 +540,58 @@ pub fn context_pack_v3(view: ContextView<'_>, req: &ContextRequestV3) -> T3Resul
                 }
                 size(&mut candidate)?;
             }
-            let mut anchors: Vec<_> = candidate.anchors.iter().collect();
-            anchors.sort_by(|x, y| {
-                is_test_rel_path(&x.rel_path)
-                    .cmp(&is_test_rel_path(&y.rel_path))
-                    .then_with(|| y.score.total_cmp(&x.score))
-            });
             let mut refs = Vec::new();
-            for anchor in anchors.into_iter().take(inline::MAX_SNIPPETS) {
-                if let Some(r) = candidate
-                    .evidence_refs
+            let mut anchors = bfs
+                .seeds
+                .iter()
+                .filter(|s| !review_brief::is_test_symbol(s))
+                .collect::<Vec<_>>();
+            anchors.sort_by_key(|s| !matches!(s.kind.as_str(), "function" | "method"));
+            for s in anchors.into_iter().take(limit) {
+                let focus = req
+                    .changes
                     .iter()
-                    .find(|r| r.rel_path == anchor.rel_path && r.line_start == anchor.line_start)
-                {
-                    refs.push(r.clone());
-                } else if let Some(r) =
-                    inline::verified_ref(a, &anchor.rel_path, anchor.line_start, anchor.line_end)?
+                    .filter(|c| c.rel_path == s.rel_path)
+                    .map(|c| c.new_line_start)
+                    .find(|line| (s.line_start..=s.line_end).contains(line))
+                    .unwrap_or(s.line_start);
+                if let Some(r) = inline::body(a, s, focus, 100)? {
+                    refs.push(r);
+                }
+            }
+            if caller {
+                let mut best = None;
+                for item in candidate.tiered_items.iter().filter(|t| {
+                    t.tier == 1 && t.relation == "caller" && !is_test_rel_path(&t.rel_path)
+                }) {
+                    if let Some(s) = file_symbols(a, &mut cache, &item.rel_path)?
+                        .iter()
+                        .find(|s| {
+                            s.line_start == item.line_start
+                                && s.qualified_name == item.qualified_name
+                                && !review_brief::is_test_symbol(s)
+                        })
+                        && best
+                            .as_ref()
+                            .is_none_or(|b: &SymbolHit| s.caller_count > b.caller_count)
+                    {
+                        best = Some(s.clone());
+                    }
+                }
+                if let Some(s) = best
+                    && let Some(r) = inline::body(a, &s, s.line_start, 100)?
                 {
                     refs.push(r);
                 }
             }
-            for r in &candidate.evidence_refs {
-                if refs.len() == inline::MAX_SNIPPETS {
-                    break;
-                }
-                if !refs
-                    .iter()
-                    .any(|x| x.rel_path == r.rel_path && x.line_start == r.line_start)
-                {
-                    refs.push(r.clone());
-                }
-            }
-            // A tight pack can carry the anchor's ID, range and stamp once,
-            // on the snippet itself. Preserve obligation IDs on all other refs.
             if budget.saturating_sub(candidate.estimated_bytes) < 512
-                && let Some(anchor) = refs
-                    .first()
-                    .filter(|r| r.reason == "anchor" && r.obligation_ids.is_empty())
+                && let Some(first) = refs.first()
             {
-                candidate.evidence_refs.retain(|r| r.id != anchor.id);
-                refs.truncate(1);
+                candidate.evidence_refs.retain(|r| {
+                    !r.obligation_ids.is_empty()
+                        || r.rel_path != first.rel_path
+                        || r.line_start != first.line_start
+                });
                 size(&mut candidate)?;
             }
             candidate.inline_snippets = inline::read(

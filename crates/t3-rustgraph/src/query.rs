@@ -1,6 +1,8 @@
 //! Fast overlay-aware RustGraph queries, BFS impact analysis, Tarjan SCC cycles,
 //! and deterministic anti-bloat reports.
 
+pub(crate) mod hybrid;
+pub(crate) mod walk;
 use crate::census::module_bucket_for_path;
 use crate::schema::sqlite_err;
 use crate::store::RustGraph;
@@ -11,7 +13,7 @@ use crate::types::{
 };
 use rusqlite::OptionalExtension;
 use rusqlite::{Connection, params};
-use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use t3_core::T3Result;
 
 pub(crate) use crate::types::LangFamily;
@@ -395,14 +397,41 @@ impl RustGraph {
             }
         }
 
-        let mut ranked: Vec<(String, f64)> = scored.into_iter().collect();
-        ranked.sort_by(|a, b| {
-            b.1.partial_cmp(&a.1)
-                .unwrap_or(std::cmp::Ordering::Equal)
-                .then_with(|| a.0.cmp(&b.0))
-        });
-
-        ranked.truncate(clamped_limit);
+        if has_fts_tokens
+            && let Some(terms) = hybrid::Terms::new(trimmed, exact_identifier, scored.is_empty())
+            && terms.can_improve(&scored, clamped_limit)
+        {
+            let (doc, join) = if crate::schema::has_table(&self.conn, "cg_symbol_docs")? {
+                (
+                    "coalesce(d.comment,'')",
+                    "LEFT JOIN cg_symbol_docs d ON d.symbol_id=s.id",
+                )
+            } else {
+                ("''", "")
+            };
+            let sql=format!("SELECT s.id,s.name,s.qualified_name,s.rel_path,s.signature,{doc}
+            FROM cg_symbols s {join}
+            WHERE {} AND (?2 IS NULL OR s.kind=?2) AND (?3 IS NULL OR EXISTS(
+            SELECT 1 FROM cg_files f WHERE f.worktree_id=s.worktree_id AND f.rel_path=s.rel_path AND f.lang=?3))",scope.symbol_visible("s",1));
+            let mut stmt = self.conn.prepare_cached(&sql).map_err(sqlite_err)?;
+            let mut rows = stmt
+                .query(params![wt, kind_norm, lang_norm])
+                .map_err(sqlite_err)?;
+            while let Some(r) = rows.next().map_err(sqlite_err)? {
+                let field = |i: usize| {
+                    r.get_ref(i)
+                        .ok()
+                        .and_then(|v| v.as_str().ok())
+                        .unwrap_or_default()
+                };
+                if let Some(score) = terms.score([field(1), field(2), field(3), field(4), field(5)])
+                {
+                    let current = scored.entry(field(0).to_owned()).or_default();
+                    *current = current.max(score);
+                }
+            }
+        }
+        let ranked = hybrid::ranked(scored, clamped_limit, |id| id.clone());
         let ids = ranked.iter().map(|(id, _)| id.clone()).collect::<Vec<_>>();
         let mut symbols =
             hydrate_with_columns(&self.conn, &ids, wt, self.edge_features(), rebindings)?;
@@ -489,15 +518,13 @@ impl RustGraph {
         let scope_id = self.storage_wt();
         let wt = scope_id.as_str();
 
-        let mut queue = VecDeque::new();
-        let mut visited_nodes = HashSet::new();
+        let mut walk = walk::Walk::new(limit);
         let mut covered_types = HashSet::new();
         let mut enqueue = |id: String, name: String, kind: &str, path: &str, qname: &str| {
-            if matches!(kind, "class" | "struct" | "interface" | "trait" | "enum") {
+            if walk::is_type(kind) {
                 covered_types.insert((path.to_owned(), qname.to_owned()));
             }
-            visited_nodes.insert(id.clone());
-            queue.push_back((id, name, 0));
+            walk.seed(id, name);
         };
         if let Some(seeds) = impact {
             for s in seeds {
@@ -514,24 +541,12 @@ impl RustGraph {
                 enqueue(s.id, s.name, &s.kind, &s.rel_path, &s.qualified_name);
             }
         }
-        if queue.is_empty() {
-            queue.push_back((String::new(), trimmed.to_owned(), 0));
-            visited_nodes.insert(format!("name:{trimmed}"));
+        if walk.count() == 0 {
+            walk.seed(String::new(), trimmed.to_owned());
         }
-        let mut results = Vec::new();
-        let mut truncated = false;
         let mut seen_edges = HashSet::new();
-
-        let mut tests = Vec::new();
-        while let Some((sym_id, sym_name, depth)) = queue.pop_front() {
-            if results.len() >= limit {
-                truncated = true;
-                break;
-            }
-            if depth >= max_depth {
-                break;
-            }
-            if impact.is_some() && depth == 0 && !sym_id.is_empty() && visited_nodes.len() < 200 {
+        while let Some((sym_id, sym_name, depth)) = walk.pop(max_depth) {
+            if impact.is_some() && depth == 0 && !sym_id.is_empty() && walk.count() < 200 {
                 // Members share the owner's depth. Derived types enter via ordinary reverse edges.
                 let mut stmt=self.conn.prepare_cached(
                     "SELECT m.id,m.name FROM cg_symbols t JOIN cg_symbols m
@@ -544,9 +559,7 @@ impl RustGraph {
                 let mut rows = stmt.query([&sym_id]).map_err(sqlite_err)?;
                 while let Some(r) = rows.next().map_err(sqlite_err)? {
                     let id: String = r.get(0).map_err(sqlite_err)?;
-                    if visited_nodes.insert(id.clone()) {
-                        queue.push_front((id, r.get(1).map_err(sqlite_err)?, depth));
-                    }
+                    walk.member(id, r.get(1).map_err(sqlite_err)?);
                 }
             }
             let next_depth = depth + 1;
@@ -570,7 +583,7 @@ impl RustGraph {
                         self.edge_features(),
                         (step_limit, false),
                     )?;
-                    truncated |= step_truncated;
+                    walk.truncated |= step_truncated;
                     edges
                 }
             } else {
@@ -579,16 +592,7 @@ impl RustGraph {
 
             for mut edge in step_edges {
                 if impact.is_some()
-                    && (edge.src_name == edge.src_rel_path
-                        || (depth > 0
-                            && !matches!(
-                                edge.edge_kind.as_str(),
-                                "calls"
-                                    | "extends"
-                                    | "implements"
-                                    | "rpc_dispatch"
-                                    | "route_handler"
-                            )))
+                    && !walk::follows(&edge.src_name, &edge.src_rel_path, &edge.edge_kind, depth)
                 {
                     continue;
                 }
@@ -618,53 +622,24 @@ impl RustGraph {
                 if !seen_edges.insert(dedup) {
                     continue;
                 }
-                if incoming
+                let test = incoming
                     && impact.is_none()
-                    && crate::store::is_test_rel_path(&edge.src_rel_path)
-                {
-                    if tests.len() < limit - results.len() {
-                        tests.push(edge)
-                    }
-                    continue;
-                }
-                if incoming {
-                    if !edge.src_symbol_id.is_empty()
-                        && visited_nodes.insert(edge.src_symbol_id.clone())
-                    {
-                        queue.push_back((
-                            edge.src_symbol_id.clone(),
-                            edge.src_name.clone(),
-                            next_depth,
-                        ));
-                    }
-                } else if let Some(ref next_id) = edge.dst_symbol_id
-                    && visited_nodes.insert(next_id.clone())
-                {
-                    queue.push_back((next_id.clone(), edge.dst_name.clone(), next_depth));
-                }
-                results.push(edge);
-                if results.len() >= limit {
-                    truncated = true;
+                    && crate::store::is_test_rel_path(&edge.src_rel_path);
+                let next = if incoming {
+                    (!edge.src_symbol_id.is_empty())
+                        .then(|| (edge.src_symbol_id.clone(), edge.src_name.clone()))
+                } else {
+                    edge.dst_symbol_id
+                        .as_ref()
+                        .map(|id| (id.clone(), edge.dst_name.clone()))
+                };
+                if walk.push(next, edge, test) {
                     break;
                 }
             }
-            if queue.front().is_none_or(|v| v.2 != depth) {
-                for edge in tests.drain(..).take(limit - results.len()) {
-                    if !edge.src_symbol_id.is_empty()
-                        && visited_nodes.insert(edge.src_symbol_id.clone())
-                    {
-                        queue.push_back((
-                            edge.src_symbol_id.clone(),
-                            edge.src_name.clone(),
-                            next_depth,
-                        ));
-                    }
-                    results.push(edge);
-                }
-            }
+            walk.finish_layer(depth);
         }
-
-        Ok((results, truncated))
+        Ok((walk.results, walk.truncated))
     }
 
     fn resolve_seed_stubs(&self, target: &str, limit: usize) -> T3Result<Vec<SeedStub>> {
@@ -740,36 +715,12 @@ impl RustGraph {
         let affected_symbols =
             self.traverse_edges(target, true, depth, 80, Some(&matched_symbols), rebindings)?;
 
-        let mut files: BTreeSet<String> = BTreeSet::new();
-        let mut modules: BTreeSet<String> = BTreeSet::new();
-        for sym in &matched_symbols {
-            files.insert(sym.rel_path.clone());
-            modules.insert(module_bucket_for_path(&sym.rel_path));
-        }
-        for edge in &affected_symbols {
-            if !edge.src_rel_path.is_empty() {
-                files.insert(edge.src_rel_path.clone());
-                modules.insert(module_bucket_for_path(&edge.src_rel_path));
-            }
-        }
-
-        let risk_level = if files.len() >= 8 || modules.len() >= 4 || affected_symbols.len() >= 20 {
-            "high"
-        } else if files.len() >= 3 || modules.len() >= 2 || affected_symbols.len() >= 6 {
-            "medium"
-        } else {
-            "low"
-        };
-
-        Ok(ImpactReport {
-            target: target.trim().to_owned(),
-            max_depth: depth,
-            risk_level: risk_level.to_owned(),
+        Ok(walk::report(
+            target,
+            depth,
             matched_symbols,
             affected_symbols,
-            affected_files: files.into_iter().collect(),
-            affected_modules: modules.into_iter().collect(),
-        })
+        ))
     }
 
     #[allow(dead_code, reason = "standalone snapshot entry point")]
@@ -808,37 +759,8 @@ impl RustGraph {
             affected_symbols.truncate(max_edges);
         }
 
-        let mut files: BTreeSet<String> = BTreeSet::new();
-        let mut modules: BTreeSet<String> = BTreeSet::new();
-        for sym in &matched_symbols {
-            files.insert(sym.rel_path.clone());
-            modules.insert(module_bucket_for_path(&sym.rel_path));
-        }
-        for edge in &affected_symbols {
-            if !edge.src_rel_path.is_empty() {
-                files.insert(edge.src_rel_path.clone());
-                modules.insert(module_bucket_for_path(&edge.src_rel_path));
-            }
-        }
-
-        let risk_level = if files.len() >= 8 || modules.len() >= 4 || affected_symbols.len() >= 20 {
-            "high"
-        } else if files.len() >= 3 || modules.len() >= 2 || affected_symbols.len() >= 6 {
-            "medium"
-        } else {
-            "low"
-        };
-
         Ok((
-            ImpactReport {
-                target: target.trim().to_owned(),
-                max_depth: depth,
-                risk_level: risk_level.to_owned(),
-                matched_symbols,
-                affected_symbols,
-                affected_files: files.into_iter().collect(),
-                affected_modules: modules.into_iter().collect(),
-            },
+            walk::report(target, depth, matched_symbols, affected_symbols),
             traversal_capped,
         ))
     }

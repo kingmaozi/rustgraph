@@ -1,4 +1,5 @@
 //! Bounded review evidence derived from pinned generations, without a repository-wide audit.
+mod signals;
 use super::*;
 use crate::census::crate_bucket_for_path;
 use crate::{AnchorProbe, CoChangeHit};
@@ -155,6 +156,8 @@ pub struct ReviewBrief {
 #[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ReviewExtras {
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub audit_hints: Vec<String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub inline_snippets: Vec<EvidenceSnippet>,
 }
@@ -549,7 +552,7 @@ pub fn review_brief(
             is_exported: s.is_exported,
         })
         .collect();
-    let (alerts, siblings, cross_crate_callees) = with_adapter(head, |a| {
+    let (alerts, siblings, cross_crate_callees, signals) = with_adapter(head, |a| {
         let files = paths
             .iter()
             .map(|p| Ok((p.clone(), a.symbols_in_file(p)?)))
@@ -577,6 +580,7 @@ pub fn review_brief(
             alerts,
             siblings(a, &files, &modified_ids)?,
             cross_callees(a, &files, &modified_ids, &mut obs)?,
+            signals::collect(head, a, &files, &changed_symbols, &changes)?,
         ))
     })?;
     let omitted_counts = compact_consumers(&mut obs);
@@ -628,30 +632,23 @@ pub fn review_brief(
     let budget = req.budget_bytes.clamp(512, max_cap);
     // Select source before trimming so a dropped declaration is still readable.
     let refs = if req.inline_snippets {
-        with_adapter(head, |a| {
-            let mut refs = Vec::new();
-            let mut seen = HashSet::new();
-            for (p, l, end) in brief
-                .ranges()
-                .filter(|&(p, l, _)| seen.insert((p, l)))
-                .take(inline::MAX_SNIPPETS)
-            {
-                if let Some(r) = inline::verified_ref(a, p, l, end)? {
-                    refs.push(r);
-                }
-            }
-            Ok(refs)
-        })?
+        with_adapter(head, |a| inline::review_refs(a, &brief, &changes))?
     } else {
         Vec::new()
     };
-    brief.fit(inline::metadata_budget(budget, req.inline_snippets, 38))?;
+    let reserve_percent = if budget > 8192 { 30 } else { 38 };
+    brief.fit(inline::metadata_budget(
+        budget,
+        req.inline_snippets,
+        reserve_percent,
+    ))?;
     order_for_budget(&mut brief.unresolved_obligations);
     if !refs.is_empty() {
         brief.inline_snippets =
             inline::read(head, &refs, budget.saturating_sub(brief.estimated_bytes))?;
         brief.sync_bytes()?;
     }
+    signals.attach(&mut brief, budget)?;
     Ok(brief)
 }
 
@@ -776,7 +773,7 @@ fn exports(
         })
         .collect())
 }
-fn is_test_symbol(s: &SymbolHit) -> bool {
+pub(super) fn is_test_symbol(s: &SymbolHit) -> bool {
     is_test_rel_path(&s.rel_path)
         || test_select::test_attribute(&s.signature)
         || s.signature.contains("#[cfg(test)]")
@@ -1390,7 +1387,7 @@ fn breaking(c: &ReviewChangedSymbol) -> bool {
 }
 
 impl ReviewBrief {
-    fn ranges(&self) -> impl Iterator<Item = (&str, u32, u32)> {
+    pub(super) fn ranges(&self) -> impl Iterator<Item = (&str, u32, u32)> {
         let mut symbols: Vec<_> = self
             .changed_symbols
             .iter()
@@ -1405,7 +1402,7 @@ impl ReviewBrief {
         });
         let mut symbols = symbols
             .into_iter()
-            .map(|c| (c.rel_path.as_str(), c.line, c.line.saturating_add(34)));
+            .map(|c| (c.rel_path.as_str(), c.line, c.line));
         let callers = self
             .unmodified_callers
             .iter()
@@ -1614,6 +1611,11 @@ pub fn format_review_brief(b: &ReviewBrief, max_bytes: usize) -> String {
     let limit = inline::metadata_budget(max_bytes, !b.inline_snippets.is_empty(), 38);
     let mut s = render_metadata(b, limit);
     inline::append(&mut s, max_bytes, &b.inline_snippets, b.ranges());
+    for hint in &b.audit_hints {
+        if s.len() + hint.len() + 4 <= max_bytes {
+            s.push_str(&format!("\n- {hint}\n"));
+        }
+    }
     s
 }
 

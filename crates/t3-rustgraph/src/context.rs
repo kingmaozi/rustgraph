@@ -2859,6 +2859,7 @@ pub(super) fn assert_blank_kind_matches(
 #[path = "arch_rules.rs"]
 pub mod arch_rules;
 mod inline;
+pub use inline::{expand_points, search_bodies};
 #[path = "obligations.rs"]
 pub mod obligations;
 #[path = "test_select.rs"]

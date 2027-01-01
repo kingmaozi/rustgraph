@@ -100,6 +100,11 @@ CREATE TABLE IF NOT EXISTS cg_symbols (
 ) STRICT;
 
 
+CREATE TABLE IF NOT EXISTS cg_symbol_docs (
+    symbol_id TEXT PRIMARY KEY REFERENCES cg_symbols(id) ON DELETE CASCADE,
+    comment TEXT NOT NULL
+) STRICT, WITHOUT ROWID;
+
 CREATE VIRTUAL TABLE IF NOT EXISTS cg_symbols_fts USING fts5(
     name,
     qualified_name,
@@ -429,6 +434,7 @@ fn open_writer(db_path: &Path, staging: bool) -> T3Result<Connection> {
         && sites
         && complete
         && rebuild.is_empty()
+        && has("cg_symbol_docs")
         && has("cg_worktrees")
         && has("cg_wt_shares")
         && has("idx_cg_wt_shares_source")

@@ -7,10 +7,10 @@ use crate::{
 };
 
 pub(super) struct DeclFpEntry {
-    file: u32,
+    pub(super) file: u32,
     qname_str: u32,
     start_byte: u32,
-    node: u32,
+    pub(super) node: u32,
     sig: u32,
     body: u32,
 }
@@ -328,3 +328,10 @@ impl SideRead for GraphSnapshot {
             .collect())
     }
 }
+
+use super::binary::{Binary, record};
+record!(DeclFpEntry, file, qname_str, start_byte, node, sig, body);
+record!(
+    SiteEntry, path, line, start, end, owner, qname, key, role, evidence
+);
+record!(CoEntry, a, b, count, weight_x10000);

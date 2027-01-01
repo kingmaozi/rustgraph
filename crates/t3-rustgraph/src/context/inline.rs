@@ -1,4 +1,5 @@
 use super::*;
+use std::cmp::Reverse;
 
 pub(super) fn metadata_budget(total: usize, enabled: bool, percent: usize) -> usize {
     if enabled && total >= 3000 {
@@ -11,22 +12,124 @@ pub(super) fn metadata_budget(total: usize, enabled: bool, percent: usize) -> us
     }
 }
 
-pub(super) fn verified_ref(
-    a: &dyn ContextAdapter,
-    path: &str,
-    start: u32,
-    end: u32,
-) -> T3Result<Option<EvidenceRef>> {
-    Ok(a.file_sha(path)?.map(|sha| {
-        let end = end.min(start.saturating_add(34));
-        let mut r = EvidenceRef::from_line_range(path, start, end);
-        r.stamp = format!("{sha}:{start}-{end}");
-        r.file_sha = sha;
-        r
-    }))
+pub(super) const MAX_SNIPPETS: usize = 3;
+
+fn covering(items: &[SymbolHit], line: u32) -> Option<&SymbolHit> {
+    items
+        .iter()
+        .filter(|s| s.line_start <= line && line <= s.line_end)
+        .min_by_key(|s| {
+            (
+                s.line_end - s.line_start,
+                Reverse(s.line_start),
+                &s.qualified_name,
+            )
+        })
 }
 
-pub(super) const MAX_SNIPPETS: usize = 3;
+/// Only expand implicit point references. Explicit ranges and stamped reads
+/// retain their original boundaries and cache identity.
+pub fn expand_points(
+    view: ContextView<'_>,
+    refs: &mut [EvidenceRef],
+    points: &[usize],
+) -> T3Result<()> {
+    with_adapter(view, |a| {
+        let mut files = HashMap::new();
+        for &i in points {
+            let Some(r) = refs.get_mut(i) else { continue };
+            if !r.file_sha.is_empty() || !r.stamp.is_empty() || r.line_start != r.line_end {
+                continue;
+            }
+            let Ok(path) = checked_rel_path(&r.rel_path) else {
+                continue;
+            };
+            if !files.contains_key(&path) {
+                files.insert(path.clone(), a.symbols_in_file(&path)?);
+            }
+            let line = r.line_start;
+            if let Some(s) = covering(&files[&path], line) {
+                (r.line_start, r.line_end) = if s.line_end - s.line_start < 100 {
+                    (s.line_start, s.line_end)
+                } else {
+                    (line.saturating_sub(30).max(1), line.saturating_add(30))
+                };
+            }
+        }
+        Ok(())
+    })
+}
+
+pub(super) fn body(
+    a: &dyn ContextAdapter,
+    s: &SymbolHit,
+    hit: u32,
+    cap: u32,
+) -> T3Result<Option<EvidenceRef>> {
+    let Some(sha) = a.file_sha(&s.rel_path)? else {
+        return Ok(None);
+    };
+    let (start, end) = (s.line_start, s.line_end);
+    let mut r = EvidenceRef::from_line_range(&s.rel_path, start, end);
+    if end.saturating_sub(start) >= cap {
+        let focus = hit.clamp(start, end);
+        r.line_start = focus.saturating_sub(7).max(start);
+        r.line_end = focus.saturating_add(14).min(end);
+        r.reason = format!("[L{start}..L{end}] {}", s.signature);
+    }
+    r.stamp = format!("{sha}:{}-{}", r.line_start, r.line_end);
+    r.file_sha = sha;
+    Ok(Some(r))
+}
+
+pub fn search_bodies(view: ContextView<'_>, hits: &[SymbolHit]) -> T3Result<Vec<EvidenceSnippet>> {
+    with_adapter(view, |a| {
+        let mut refs = Vec::new();
+        for s in hits.iter().take(3) {
+            if let Some(r) = body(a, s, s.line_start, 80)? {
+                refs.push(r);
+            }
+        }
+        read(view, &refs, 32_768)
+    })
+}
+
+pub(super) fn review_refs(
+    a: &dyn ContextAdapter,
+    brief: &ReviewBrief,
+    changes: &[ChangedRange],
+) -> T3Result<Vec<EvidenceRef>> {
+    let mut out = Vec::new();
+    let mut files = HashMap::new();
+    let mut seen = HashSet::new();
+    for (p, l, _) in brief.ranges() {
+        if is_test_rel_path(p) {
+            continue;
+        }
+        if !files.contains_key(p) {
+            files.insert(p, a.symbols_in_file(p)?);
+        }
+        let Some(s) = covering(&files[p], l) else {
+            continue;
+        };
+        if review_brief::is_test_symbol(s) || !seen.insert(s.id.clone()) {
+            continue;
+        }
+        let focus = changes
+            .iter()
+            .filter(|c| c.rel_path == p)
+            .map(|c| c.new_line_start)
+            .find(|line| (s.line_start..=s.line_end).contains(line))
+            .unwrap_or(l);
+        if let Some(r) = body(a, s, focus, 100)? {
+            out.push(r);
+        }
+        if out.len() == MAX_SNIPPETS {
+            break;
+        }
+    }
+    Ok(out)
+}
 
 pub(super) fn read(
     view: ContextView<'_>,
@@ -37,19 +140,13 @@ pub(super) fn read(
         ContextView::Store(g) => &g.project_root,
         ContextView::Resident(g) => &g.project_root,
     };
-    let n = refs.len().min(MAX_SNIPPETS).min(left / 384);
+    let n = refs.len().min(left / 256);
     if n == 0 {
         return Ok(vec![]);
     }
     let mut left = left.saturating_sub(r#","inlineSnippets":[]"#.len() + 2);
-    let mut ranges = refs[..n].to_vec();
-    for r in &mut ranges {
-        if r.line_end > r.line_start.saturating_add(34) {
-            r.line_end = r.line_start + 34;
-            r.stamp = format!("{}:{}-{}", r.file_sha, r.line_start, r.line_end);
-        }
-    }
-    let report = read_evidence_fair(root, &ranges, &BTreeMap::new(), left, 1024.min(left / n))?;
+    let ranges = &refs[..n];
+    let report = read_evidence_fair(root, ranges, &BTreeMap::new(), left * n, left)?;
     let mut out = Vec::new();
     for (i, mut snippet) in report.snippets.into_iter().enumerate() {
         let Some(mut raw) = snippet.content.take() else {
@@ -63,12 +160,25 @@ pub(super) fn read(
             snippet.line_end = end;
             snippet.stamp = format!("{}:{}-{end}", ranges[i].file_sha, snippet.line_start);
         }
-        let quota = left / (n - i);
+        if ranges[i].reason.starts_with("[L") {
+            raw = format!("{}\n{raw}", ranges[i].reason);
+        }
+        let quota = left;
         // Replace null with a quoted JSON string and charge one array separator.
         let overhead = json_len(&snippet)? - "null".len() + 1;
-        let room = quota.saturating_sub(overhead);
+        let mut room = quota.saturating_sub(overhead);
         if room <= 2 {
             continue;
+        }
+        if json_len(&raw)? > room {
+            if !out.is_empty() {
+                continue;
+            }
+            snippet.status = "truncated".into();
+            room = quota.saturating_sub(json_len(&snippet)? - "null".len() + 1);
+            if room <= 2 {
+                continue;
+            }
         }
         raw.truncate(raw.floor_char_boundary(room - 2));
         while json_len(&raw)? > room {
@@ -92,7 +202,7 @@ pub(super) fn append<'a>(
 ) {
     let mut shown = Vec::new();
     let mut first = true;
-    for (i, s) in snippets.iter().enumerate() {
+    for s in snippets {
         let Some(content) = &s.content else { continue };
         let heading = if first {
             "\n## Evidence Snippets\n"
@@ -105,9 +215,9 @@ pub(super) fn append<'a>(
         );
         let suffix = "\n```\n";
         let left = max.saturating_sub(out.len());
-        let quota = left / (snippets.len() - i);
+
         let framing = prefix.len() + suffix.len();
-        let room = if quota > framing { quota } else { left }.saturating_sub(framing);
+        let room = left.saturating_sub(framing);
         let cut = truncate_utf8(content, room);
         if cut.is_empty() {
             continue;
@@ -116,7 +226,7 @@ pub(super) fn append<'a>(
         out.push_str(&prefix);
         out.push_str(cut);
         out.push_str(suffix);
-        if cut.len() == content.len() {
+        if cut.len() == content.len() && s.status == "ok" {
             shown.push(s);
         }
     }

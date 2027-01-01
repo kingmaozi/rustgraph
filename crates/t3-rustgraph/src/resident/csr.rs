@@ -234,30 +234,55 @@ fn pack_pairs(
     if pairs.is_empty() {
         return Some(PackedIndex::default());
     }
-    let mut map = HashMap::<u32, (u32, u32)>::new();
-    for &(key, _) in &pairs {
-        let count = &mut map.entry(key).or_default().1;
-        *count = count.checked_add(1)?;
+    // IDs are interned, so count in a dense scratch array for hot lists.
+    // Keep sparse high-numbered keys bounded (e.g. isolated declarations).
+    let max = pairs.iter().map(|&(k, _)| k).max()? as usize;
+    let mut map = HashMap::new();
+    let mut data = vec![0; pairs.len()].into_boxed_slice();
+    if max < pairs.len().saturating_mul(12) {
+        let mut cursors = vec![0usize; max + 1];
+        for &(key, _) in &pairs {
+            cursors[key as usize] += 1;
+        }
+        let mut sum = 0usize;
+        for n in &mut cursors {
+            sum += *n;
+            *n = sum;
+        }
+        for (key, value) in pairs.into_iter().rev() {
+            let p = &mut cursors[key as usize];
+            *p -= 1;
+            data[*p] = value;
+        }
+        let mut end = data.len() as u32;
+        for (key, start) in cursors.into_iter().enumerate().rev() {
+            if start as u32 != end {
+                map.insert(key as u32, (start as u32, end));
+                end = start as u32;
+            }
+        }
+    } else {
+        for &(key, _) in &pairs {
+            map.entry(key).or_insert((0u32, 0u32)).1 += 1;
+        }
+        let mut total = 0u32;
+        for range in map.values_mut() {
+            let start = total;
+            total = total.checked_add(range.1)?;
+            *range = (start, start);
+        }
+        for (key, value) in pairs {
+            let cursor = &mut map.get_mut(&key)?.1;
+            data[*cursor as usize] = value;
+            *cursor += 1;
+        }
     }
-    let mut total = 0u32;
-    for range in map.values_mut() {
-        let start = total;
-        total = total.checked_add(range.1)?;
-        *range = (start, start);
-    }
-    let total = total as usize;
     if !grow(
         base_bytes
             .checked_add(map_bytes(&map))?
-            .checked_add(total.checked_mul(size_of::<u32>())?)?,
+            .checked_add(size_of_val(&*data))?,
     ) {
         return None;
-    }
-    let mut data = vec![0; total].into_boxed_slice();
-    for (key, value) in pairs {
-        let cursor = &mut map.get_mut(&key)?.1;
-        data[*cursor as usize] = value;
-        *cursor += 1;
     }
     Some(PackedIndex { map, data })
 }
@@ -274,6 +299,8 @@ pub(super) fn lexemes(s: &str) -> impl Iterator<Item = &str> {
         .filter(|t| !t.is_empty())
 }
 
+mod binary;
+pub(super) mod cache;
 mod evidence;
 use evidence::{CoEntry, DeclFpEntry, SiteEntry};
 pub(super) struct Csr {
@@ -308,6 +335,7 @@ pub(super) struct Csr {
     pub dictionary: Box<[u32]>,
     pub postings: PackedIndex,
     pub doc_lengths: Box<[u32]>,
+    pub docs: HashMap<u32, u32>,
     pub avg_length: f64,
     pub corpus_size: usize,
     pub extra_df: HashMap<(u32, usize), [u32; 3]>,
@@ -334,6 +362,7 @@ impl Csr {
             + size_of_val(&*self.files)
             + size_of_val(&*self.symbols)
             + size_of_val(&*self.edges)
+            + map_bytes(&self.docs)
             + map_bytes(&self.sites)
             + self
                 .sites
@@ -583,6 +612,12 @@ pub(super) fn load(
     let scope = VisibleScope::for_conn(c, wt)?;
     let mut file_sizes = Vec::new();
     let mut pool = Intern::default();
+    if symbol_count > 0 {
+        let capacity = (symbol_count.min(65536) * 8).next_power_of_two();
+        pool.slots = vec![Intern::EMPTY; capacity];
+        pool.offsets.reserve(capacity);
+        pool.data.reserve(capacity * 12);
+    }
     let mut files = Vec::with_capacity(file_count);
     let mut file_is_overlay = Vec::with_capacity(file_count);
     let mut paths = HashMap::with_capacity(file_count);
@@ -655,6 +690,8 @@ pub(super) fn load(
     let mut total = 0usize;
     let mut sym_terms = Vec::new();
     let mut lower = String::new();
+    let mut last_file = NONE;
+    let mut path_terms = Vec::new();
     while let Some(r) = rows.next().map_err(sqlite_err)? {
         let path = text(r, 1)?;
         let Some(&file) = paths.get(path) else {
@@ -672,23 +709,53 @@ pub(super) fn load(
         f.symbol_count += 1;
         let node = symbols.len() as u32;
         by_file.push((f.path_str, node));
-        for (key, map) in [(qname, &mut qnames), (name, &mut names)] {
-            lower.clear();
-            lower.push_str(key);
-            lower.make_ascii_lowercase();
-            map.push((pool.put(&lower), node));
-        }
-        if tokens {
-            for t in IdentifierTokens::new(&[name, qname, path]).parts() {
+        let mut folded = |word: &str| {
+            if word.bytes().any(|b| b.is_ascii_uppercase()) {
                 lower.clear();
-                lower.push_str(t);
+                lower.push_str(word);
                 lower.make_ascii_lowercase();
-                by_token.push((pool.put(&lower), node));
+                pool.put(&lower)
+            } else {
+                pool.put(word)
+            }
+        };
+        let name_key = folded(name);
+        let qname_key = if name == qname {
+            name_key
+        } else {
+            folded(qname)
+        };
+        names.push((name_key, node));
+        qnames.push((qname_key, node));
+        if tokens {
+            let fields = if name == qname {
+                [name, path, ""]
+            } else {
+                [name, qname, path]
+            };
+            for t in IdentifierTokens::new(&fields).parts() {
+                by_token.push((folded(t), node));
             }
         }
+        if last_file != file {
+            last_file = file;
+            path_terms.clear();
+            path_terms.extend(lexemes(path).map(|word| pool.put(&word.to_lowercase())));
+        }
         sym_terms.clear();
-        let mut length = 0;
-        for text in [name, qname, path, signature] {
+        sym_terms.extend_from_slice(&path_terms);
+        let mut length = path_terms.len() as u32;
+        let simple = name == qname
+            && name
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-'))
+            && !name.is_empty();
+        if simple {
+            sym_terms.push(name_key);
+            length += 2;
+        }
+        let fields = [name, qname, signature];
+        for text in &fields[if simple { 2 } else { 0 }..] {
             for word in lexemes(text) {
                 lower.clear();
                 if word.is_ascii() {
@@ -799,6 +866,21 @@ pub(super) fn load(
                 hubs.add(node, s, score, r.get(2).map_err(sqlite_err)?, true);
             } else if let Some(value) = legacy_rank.get_mut(node as usize) {
                 *value = score;
+            }
+        }
+    }
+    let mut docs = HashMap::new();
+    if crate::schema::has_table(c, "cg_symbol_docs")? {
+        let mut stmt = c
+            .prepare("SELECT symbol_id,comment FROM cg_symbol_docs")
+            .map_err(sqlite_err)?;
+        let mut rows = stmt.query([]).map_err(sqlite_err)?;
+        while let Some(r) = rows.next().map_err(sqlite_err)? {
+            if let Some(&node) = nodes.get(text(r, 0)?) {
+                docs.insert(node, pool.put(text(r, 1)?));
+                if !grow(pool.mem_bytes() + map_bytes(&docs)) {
+                    return Ok(None);
+                }
             }
         }
     }
@@ -1158,9 +1240,12 @@ pub(super) fn load(
         return Ok(None);
     };
     let packed_bytes = base + unresolved.mem_bytes() + heritage.mem_bytes();
-    let mut dictionary: Vec<_> = (0..pool.len() as u32).collect();
+    let mut entries: Vec<_> = (0..pool.len() as u32)
+        .map(|id| (pool.str_of(id), id))
+        .collect();
+    entries.sort_unstable_by_key(|x| x.0);
+    let dictionary: Vec<_> = entries.into_iter().map(|x| x.1).collect();
     let pool = pool.finish();
-    dictionary.sort_unstable_by_key(|&id| pool.get(id));
     // FTS5 computes BM25 over the complete corpus before applying overlay visibility.
     // Retain only aggregate frequencies for prefixes of visible terms, never hidden text.
     let mut extra_df = HashMap::<(u32, usize), [u32; 3]>::new();
@@ -1242,6 +1327,7 @@ pub(super) fn load(
         hidden: hidden.into(),
         dictionary: dictionary.into(),
         postings,
+        docs,
         doc_lengths: doc_lengths.into(),
         avg_length,
         corpus_size,

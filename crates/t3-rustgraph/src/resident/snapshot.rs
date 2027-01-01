@@ -6,7 +6,10 @@ use crate::{
     BloatReport, BloatThresholds, EdgeHit, ImpactReport, ModuleCycle, ModuleSummary,
     ProjectSkeleton, RustGraph, RustGraphStatus, SymbolHit,
     census::module_bucket_for_path,
-    query::LangFamily,
+    query::{
+        LangFamily,
+        walk::{self, is_type},
+    },
     schema::sqlite_err,
     store::{scope_key, split_identifier_tokens},
 };
@@ -18,7 +21,7 @@ use std::{
 };
 use t3_core::T3Result;
 
-#[derive(PartialEq, Eq)]
+#[derive(PartialEq, Eq, serde::Serialize)]
 pub(super) struct ResidentStamp {
     active_worktree_id: String,
     fts_external: bool,
@@ -43,7 +46,7 @@ impl ResidentStamp {
                 "SELECT coalesce(sum(CASE name
  WHEN 'cg_meta' THEN 1 WHEN 'cg_module_deps' THEN 2 WHEN 'cg_edge_sites' THEN 4
  WHEN 'cg_wt_shares' THEN 8 WHEN 'cg_cochange' THEN 16 WHEN 'cg_symbols_fts_tokens' THEN 32
- WHEN 'cg_pagerank' THEN 64 WHEN 'cg_type_facts' THEN 128 WHEN 'cg_contract_sites' THEN 256 WHEN 'cg_symbols_fts' THEN 512 WHEN 'cg_decl_facts' THEN 1024
+ WHEN 'cg_pagerank' THEN 64 WHEN 'cg_type_facts' THEN 128 WHEN 'cg_contract_sites' THEN 256 WHEN 'cg_symbols_fts' THEN 512 WHEN 'cg_decl_facts' THEN 1024 WHEN 'cg_symbol_docs' THEN 2048
  ELSE 0 END),0) FROM sqlite_master WHERE type='table'",
             )
             .and_then(|mut q| q.query_row([], |r| r.get(0)))
@@ -55,7 +58,7 @@ impl ResidentStamp {
                     coalesce(max(CASE WHEN key='base_sync_gen' THEN CAST(value AS INTEGER) END),0)
                     FROM cg_meta WHERE key IN
  ('schema_version','base_sync_gen','last_sync_ms','base_edge_count','base_git_head',?1,?2,?3,?4,?5,
- 'cochange_version','cochange_input','cochange_complete',?6,?7,?8,?9)",
+ 'cochange_version','cochange_input','cochange_complete',?6,?7,?8,?9,?10)",
                 )
                 .map_err(sqlite_err)?
                 .query_row(
@@ -69,6 +72,7 @@ impl ResidentStamp {
                         scope_key("cochange_input", &wt),
                         scope_key("cochange_complete", &wt),
                         scope_key("extractor_rev", &wt),
+                        scope_key("doc_version", &wt),
                     ],
                     |r| Ok((r.get(0)?, r.get(1)?)),
                 )
@@ -184,6 +188,20 @@ pub(crate) fn build(
     budget: &MemoryBudget,
     reserve: impl Fn(usize) -> Option<MemoryPermit>,
 ) -> T3Result<Option<Arc<GraphSnapshot>>> {
+    g.publication.finish();
+    build_inner(g, budget, reserve, None)
+}
+
+pub(crate) fn publish(g: &RustGraph, dir: &t3_core::SafePathGuard) {
+    let budget = MemoryBudget::default();
+    let _ = build_inner(g, &budget, |n| budget.try_acquire(n), Some(dir));
+}
+fn build_inner(
+    g: &RustGraph,
+    budget: &MemoryBudget,
+    reserve: impl Fn(usize) -> Option<MemoryPermit>,
+    writer: Option<&t3_core::SafePathGuard>,
+) -> T3Result<Option<Arc<GraphSnapshot>>> {
     let _read = g.read_snapshot()?;
     let max = budget.max_bytes().min(u32::MAX as usize);
     let base = size_of::<GraphSnapshot>() + 2 * size_of::<usize>();
@@ -232,23 +250,45 @@ pub(crate) fn build(
     let mut grow = |n: usize| {
         n <= max - base && (n + base <= permit.bytes || permit.resize(n + base, &reserve))
     };
-    let Some(csr::Loaded {
+    let header = csr::cache::header(
+        g,
+        &stamp,
+        (file_count, symbol_count, edge_hint),
+        capabilities,
+    );
+    let cached = header
+        .as_ref()
+        .and_then(|key| csr::cache::read(g, key, max, &mut grow));
+    let loaded = if let Some(value) = cached {
+        value
+    } else {
+        let Some(value) = csr::load(
+            g,
+            (file_count as usize, symbol_count as usize, edge_hint),
+            capabilities,
+            has_module_deps,
+            &mut grow,
+        )?
+        else {
+            return Ok(None);
+        };
+
+        if let (Some(dir), Some(key)) = (writer, header) {
+            csr::cache::publish(dir, key, &value);
+        }
+        value
+    };
+    if writer.is_some() {
+        return Ok(None);
+    }
+    let csr::Loaded {
         csr,
         file_sizes,
         dup_groups,
         hub_symbols,
         hub_positions,
         visible_edges,
-    }) = csr::load(
-        g,
-        (file_count as usize, symbol_count as usize, edge_hint),
-        capabilities,
-        has_module_deps,
-        &mut grow,
-    )?
-    else {
-        return Ok(None);
-    };
+    } = loaded;
     let csr_bytes = csr.bytes();
     if !grow(csr_bytes) {
         return Ok(None);
@@ -359,9 +399,6 @@ pub(crate) fn build(
     })))
 }
 
-fn is_type(k: &str) -> bool {
-    matches!(k, "struct" | "class" | "enum" | "trait" | "interface")
-}
 fn owner(s: &str) -> Option<&str> {
     s.rsplit_once("::")
         .or_else(|| s.rsplit_once('.'))
@@ -565,29 +602,12 @@ impl GraphSnapshot {
         let seeds = self.csr.seeds(target);
         let matched_symbols: Vec<_> = seeds.iter().filter_map(|&n| self.csr.hit(n)).collect();
         let affected_symbols = self.traverse(target, depth, 80, true, Some(&seeds));
-        let files: BTreeSet<_> = matched_symbols
-            .iter()
-            .map(|s| s.rel_path.clone())
-            .chain(affected_symbols.iter().map(|e| e.src_rel_path.clone()))
-            .filter(|p| !p.is_empty())
-            .collect();
-        let modules: BTreeSet<_> = files.iter().map(|p| module_bucket_for_path(p)).collect();
-        let risk = if files.len() >= 8 || modules.len() >= 4 || affected_symbols.len() >= 20 {
-            "high"
-        } else if files.len() >= 3 || modules.len() >= 2 || affected_symbols.len() >= 6 {
-            "medium"
-        } else {
-            "low"
-        };
-        ImpactReport {
-            target: target.to_owned(),
-            max_depth: depth.clamp(1, 4) as u32,
-            risk_level: risk.to_owned(),
+        walk::report(
+            target,
+            depth.clamp(1, 4) as u32,
             matched_symbols,
             affected_symbols,
-            affected_files: files.into_iter().collect(),
-            affected_modules: modules.into_iter().collect(),
-        }
+        )
     }
     pub(crate) fn impact_bounded(
         &self,
@@ -605,30 +625,13 @@ impl GraphSnapshot {
             traversal_capped = true;
             affected_symbols.truncate(max_edges);
         }
-        let files: BTreeSet<_> = matched_symbols
-            .iter()
-            .map(|s| s.rel_path.clone())
-            .chain(affected_symbols.iter().map(|e| e.src_rel_path.clone()))
-            .filter(|p| !p.is_empty())
-            .collect();
-        let modules: BTreeSet<_> = files.iter().map(|p| module_bucket_for_path(p)).collect();
-        let risk = if files.len() >= 8 || modules.len() >= 4 || affected_symbols.len() >= 20 {
-            "high"
-        } else if files.len() >= 3 || modules.len() >= 2 || affected_symbols.len() >= 6 {
-            "medium"
-        } else {
-            "low"
-        };
         (
-            ImpactReport {
-                target: target.to_owned(),
-                max_depth: depth.clamp(1, 4) as u32,
-                risk_level: risk.to_owned(),
+            walk::report(
+                target,
+                depth.clamp(1, 4) as u32,
                 matched_symbols,
                 affected_symbols,
-                affected_files: files.into_iter().collect(),
-                affected_modules: modules.into_iter().collect(),
-            },
+            ),
             traversal_capped,
         )
     }
@@ -652,14 +655,12 @@ impl GraphSnapshot {
         incoming: bool,
         impact: Option<&[u32]>,
     ) -> (Vec<EdgeHit>, bool) {
-        let mut results = Vec::new();
-        let mut truncated = false;
         if target.is_empty() {
-            return (results, false);
+            return (Vec::new(), false);
         }
         let c = &self.csr;
-        let limit = limit.max(1);
-        let depth = depth.clamp(1, 4);
+        let mut walk = walk::Walk::new(limit);
+        let depth = depth.clamp(1, 4) as u32;
         let resolved;
         let seeds = if let Some(s) = impact {
             s
@@ -667,13 +668,11 @@ impl GraphSnapshot {
             resolved = c.seeds(target);
             &resolved
         };
-        let mut queue = VecDeque::new();
-        let mut visited = HashSet::new();
+
         let mut seen = HashSet::new();
         let mut covered = HashSet::new();
         for &n in seeds {
-            queue.push_back((n, 0));
-            visited.insert(n);
+            walk.seed(n, ());
             if let Some(s) = c.symbols.get(n as usize)
                 && is_type(c.text(s.kind_str))
             {
@@ -681,20 +680,12 @@ impl GraphSnapshot {
             }
         }
         if seeds.is_empty() && incoming {
-            queue.push_back((NONE, 0));
+            walk.seed(NONE, ());
         }
-        let mut tests = Vec::new();
-        while let Some((n, d)) = queue.pop_front() {
-            if results.len() >= limit {
-                truncated = true;
-                break;
-            }
-            if d >= depth {
-                break;
-            }
+        while let Some((n, (), d)) = walk.pop(depth) {
             if impact.is_some()
                 && d == 0
-                && visited.len() < 200
+                && walk.count() < 200
                 && let Some(s) = c.symbols.get(n as usize)
                 && is_type(c.text(s.kind_str))
                 && let Some(f) = c.files.get(s.file as usize)
@@ -711,9 +702,7 @@ impl GraphSnapshot {
                     .collect();
                 members.sort_by_key(|m| m.0);
                 for (_, id) in members.into_iter().take(80) {
-                    if visited.insert(id) {
-                        queue.push_front((id, d));
-                    }
+                    walk.member(id, ());
                 }
             }
             let step_edges = if step_limit == 100 && impact.is_none() {
@@ -721,7 +710,7 @@ impl GraphSnapshot {
             } else {
                 let (edges, step_truncated) =
                     c.step_limited(n, target, incoming, step_limit, false);
-                truncated |= step_truncated;
+                walk.truncated |= step_truncated;
                 edges
             };
             for (id, reference, line) in step_edges.into_iter().flat_map(|(id, reference)| {
@@ -739,17 +728,7 @@ impl GraphSnapshot {
                 let name = c.text(src.map_or(file.path_str, |s| s.qname_str));
                 let kind = if reference { "references" } else { e.kind() };
                 if impact.is_some() {
-                    if name == c.text(file.path_str)
-                        || (d > 0
-                            && !matches!(
-                                kind,
-                                "calls"
-                                    | "extends"
-                                    | "implements"
-                                    | "rpc_dispatch"
-                                    | "route_handler"
-                            ))
-                    {
+                    if !walk::follows(name, c.text(file.path_str), kind, d) {
                         continue;
                     }
                     if matches!(kind, "extends" | "implements") {
@@ -778,7 +757,7 @@ impl GraphSnapshot {
                     e.dst_node_or_none
                 };
                 let edge = EdgeHit {
-                    depth: (d + 1) as u32,
+                    depth: d + 1,
                     edge_kind: kind.into(),
                     src_symbol_id: c.text(src_id).into(),
                     src_name: name.into(),
@@ -792,31 +771,14 @@ impl GraphSnapshot {
                     line,
                     confidence: f64::from(e.conf_x1000) / 1000.,
                 };
-                if incoming && impact.is_none() && file.flags & 1 != 0 {
-                    if tests.len() < limit - results.len() {
-                        tests.push((next, edge))
-                    }
-                    continue;
-                }
-                if next != NONE && visited.insert(next) {
-                    queue.push_back((next, d + 1))
-                }
-                results.push(edge);
-                if results.len() >= limit {
-                    truncated = true;
+                let test = incoming && impact.is_none() && file.flags & 1 != 0;
+                if walk.push((next != NONE).then_some((next, ())), edge, test) {
                     break;
                 }
             }
-            if queue.front().is_none_or(|v| v.1 != d) {
-                for (next, edge) in tests.drain(..).take(limit - results.len()) {
-                    if next != NONE && visited.insert(next) {
-                        queue.push_back((next, d + 1))
-                    }
-                    results.push(edge);
-                }
-            }
+            walk.finish_layer(d);
         }
-        (results, truncated)
+        (walk.results, walk.truncated)
     }
 }
 
@@ -1316,16 +1278,28 @@ impl GraphSnapshot {
                 }
             }
         }
-        let mut ranked: Vec<_> = scores.into_iter().collect();
-        ranked.sort_unstable_by(|a, b| {
-            b.1.total_cmp(&a.1).then_with(|| {
-                c.text(c.symbols[a.0 as usize].id_str)
-                    .cmp(c.text(c.symbols[b.0 as usize].id_str))
-            })
-        });
-        ranked
+        if c.tokens
+            && let Some(terms) = crate::query::hybrid::Terms::new(q, exact, scores.is_empty())
+            && terms.can_improve(&scores, limit)
+        {
+            for (i, s) in c.symbols.iter().enumerate() {
+                let n = i as u32;
+                if accept(n)
+                    && let Some(score) = terms.score([
+                        c.text(s.name_str),
+                        c.text(s.qname_str),
+                        c.text(c.files[s.file as usize].path_str),
+                        c.text(s.sig_str),
+                        c.docs.get(&n).map_or("", |&id| c.text(id)),
+                    ])
+                {
+                    let current = scores.entry(n).or_default();
+                    *current = current.max(score);
+                }
+            }
+        }
+        crate::query::hybrid::ranked(scores, limit, |&n| c.text(c.symbols[n as usize].id_str))
             .into_iter()
-            .take(limit)
             .filter_map(|(n, v)| {
                 let mut h = c.hit(n)?;
                 h.score = Some((v * 100.).round() / 100.);

@@ -52,9 +52,12 @@ fn signature(text: &str) -> String {
 }
 fn symbol(s: &SymbolHit) -> String {
     let mut line = format!(
-        "{}:{}-{} {} {}",
+        "{}:L{}-L{} {} {}",
         s.rel_path, s.line_start, s.line_end, s.kind, s.qualified_name
     );
+    if s.line_start == s.line_end {
+        line = format!("{}:{}-{} {line}", s.rel_path, s.line_start, s.line_end);
+    }
     if s.is_exported {
         line.push_str(" [pub]");
     }

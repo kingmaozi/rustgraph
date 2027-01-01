@@ -4,11 +4,11 @@ use std::{env, path::PathBuf};
 use t3_core::VerifiedProjectIdentity;
 use t3_rustgraph::{RustGraph, context::ContextView, hook_recall_readonly};
 
-const HELP: &str = "rustgraph [--root DIR] [--data-dir DIR] COMMAND
+const HELP: &str = "rustgraph [--readonly] [--root DIR] [--data-dir DIR] COMMAND
   mcp [--readonly]
   index | status [--format json|markdown] | hook [--prompt TEXT]
   skeleton [--max-modules N] [--max-hubs N] [--format markdown|json]
-  search QUERY [--lang LANG] [--kind KIND] [--limit N] [--format markdown|json]
+  search QUERY [--with-body] [--lang LANG] [--kind KIND] [--limit N] [--format markdown|json]
   callers SYMBOL | callees SYMBOL [--depth N] [--limit N] [--format markdown|json]
   impact SYMBOL [--depth N] [--format markdown|json]
   blast-siblings --target T... [--depth N] [--max-siblings N] [--max-tests N] [--format markdown|json]
@@ -18,7 +18,7 @@ const HELP: &str = "rustgraph [--root DIR] [--data-dir DIR] COMMAND
   select-tests [--diff] [--base REF] [--changes-json JSON] [--file F]... [--max-tests N] [--format markdown|json]
   read-evidence <REF>... [--ref REF]... [--max-bytes N] [--max-per-snippet N] [--format markdown|json]
     REF: path:42 or path:L10-L40. Please batch multiple refs in one call.
-    Top-3 source snippets are on by default. Disable with --no-snippets or enable with --snippets (alias --with-evidence).
+    Up to four context bodies and a caller are on by default. Disable with --no-snippets or enable with --snippets (alias --with-evidence).
   --version, -V | --help, -h";
 
 fn default_dir() -> PathBuf {
@@ -62,6 +62,7 @@ pub fn run() -> Result<()> {
             }
             "--root" => root = next()?.into(),
             "--data-dir" => data = Some(PathBuf::from(next()?)),
+            "--with-body" => params["with_body"] = true.into(),
             "--readonly" => readonly = true,
             "--prompt" => prompt = Some(next()?),
             "--symbol" => symbols.push(next()?),
@@ -99,7 +100,7 @@ pub fn run() -> Result<()> {
     if command.is_empty() {
         return Err(HELP.into());
     }
-    if readonly && command != "mcp" || prompt.is_some() && command != "hook" {
+    if readonly && command == "index" || prompt.is_some() && command != "hook" {
         return Err("invalid command options".into());
     }
     if !refs.is_empty() {
@@ -169,7 +170,7 @@ pub fn run() -> Result<()> {
                 params["include_diff"] = true.into();
             }
             let args = tools::validate(name, params)?;
-            println!("{}", Session::new(root, data, false).call(name, args)?);
+            println!("{}", Session::new(root, data, readonly).call(name, args)?);
         }
     }
     Ok(())

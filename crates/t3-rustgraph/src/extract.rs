@@ -187,9 +187,10 @@ pub(crate) fn id_scope<'a>(wt: &'a str, sha: &str) -> std::borrow::Cow<'a, str> 
         wt.into()
     } else {
         format!(
-            "{wt}\0{sha}\0{}\0{}",
+            "{wt}\0{sha}\0{}\0{}\0{}",
             crate::store::EXTRACTOR_VERSION,
-            crate::store::EXTRACTOR_REV
+            crate::store::EXTRACTOR_REV,
+            crate::store::DOC_VERSION
         )
         .into()
     }
