@@ -583,6 +583,91 @@ impl<'a> WalkCtx<'a> {
             })
     }
 
+    fn js_block_has(&self, p: Node<'_>, name: &str) -> bool {
+        if !matches!(self.lang, L::JavaScript | L::TypeScript | L::Tsx) {
+            return true;
+        }
+        let id = p.id();
+        let cached = self
+            .js_block_names
+            .borrow()
+            .get(&id)
+            .map(|set| set.contains(name));
+        if let Some(hit) = cached {
+            return hit;
+        }
+        let mut set: HashSet<&'a str> = HashSet::new();
+        scan_block_decls(p, usize::MAX, true, |d| {
+            for field_name in ["pattern", "name", "left", "parameter"] {
+                if let Some(text) = self.f(d, field_name) {
+                    for piece in text.trim_start_matches("mut ").split(',') {
+                        let trimmed = piece.trim();
+                        if !trimmed.is_empty() {
+                            set.insert(trimmed);
+                        }
+                    }
+                }
+            }
+            let pat = ["pattern", "name", "left", "parameter"]
+                .iter()
+                .find_map(|k| d.child_by_field_name(k))
+                .unwrap_or(d);
+            let mut cursor = pat.walk();
+            'walk: loop {
+                let node = cursor.node();
+                if matches!(
+                    node.kind(),
+                    "identifier"
+                        | "shorthand_field_identifier"
+                        | "shorthand_property_identifier_pattern"
+                ) {
+                    set.insert(self.txt(node));
+                }
+                if cursor.goto_first_child() {
+                    continue;
+                }
+                while !cursor.goto_next_sibling() {
+                    if !cursor.goto_parent() {
+                        break 'walk;
+                    }
+                }
+            }
+            if matches!(self.lang, L::TypeScript | L::Tsx)
+                && let Some(arr) = d
+                    .child_by_field_name("name")
+                    .filter(|n| n.kind() == "array_pattern")
+                && let Some((a, b)) = self
+                    .txt(arr)
+                    .strip_prefix('[')
+                    .and_then(|s| s.strip_suffix(']'))
+                    .and_then(|s| s.split_once(','))
+            {
+                let (a, b) = (a.trim(), b.trim());
+                if is_ident(a) && is_ident(b) && a != b {
+                    set.insert(a);
+                    set.insert(b);
+                }
+            }
+            if let Some(obj_pat) = d
+                .child_by_field_name("name")
+                .filter(|n| n.kind() == "object_pattern")
+            {
+                for (key, local) in object_bindings(obj_pat, self.source) {
+                    set.insert(key);
+                    set.insert(local);
+                }
+            }
+            if d.kind() == "typed_parameter"
+                && let Some(ch) = d.named_child(0)
+            {
+                set.insert(self.txt(ch));
+            }
+        });
+        let hit = set.contains(name);
+        self.js_block_names.borrow_mut().insert(id, set);
+        hit
+    }
+
     fn expr_receiver(&self, val: Node<'_>, bind: bool) -> Option<(&'a str, bool)> {
         let val = unwrapped(val)?;
         if let Some(ty) = self.expression_type(val) {
@@ -1206,7 +1291,8 @@ impl<'a> WalkCtx<'a> {
 
     fn destructured(&self, n: Node<'_>, r: &str, o: Option<&str>) -> Option<(String, String)> {
         ancestors(n, |cur, p| {
-            matches!(p.kind(), "statement_block" | "program").then_some(())?;
+            (matches!(p.kind(), "statement_block" | "program") && self.js_block_has(p, r))
+                .then_some(())?;
             let mut hit = None;
             scan_block_decls(p, cur.start_byte(), false, |it| {
                 if self.binds(it, r) {
@@ -1315,7 +1401,7 @@ impl<'a> WalkCtx<'a> {
             if self.lang == L::Rust && p.kind() == "function_item" {
                 return Some(None);
             }
-            if has_word(BLKS, p.kind()) {
+            if has_word(BLKS, p.kind()) && self.js_block_has(p, r) {
                 let mut hit = None;
                 scan_block_decls(p, cur.start_byte(), true, |it| {
                     if self.binds(it, r) {
@@ -1541,7 +1627,9 @@ impl<'a> WalkCtx<'a> {
             {
                 return Some(());
             }
-            if matches!(p.kind(), "module" | "block" | "statement_block" | "program") {
+            if matches!(p.kind(), "module" | "block" | "statement_block" | "program")
+                && self.js_block_has(p, name)
+            {
                 let mut shadow = false;
                 scan_block_decls(p, cur.start_byte(), true, |d| {
                     if self.binds(d, name)
@@ -2098,6 +2186,7 @@ impl WalkCtx<'_> {
         };
         ancestors(n, |cur, p| {
             let shadow = match p.kind() {
+                "block" | "statement_block" if !self.js_block_has(p, name) => false,
                 "block" | "statement_block" => {
                     let mut found = false;
                     let before = if self.lang == L::Rust {
@@ -2230,5 +2319,314 @@ impl WalkCtx<'_> {
             &format!("{qual}.{name}"),
             (Self::line(n), 0.85),
         );
+    }
+}
+
+#[cfg(test)]
+mod r30_block_tests {
+    use super::*;
+    use crate::extract::extract_file;
+    use std::fmt::Write as _;
+
+    fn pad_decls(prefix: &str, count: usize) -> String {
+        let mut out = String::new();
+        for i in 0..count {
+            let _ = writeln!(out, "    const {prefix}_{i} = {i};");
+        }
+        out
+    }
+
+    #[test]
+    fn r30_block_long_block_bound_and_unbound_refs() -> T3Result<()> {
+        let top_pad = pad_decls("top_pad", 110);
+        let fn_pad = pad_decls("fn_pad", 120);
+        let src = format!(
+            "class OuterSvc {{ ping() {{}} }}\n\
+             class WorkerSvc {{ work() {{}} }}\n\
+             const outerSvc = new OuterSvc();\n\
+             {top_pad}\
+             function run() {{\n\
+                 const svc = new WorkerSvc();\n\
+             {fn_pad}\
+                 svc.work();\n\
+                 svc.work();\n\
+                 outerSvc.ping();\n\
+                 outerSvc.ping();\n\
+                 unboundRecv.work();\n\
+                 unboundRecv.work();\n\
+                 unboundFn();\n\
+                 unboundFn();\n\
+             }}\n"
+        );
+        let ext = extract_file("", "r30_long.ts", L::TypeScript, &src)?;
+        let calls: Vec<_> = ext
+            .edges
+            .iter()
+            .filter(|e| e.edge_kind == E::Calls)
+            .collect();
+
+        let svc_calls = calls
+            .iter()
+            .filter(|e| e.dst_name == "WorkerSvc.work" && e.dst_qualifier == "WorkerSvc")
+            .count();
+        assert_eq!(svc_calls, 2);
+
+        let outer_calls = calls
+            .iter()
+            .filter(|e| e.dst_name == "OuterSvc.ping" && e.dst_qualifier == "OuterSvc")
+            .count();
+        assert_eq!(outer_calls, 2);
+
+        let unbound_member_calls = calls
+            .iter()
+            .filter(|e| {
+                e.dst_name == "work" && e.dst_qualifier.is_empty() && e.dst_scope_rel == "@method"
+            })
+            .count();
+        assert_eq!(unbound_member_calls, 2);
+
+        let unbound_free_calls = calls
+            .iter()
+            .filter(|e| e.dst_name == "unboundFn" && e.dst_qualifier.is_empty())
+            .count();
+        assert_eq!(unbound_free_calls, 2);
+
+        assert!(
+            !calls
+                .iter()
+                .any(|e| e.dst_qualifier == "unboundRecv" || e.dst_name.contains("unboundRecv"))
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn r30_block_same_name_shadowing_order() -> T3Result<()> {
+        let pad = pad_decls("pad", 40);
+        let src = format!(
+            "class OuterSvc {{ act() {{}} }}\n\
+             class InnerSvc {{ act() {{}} }}\n\
+             class FirstSvc {{ act() {{}} }}\n\
+             class SecondSvc {{ act() {{}} }}\n\
+             class ThirdSvc {{ act() {{}} }}\n\
+             function nestedOrder() {{\n\
+                 const svc = new OuterSvc();\n\
+                 {{\n\
+             {pad}\
+                     svc.act();\n\
+                     const svc = new InnerSvc();\n\
+                     svc.act();\n\
+                 }}\n\
+             }}\n\
+             function sameBlockOrder() {{\n\
+                 var cur = new FirstSvc();\n\
+             {pad}\
+                 cur.act();\n\
+                 var cur = new SecondSvc();\n\
+                 cur.act();\n\
+                 var cur = new ThirdSvc();\n\
+                 cur.act();\n\
+             }}\n"
+        );
+        let ext = extract_file("", "r30_shadow.ts", L::TypeScript, &src)?;
+        let mut act_calls: Vec<_> = ext
+            .edges
+            .iter()
+            .filter(|e| e.edge_kind == E::Calls && e.dst_name.ends_with(".act"))
+            .collect();
+        act_calls.sort_by_key(|e| e.line);
+        let quals: Vec<&str> = act_calls.iter().map(|e| e.dst_qualifier.as_str()).collect();
+        assert_eq!(
+            quals,
+            vec!["OuterSvc", "InnerSvc", "FirstSvc", "SecondSvc", "ThirdSvc"]
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn r30_block_destructured_and_require() -> T3Result<()> {
+        let pad = pad_decls("pad", 50);
+        let src = format!(
+            "const assert = require('node:assert');\n\
+             const {{ load: readCfg }} = require('./cfg');\n\
+             class Runner {{ run() {{}} }}\n\
+             function destructuredAndCjs() {{\n\
+                 const c = new Runner();\n\
+             {pad}\
+                 const {{ run }} = c;\n\
+                 run();\n\
+                 readCfg();\n\
+                 assert();\n\
+             }}\n\
+             function sameScopeReset() {{\n\
+                 const c = new Runner();\n\
+                 var {{ run }} = c;\n\
+                 run();\n\
+                 var run = customRun;\n\
+                 run();\n\
+             }}\n\
+             function innerShadowRequire() {{\n\
+             {pad}\
+                 const assert = customAssert;\n\
+                 assert();\n\
+             }}\n"
+        );
+        let ext = extract_file("", "r30_cjs.js", L::JavaScript, &src)?;
+
+        assert!(ext.edges.iter().any(|e| {
+            e.edge_kind == E::Imports && e.dst_name == "load" && e.dst_qualifier == "readCfg"
+        }));
+        assert!(ext.edges.iter().any(|e| {
+            e.edge_kind == E::Imports && e.dst_name == "*" && e.dst_qualifier == "assert"
+        }));
+
+        let calls: Vec<_> = ext
+            .edges
+            .iter()
+            .filter(|e| e.edge_kind == E::Calls)
+            .collect();
+
+        let runner_runs = calls
+            .iter()
+            .filter(|e| e.dst_name == "Runner.run" && e.dst_qualifier == "Runner")
+            .count();
+        assert_eq!(runner_runs, 2);
+
+        let plain_runs = calls
+            .iter()
+            .filter(|e| e.dst_name == "run" && e.dst_qualifier.is_empty())
+            .count();
+        assert_eq!(plain_runs, 1);
+
+        let read_cfg_calls = calls
+            .iter()
+            .filter(|e| e.dst_name == "readCfg" && e.dst_qualifier.is_empty())
+            .count();
+        assert_eq!(read_cfg_calls, 1);
+
+        // Unshadowed `require('node:assert')` call is dropped as stdlib, while locally
+        // shadowed `const assert = customAssert; assert();` is retained.
+        let assert_calls = calls
+            .iter()
+            .filter(|e| e.dst_name == "assert" && e.dst_qualifier.is_empty())
+            .count();
+        assert_eq!(assert_calls, 1);
+        Ok(())
+    }
+
+    #[test]
+    fn r30_block_non_ascii_and_negative() -> T3Result<()> {
+        let mut pad = String::new();
+        for i in 0..110 {
+            let _ = writeln!(pad, "    const naïve_{i} = {i};");
+        }
+        let src = format!(
+            "class CaféSvc {{ brew() {{}} }}\n\
+             function serve() {{\n\
+                 const café = new CaféSvc();\n\
+             {pad}\
+                 café.brew();\n\
+                 unboundΩ.brew();\n\
+                 unboundAscii.brew();\n\
+             }}\n"
+        );
+        let ext = extract_file("", "r30_utf8.ts", L::TypeScript, &src)?;
+        let calls: Vec<_> = ext
+            .edges
+            .iter()
+            .filter(|e| e.edge_kind == E::Calls)
+            .collect();
+
+        assert_eq!(
+            calls
+                .iter()
+                .filter(|e| e.dst_name == "CaféSvc.brew" && e.dst_qualifier == "CaféSvc")
+                .count(),
+            1
+        );
+        assert_eq!(
+            calls
+                .iter()
+                .filter(|e| {
+                    e.dst_name == "brew"
+                        && e.dst_qualifier.is_empty()
+                        && e.dst_scope_rel == "@method"
+                })
+                .count(),
+            2
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn r30_block_import_not_shadowed_by_unrelated() -> T3Result<()> {
+        let pad = pad_decls("unrelated", 115);
+        let src = format!(
+            "import {{ helperSvc }} from './helper';\n\
+             import {{ readFileSync }} from 'node:fs';\n\
+             class LocalHelper {{ invoke() {{}} }}\n\
+             function sink(v: unknown) {{ return v; }}\n\
+             function unshadowed() {{\n\
+             {pad}\
+                 helperSvc();\n\
+                 helperSvc.invoke();\n\
+                 sink(helperSvc);\n\
+                 readFileSync();\n\
+             }}\n\
+             function locallyBound() {{\n\
+             {pad}\
+                 const helperSvc = new LocalHelper();\n\
+                 const readFileSync = localReader;\n\
+                 helperSvc.invoke();\n\
+                 sink(helperSvc);\n\
+                 readFileSync();\n\
+             }}\n"
+        );
+        let ext = extract_file("", "r30_import.ts", L::TypeScript, &src)?;
+        let calls: Vec<_> = ext
+            .edges
+            .iter()
+            .filter(|e| e.edge_kind == E::Calls)
+            .collect();
+
+        assert_eq!(
+            calls
+                .iter()
+                .filter(|e| e.dst_name == "helperSvc" && e.dst_qualifier.is_empty())
+                .count(),
+            1
+        );
+        assert_eq!(
+            calls
+                .iter()
+                .filter(|e| e.dst_name == "helperSvc.invoke" && e.dst_qualifier == "helperSvc")
+                .count(),
+            1
+        );
+        assert_eq!(
+            calls
+                .iter()
+                .filter(|e| e.dst_name == "LocalHelper.invoke" && e.dst_qualifier == "LocalHelper")
+                .count(),
+            1
+        );
+        assert_eq!(
+            calls
+                .iter()
+                .filter(|e| e.dst_name == "readFileSync" && e.dst_qualifier.is_empty())
+                .count(),
+            1
+        );
+
+        let val_refs = ext
+            .edges
+            .iter()
+            .filter(|e| {
+                e.edge_kind == E::References
+                    && e.dst_name == "helperSvc"
+                    && e.dst_qualifier == "@value"
+            })
+            .count();
+        assert_eq!(val_refs, 1);
+        Ok(())
     }
 }

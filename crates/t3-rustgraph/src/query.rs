@@ -3,6 +3,8 @@
 
 pub(crate) mod hybrid;
 pub(crate) mod priority;
+#[cfg(test)]
+mod r30_summary_tests;
 pub(crate) mod walk;
 use crate::census::module_bucket_for_path;
 use crate::schema::sqlite_err;
@@ -1093,12 +1095,28 @@ fn cached_skeleton(conn: &Connection, wt: &str) -> T3Result<Option<ProjectSkelet
     };
     let version = crate::schema::SCHEMA_VERSION;
     // Only overlays depend on the generation recorded by the base writer.
+    // A linked summary published by an incomplete sync has no seen row: it
+    // may be reused only while the derived credential still matches the
+    // current base generation and this row's computed_at_ms exactly. A
+    // present-but-mismatched seen row, a missing/empty base, or a stale or
+    // corrupt credential keeps the live fallback (and stale stays true).
     let row = if wt.is_empty() {
         conn.query_row(SUMMARY, params![wt, version, "pagerank_version"], decode)
     } else {
         let sql = format!(
-            "{SUMMARY} AND (SELECT value FROM cg_meta WHERE key=?4)=
-                        (SELECT value FROM cg_meta WHERE key='base_sync_gen')"
+            "{SUMMARY} AND (
+                        (SELECT value FROM cg_meta WHERE key=?4)=
+                            (SELECT value FROM cg_meta WHERE key='base_sync_gen')
+                        OR (
+                            NOT EXISTS(SELECT 1 FROM cg_meta WHERE key=?4)
+                            AND EXISTS(SELECT 1 FROM cg_meta
+                                       WHERE key='base_sync_gen' AND value<>'')
+                            AND (SELECT value FROM cg_meta WHERE key=?5)=
+                                ((SELECT value FROM cg_meta
+                                  WHERE key='base_sync_gen')
+                                 || ':' || CAST(computed_at_ms AS TEXT))
+                        )
+                     )"
         );
         conn.query_row(
             &sql,
@@ -1106,7 +1124,8 @@ fn cached_skeleton(conn: &Connection, wt: &str) -> T3Result<Option<ProjectSkelet
                 wt,
                 version,
                 crate::store::scope_key("pagerank_version", wt),
-                format!("wt_base_sync_gen:{wt}")
+                format!("wt_base_sync_gen:{wt}"),
+                format!("hook_summary_gen:{wt}")
             ],
             decode,
         )
@@ -1331,6 +1350,40 @@ pub(crate) fn materialize_summary(conn: &Connection, wt: &str, now: i64) -> T3Re
           serde_json::json!(result.hub_symbols).to_string(),now
         ]
     ).map_err(sqlite_err)?;
+    if !wt.is_empty() {
+        // Same transaction as the summary publish above (the caller owns the
+        // transaction). An incomplete linked sync leaves no seen row, so
+        // bind this row to the current base generation and its
+        // computed_at_ms; hooks may then reuse it while stale stays true.
+        // A complete publish has a seen row and clears any old credential.
+        // Never write the seen row here: that would forge completeness.
+        let seen_key = format!("wt_base_sync_gen:{wt}");
+        let cred_key = format!("hook_summary_gen:{wt}");
+        let seen_present: bool = conn
+            .query_row(
+                "SELECT EXISTS(SELECT 1 FROM cg_meta WHERE key=?1)",
+                [&seen_key],
+                |r| r.get(0),
+            )
+            .map_err(sqlite_err)?;
+        let base_gen: Option<String> = conn
+            .query_row(
+                "SELECT (SELECT value FROM cg_meta WHERE key='base_sync_gen')",
+                [],
+                |r| r.get(0),
+            )
+            .map_err(sqlite_err)?;
+        if !seen_present && let Some(base_gen) = base_gen.filter(|value| !value.is_empty()) {
+            conn.execute(
+                "INSERT OR REPLACE INTO cg_meta(key,value) VALUES(?1,?2)",
+                params![cred_key, format!("{base_gen}:{now}")],
+            )
+            .map_err(sqlite_err)?;
+        } else {
+            conn.execute("DELETE FROM cg_meta WHERE key=?1", [&cred_key])
+                .map_err(sqlite_err)?;
+        }
+    }
     Ok(())
 }
 

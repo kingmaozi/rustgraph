@@ -2073,33 +2073,35 @@ fn sync_tree_scope(
         std::thread::scope(|scope| -> T3Result<()> {
             // Consume in census order even when a large file finishes last.
             // Give long parses a head start while SQLite writes earlier files.
-            let batch = if candidates.len() >= 192 { 8 } else { 1 };
             for chunk in candidates.chunks(384) {
+                // One job per file, each with its own bounded channel. The
+                // first 32 files keep census order so the writer is fed
+                // promptly: without that head start, early (typically small)
+                // files queued behind later large ones would leave the writer
+                // idle while holding the transaction. The rest run
+                // largest-first so long parses overlap the writes ahead of them.
+                let priority = chunk.len().min(32);
                 let (mut jobs, receivers): (Vec<_>, Vec<_>) = chunk
-                    .chunks(batch)
-                    .map(|files| {
+                    .iter()
+                    .map(|&file| {
                         let (send, recv) = std::sync::mpsc::sync_channel(1);
-                        ((files, send), recv)
+                        ((file, send), recv)
                     })
                     .unzip();
-                jobs.sort_by_key(|(files, _)| {
-                    std::cmp::Reverse(files.iter().map(|f| f.1.size_bytes).sum::<u64>())
-                });
+                jobs[priority..].sort_by_key(|(file, _)| std::cmp::Reverse(file.1.size_bytes));
                 let prepare = &prepare;
                 scope.spawn(move || {
                     pool.install(|| {
                         jobs.into_par_iter()
                             .with_max_len(1)
-                            .for_each(|(files, send)| {
-                                let _ = send.send(files.iter().map(prepare).collect::<Vec<_>>());
+                            .for_each(|(file, send)| {
+                                let _ = send.send(prepare(&file));
                             })
                     })
                 });
-                for (files, recv) in chunk.chunks(batch).zip(receivers) {
-                    let results = recv.recv().map_err(|e| T3Error::Other(e.to_string()))?;
-                    for (&file, result) in files.iter().zip(results) {
-                        write(file, result)?;
-                    }
+                for (file, recv) in chunk.iter().zip(receivers) {
+                    let result = recv.recv().map_err(|e| T3Error::Other(e.to_string()))?;
+                    write(*file, result)?;
                 }
             }
             Ok(())
@@ -2563,6 +2565,59 @@ impl SymbolWrites {
     }
 }
 
+/// Shared tail so the plain INSERT and the conflict-only INSERT OR REPLACE
+/// for `cg_symbols` cannot drift apart.
+macro_rules! cg_symbol_insert_sql {
+    ($verb:literal) => {
+        concat!(
+            $verb,
+            " INTO cg_symbols \
+             (id, worktree_id, rel_path, name, qualified_name, kind, signature, \
+              line_start, line_end, line_span, param_count, body_hash, visibility, is_exported) \
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14)"
+        )
+    };
+}
+const CG_SYMBOL_INSERT_SQL: &str = cg_symbol_insert_sql!("INSERT");
+const CG_SYMBOL_REPLACE_SQL: &str = cg_symbol_insert_sql!("INSERT OR REPLACE");
+
+fn is_symbol_pk_conflict(err: &rusqlite::Error) -> bool {
+    let rusqlite::Error::SqliteFailure(failure, _) = err else {
+        return false;
+    };
+    failure.extended_code == rusqlite::ffi::SQLITE_CONSTRAINT_PRIMARYKEY
+        || failure.extended_code == rusqlite::ffi::SQLITE_CONSTRAINT_UNIQUE
+}
+
+/// Plain `INSERT` fast path for `cg_symbols`: the measured cold-index cost is
+/// dominated by `INSERT OR REPLACE` conflict handling on every row. Only a
+/// primary-key/unique conflict falls back, in the same transaction with the
+/// same parameters, to the original `INSERT OR REPLACE` (preserving its
+/// cascade-delete of the old row and fresh rowid); every other error
+/// propagates unchanged. The REPLACE statement is prepared only on conflict.
+fn insert_symbol_row(
+    tx: &Connection,
+    plain: &mut rusqlite::Statement<'_>,
+    row: &[&dyn rusqlite::ToSql],
+) -> T3Result<()> {
+    match plain.execute(rusqlite::params_from_iter(row.iter().copied())) {
+        Ok(_) => Ok(()),
+        Err(err) if is_symbol_pk_conflict(&err) => {
+            let mut replace = tx
+                .prepare_cached(CG_SYMBOL_REPLACE_SQL)
+                .map_err(sqlite_err)?;
+            replace
+                .execute(rusqlite::params_from_iter(row.iter().copied()))
+                .map_err(sqlite_err)?;
+            Ok(())
+        }
+        Err(err) => Err(sqlite_err(err)),
+    }
+}
+
+#[cfg(test)]
+mod r30_tests;
+
 fn insert_file(
     tx: &Connection,
     worktree_id: &str,
@@ -2589,10 +2644,9 @@ fn insert_file(
         )
         .map_err(sqlite_err)?;
 
-    let mut insert_symbol=tx.prepare_cached("INSERT OR REPLACE INTO cg_symbols \
-                 (id, worktree_id, rel_path, name, qualified_name, kind, signature, \
-                  line_start, line_end, line_span, param_count, body_hash, visibility, is_exported) \
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14)").map_err(sqlite_err)?;
+    let mut insert_symbol = tx
+        .prepare_cached(CG_SYMBOL_INSERT_SQL)
+        .map_err(sqlite_err)?;
     let mut insert_key=tx.prepare_cached("INSERT OR REPLACE INTO cg_symbol_keys(symbol_id,worktree_id,rel_path,stable_key) VALUES (?1,?2,?3,?4)").map_err(sqlite_err)?;
     let mut insert_tokens = tx
         .prepare_cached(
@@ -2602,24 +2656,23 @@ fn insert_file(
     let mut insert_original=tx.prepare_cached("INSERT INTO cg_symbols_fts(rowid,name,qualified_name,rel_path,signature) VALUES (?1,?2,?3,?4,?5)").map_err(sqlite_err)?;
     for (i, tokens, key) in writes.rows {
         let sym = &extracted.symbols[i];
-        insert_symbol
-            .execute(params![
-                sym.id,
-                worktree_id,
-                rel_path,
-                sym.name,
-                sym.qualified_name,
-                sym.kind.as_str(),
-                sym.signature,
-                i64::from(sym.line_start),
-                i64::from(sym.line_end),
-                i64::from(sym.line_span),
-                i64::from(sym.param_count),
-                sym.body_hash,
-                sym.visibility,
-                i64::from(sym.is_exported)
-            ])
-            .map_err(sqlite_err)?;
+        let row = params![
+            sym.id,
+            worktree_id,
+            rel_path,
+            sym.name,
+            sym.qualified_name,
+            sym.kind.as_str(),
+            sym.signature,
+            i64::from(sym.line_start),
+            i64::from(sym.line_end),
+            i64::from(sym.line_span),
+            i64::from(sym.param_count),
+            sym.body_hash,
+            sym.visibility,
+            i64::from(sym.is_exported)
+        ];
+        insert_symbol_row(tx, &mut insert_symbol, row)?;
         let rowid = tx.last_insert_rowid();
         insert_tokens
             .execute(params![rowid, tokens, writes.path_tokens])

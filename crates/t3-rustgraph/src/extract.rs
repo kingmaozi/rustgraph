@@ -314,6 +314,7 @@ pub(crate) fn extract_with_facts(
         import_names: HashSet::new(),
         call_bindings: HashMap::new(),
         hoisted_vars: HashMap::new(),
+        js_block_names: std::cell::RefCell::new(HashMap::new()),
         seen_edges: HashSet::new(),
     };
     #[cfg(any(feature = "lang-systems", feature = "lang-apple", feature = "lang-jvm"))]
@@ -364,6 +365,7 @@ struct WalkCtx<'a> {
     // Transient lexical evidence, never serialized as a project qualifier.
     call_bindings: HashMap<usize, (String, bool)>,
     hoisted_vars: HashMap<usize, HashSet<String>>,
+    js_block_names: std::cell::RefCell<HashMap<usize, HashSet<&'a str>>>,
     seen_edges: HashSet<(String, &'static str, String, u32)>,
 }
 
