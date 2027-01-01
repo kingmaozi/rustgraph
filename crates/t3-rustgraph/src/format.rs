@@ -90,19 +90,49 @@ pub(crate) fn preview(line: &str) -> String {
 }
 
 pub fn format_matches_markdown(items: &[crate::context::SearchMatch], max_bytes: usize) -> String {
-    match_index(items, max_bytes, false)
+    match_index(items, max_bytes, false, &[])
+}
+
+pub fn format_matches_markdown_with_windows(
+    items: &[crate::context::SearchMatch],
+    max_bytes: usize,
+    windows: &[Option<String>],
+) -> String {
+    match_index(items, max_bytes, false, windows)
 }
 
 pub fn format_body_index_markdown(
     items: &[crate::context::SearchMatch],
     max_bytes: usize,
 ) -> String {
-    match_index(items, max_bytes, true)
+    match_index(items, max_bytes, true, &[])
 }
 
-fn match_index(items: &[crate::context::SearchMatch], max_bytes: usize, bodies: bool) -> String {
-    bounded(
-        rows(items, "No symbols found.", |m| {
+pub fn format_body_index_markdown_with_windows(
+    items: &[crate::context::SearchMatch],
+    max_bytes: usize,
+    windows: &[Option<String>],
+) -> String {
+    match_index(items, max_bytes, true, windows)
+}
+
+pub fn truncate_markdown(text: String, max_bytes: usize) -> String {
+    bounded(text, max_bytes)
+}
+
+fn match_index(
+    items: &[crate::context::SearchMatch],
+    max_bytes: usize,
+    bodies: bool,
+    windows: &[Option<String>],
+) -> String {
+    if items.is_empty() {
+        return bounded("No symbols found.".into(), max_bytes);
+    }
+    let rendered = items
+        .iter()
+        .enumerate()
+        .map(|(idx, m)| {
             let s = &m.symbol;
             let mut row = String::new();
             if s.line_start == s.line_end && m.match_line.is_none() {
@@ -134,10 +164,18 @@ fn match_index(items: &[crate::context::SearchMatch], max_bytes: usize, bodies: 
             // and at least a short preview even for unusually long paths.
             let room = (2500 / items.len()).saturating_sub(row.len() + 3).max(32);
             row.push_str(&code[..code.floor_char_boundary(room.min(code.len()))]);
-            row
-        }),
-        max_bytes,
-    )
+            let mut entry = format!("- {row}");
+            if let Some(Some(w)) = windows.get(idx)
+                && !w.is_empty()
+            {
+                entry.push('\n');
+                entry.push_str(w);
+            }
+            entry
+        })
+        .collect::<Vec<_>>()
+        .join("\n");
+    bounded(rendered, max_bytes)
 }
 pub fn format_search_markdown(items: &[SymbolHit], max_bytes: usize) -> String {
     bounded(rows(items, "No symbols found.", symbol), max_bytes)

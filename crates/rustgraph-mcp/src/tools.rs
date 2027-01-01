@@ -9,7 +9,7 @@ use std::{
 use t3_core::VerifiedProjectIdentity;
 use t3_rustgraph::{
     self as graph, RustGraph,
-    context::{self, ChangedRange, ContextView},
+    context::{self, ChangedRange, ContextView, SearchMatch},
     resident::ResidentGraphPool,
 };
 
@@ -24,9 +24,18 @@ const TOOLS: [(&str, &str, &[&str], &[&str]); 12] = [
     ),
     (
         "search",
-        "Search symbols or literals with one-line Markdown previews. Use withBody for at most two bodies (6 KiB total)",
-        &["query"],
-        &["lang", "kind", "limit", "with_body", "format"],
+        "Search symbols or literals with Markdown previews, optional contextLines windows, and batch queries. Use withBody for at most two bodies (6 KiB total)",
+        &[],
+        &[
+            "query",
+            "queries",
+            "context_lines",
+            "lang",
+            "kind",
+            "limit",
+            "with_body",
+            "format",
+        ],
     ),
     (
         "callers",
@@ -126,6 +135,8 @@ fn schema(key: &str) -> Value {
             json!({"type":"string","enum":["markdown","json"],"description":"Compact Markdown saves tokens. JSON returns structured data."})
         }
         "query" | "lang" | "symbol" | "kind" | "base_ref" => json!({"type":"string","minLength":1}),
+        "queries" => json!({"type":"array","items":{"type":"string","minLength":1},"maxItems":8}),
+        "context_lines" => json!({"type":"integer","minimum":0,"maximum":10}),
         "targets" | "files" | "symbols" | "paths" | "changed_files" => {
             json!({"oneOf":[{"type":"string","minLength":1},{"type":"array","items":{"type":"string","minLength":1}}]})
         }
@@ -157,25 +168,50 @@ fn schema(key: &str) -> Value {
     }
 }
 pub fn list() -> Value {
-    let tools = TOOLS.iter().map(|(name,desc,required,optional)|{
-        let mut props=json!({"projectRoot":{"type":"string","description":"Must resolve to the bound project root"}});
-        props["project_root"]=props["projectRoot"].clone();
-        for &key in required.iter().chain(*optional){
-            props[key]=schema(key);
-            for &alias in aliases(key){props[alias]=props[key].clone();}
-        }
-        let mut input=json!({"type":"object","properties":props,"additionalProperties":false});
-        // Current tools require at most one parameter, with interchangeable spellings.
-        if let [key]=*required && !aliases(key).is_empty(){
-            input["anyOf"]=Value::Array(std::iter::once(key).chain(aliases(key)).map(|k|json!({"required":[k]})).collect());
-        }else{input["required"]=json!(required);}
-        json!({
-            "name":format!("rustgraph_{name}"),
-            "description":format!("{desc}. Output: markdown (default) or json."),
-            "inputSchema":input
+    let tools = TOOLS
+        .iter()
+        .map(|(name, desc, required, optional)| {
+            let mut props = json!({
+                "projectRoot": {
+                    "type": "string",
+                    "description": "Must resolve to the bound project root"
+                }
+            });
+            props["project_root"] = props["projectRoot"].clone();
+            for &key in required.iter().chain(*optional) {
+                props[key] = schema(key);
+                for &alias in aliases(key) {
+                    props[alias] = props[key].clone();
+                }
+            }
+            let mut input = json!({
+                "type": "object",
+                "properties": props,
+                "additionalProperties": false
+            });
+            // Current tools require at most one parameter, with interchangeable spellings.
+            if *name == "search" {
+                input["anyOf"] = json!([{"required": ["query"]}, {"required": ["queries"]}]);
+            } else if let [key] = *required
+                && !aliases(key).is_empty()
+            {
+                input["anyOf"] = Value::Array(
+                    std::iter::once(key)
+                        .chain(aliases(key))
+                        .map(|k| json!({"required": [k]}))
+                        .collect(),
+                );
+            } else {
+                input["required"] = json!(required);
+            }
+            json!({
+                "name": format!("rustgraph_{name}"),
+                "description": format!("{desc}. Output: markdown (default) or json."),
+                "inputSchema": input
+            })
         })
-    }).collect::<Vec<_>>();
-    json!({"tools":tools})
+        .collect::<Vec<_>>();
+    json!({"tools": tools})
 }
 #[derive(Default, Deserialize)]
 #[serde(default)]
@@ -187,7 +223,11 @@ pub struct Args {
     with_body: bool,
     #[serde(skip)]
     points: Vec<usize>,
+    #[serde(skip)]
+    search_queries: Vec<String>,
     query: String,
+    queries: Vec<String>,
+    context_lines: Option<u32>,
     symbol: String,
     lang: Option<String>,
     kind: Option<String>,
@@ -239,6 +279,7 @@ fn aliases(key: &str) -> &'static [&'static str] {
         "project_root" => &["projectRoot"],
         "budget_bytes" => &["budgetBytes"],
         "with_body" => &["withBody"],
+        "context_lines" => &["contextLines"],
         "inline_snippets" => &["inlineSnippets"],
         "include_diff" => &["includeDiff"],
         "base_ref" => &["baseRef"],
@@ -481,10 +522,11 @@ fn parse_args(name: &str, mut value: Value) -> Result<Args> {
             || optional.contains(&k.as_str()))
             || v.is_null()
             || v.as_str().is_some_and(|s| s.trim().is_empty())
-            || v.as_array().is_some_and(|arr| {
-                arr.iter()
-                    .any(|s| s.as_str().is_some_and(|s| s.trim().is_empty()))
-            })
+            || (k != "queries"
+                && v.as_array().is_some_and(|arr| {
+                    arr.iter()
+                        .any(|s| s.as_str().is_some_and(|s| s.trim().is_empty()))
+                }))
         {
             return Err(format!("invalid argument {k}").into());
         }
@@ -511,6 +553,9 @@ fn parse_args(name: &str, mut value: Value) -> Result<Args> {
             .is_some_and(|s| !diff::validate_base(s))
     {
         return Err("invalid format or base_ref".into());
+    }
+    if name == "search" && a.queries.is_empty() && a.query.trim().is_empty() {
+        return Err("provide query or queries".into());
     }
     if name == "select_tests"
         && a.changed_files.is_empty()
@@ -551,6 +596,432 @@ fn render<T: Serialize + ?Sized>(
 fn size(n: Option<u32>, default: usize) -> usize {
     n.map_or(default, |n| n as usize)
 }
+const MAX_WINDOW_BODY_BYTES: usize = 599;
+const MAX_TOTAL_WINDOW_CHARGE_BYTES: usize = 2400;
+const SHARED_BODY_JSON_BUDGET: usize = 6144 - 22;
+const MIN_BODY_BUDGET_BYTES: usize = 64;
+const WINDOWED_MARKDOWN_BUDGET_BYTES: usize = graph::format::DEFAULT_TOOL_MARKDOWN_BUDGET_BYTES - 1;
+const HEADING_PREFIX: &str = "### Query: ";
+const MIN_SECTION_BODY_BYTES: usize = "No symbols found.".len();
+
+fn resolve_search_queries(
+    query: &str,
+    queries: &[String],
+) -> std::result::Result<Vec<String>, &'static str> {
+    let src: Vec<String> = if !queries.is_empty() {
+        queries.to_vec()
+    } else if !query.trim().is_empty() {
+        vec![query.to_owned()]
+    } else {
+        return Err("provide query or queries");
+    };
+    if src.len() > 8 {
+        return Err("search accepts at most 8 queries");
+    }
+    let mut out = Vec::with_capacity(src.len());
+    for q in src {
+        if q.trim().is_empty() {
+            return Err("queries must be non-empty strings");
+        }
+        if !out.contains(&q) {
+            out.push(q);
+        }
+    }
+    Ok(out)
+}
+
+fn window_plan(
+    hits: &[SearchMatch],
+    ctx: Option<u32>,
+    with_body: bool,
+) -> Option<(u32, Vec<Option<u32>>)> {
+    match ctx {
+        Some(0) => None,
+        Some(n) => Some((
+            n,
+            hits.iter()
+                .map(|h| Some(h.match_line.unwrap_or(h.symbol.line_start)))
+                .collect(),
+        )),
+        None if with_body => None,
+        None if (1..=4).contains(&hits.len()) => {
+            let centers: Vec<Option<u32>> = hits.iter().map(|h| h.match_line).collect();
+            centers.iter().any(Option::is_some).then_some((5, centers))
+        }
+        None => None,
+    }
+}
+
+type SearchWindowAllocations = Vec<Vec<Option<String>>>;
+
+fn allocate_search_windows(
+    view: ContextView<'_>,
+    per_hits: &[Vec<SearchMatch>],
+    queries: &[String],
+    ctx: Option<u32>,
+    with_body: bool,
+) -> Result<(Vec<bool>, SearchWindowAllocations)> {
+    let mut plans = Vec::with_capacity(per_hits.len());
+    let mut has_plan = Vec::with_capacity(per_hits.len());
+    let mut allocated = Vec::with_capacity(per_hits.len());
+    let mut eligible = Vec::with_capacity(per_hits.len());
+    let mut divisor = 0usize;
+    let mut max_ordinals = 0usize;
+    for hits in per_hits {
+        let plan = window_plan(hits, ctx, with_body);
+        has_plan.push(plan.is_some());
+        allocated.push(vec![None; hits.len()]);
+        let ordinals: Vec<usize> = match &plan {
+            Some((_, centers)) => centers
+                .iter()
+                .enumerate()
+                .filter_map(|(idx, c)| c.map(|_| idx))
+                .collect(),
+            None => Vec::new(),
+        };
+        if !ordinals.is_empty() {
+            divisor += 1;
+            max_ordinals = max_ordinals.max(ordinals.len());
+        }
+        eligible.push(ordinals);
+        plans.push(plan);
+    }
+    if divisor == 0 {
+        return Ok((has_plan, allocated));
+    }
+    let mut remaining = MAX_TOTAL_WINDOW_CHARGE_BYTES;
+    if divisor == 1 {
+        for qi in 0..queries.len() {
+            if !eligible[qi].is_empty()
+                && let Some((radius, centers)) = &plans[qi]
+            {
+                allocated[qi] = context::match_windows(
+                    view,
+                    &per_hits[qi],
+                    centers,
+                    *radius,
+                    &queries[qi],
+                    MAX_WINDOW_BODY_BYTES,
+                    remaining,
+                )?;
+                break;
+            }
+        }
+        return Ok((has_plan, allocated));
+    }
+    let share = MAX_TOTAL_WINDOW_CHARGE_BYTES / divisor;
+    for round in 0..max_ordinals {
+        if remaining <= 1 {
+            break;
+        }
+        let round_cap = if round == 0 {
+            MAX_WINDOW_BODY_BYTES.min(share.saturating_sub(1))
+        } else {
+            MAX_WINDOW_BODY_BYTES
+        };
+        if round_cap == 0 {
+            break;
+        }
+        for qi in 0..queries.len() {
+            if remaining <= 1 {
+                break;
+            }
+            let Some(&hit_idx) = eligible[qi].get(round) else {
+                continue;
+            };
+            let Some((radius, centers)) = &plans[qi] else {
+                continue;
+            };
+            let round_budget = if round == 0 {
+                share.min(remaining)
+            } else {
+                remaining
+            };
+            if round_budget <= 1 {
+                continue;
+            }
+            let mut single_center = vec![None; per_hits[qi].len()];
+            single_center[hit_idx] = centers[hit_idx];
+            let mut got = context::match_windows(
+                view,
+                &per_hits[qi],
+                &single_center,
+                *radius,
+                &queries[qi],
+                round_cap,
+                round_budget,
+            )?;
+            if let Some(Some(block)) = got.get_mut(hit_idx).map(Option::take) {
+                remaining = remaining.saturating_sub(block.len() + 1);
+                allocated[qi][hit_idx] = Some(block);
+            }
+        }
+    }
+    Ok((has_plan, allocated))
+}
+
+fn shared_body_buckets(
+    view: ContextView<'_>,
+    per_hits: &[Vec<SearchMatch>],
+    queries: &[String],
+) -> Result<Vec<Vec<graph::EvidenceSnippet>>> {
+    let mut buckets = vec![Vec::new(); queries.len()];
+    let mut count = 0usize;
+    let mut remaining = SHARED_BODY_JSON_BUDGET;
+    let mut seen = BTreeSet::new();
+    for ((idx, hits), query) in per_hits.iter().enumerate().zip(queries) {
+        if count >= 2 || remaining < MIN_BODY_BUDGET_BYTES {
+            break;
+        }
+        if hits.is_empty() {
+            continue;
+        }
+        for snippet in context::match_bodies(view, hits, query)? {
+            if count >= 2 {
+                break;
+            }
+            let charge = serde_json::to_string(&snippet)?.len() + 1;
+            if charge > remaining {
+                continue;
+            }
+            let key = (
+                snippet.rel_path.clone(),
+                snippet.line_start,
+                snippet.line_end,
+            );
+            if !seen.insert(key) {
+                continue;
+            }
+            remaining -= charge;
+            count += 1;
+            buckets[idx].push(snippet);
+        }
+    }
+    Ok(buckets)
+}
+
+fn sanitize_heading_char(c: char) -> char {
+    if matches!(c, '\n' | '\r') { ' ' } else { c }
+}
+
+fn format_query_heading(query: &str, section_cap: usize) -> String {
+    let single_line: String = query.chars().map(sanitize_heading_char).collect();
+    let max_heading = section_cap.saturating_sub(1 + MIN_SECTION_BODY_BYTES);
+    let max_query = max_heading.saturating_sub(HEADING_PREFIX.len());
+    let cut = single_line.floor_char_boundary(max_query.min(single_line.len()));
+    format!("{HEADING_PREFIX}{}", &single_line[..cut])
+}
+
+fn render_search_markdown_body(
+    hits: &[SearchMatch],
+    with_body: bool,
+    windowed: bool,
+    windows: &[Option<String>],
+    snippets: Vec<graph::EvidenceSnippet>,
+    slice_budget: Option<usize>,
+) -> String {
+    let default_budget = if windowed {
+        WINDOWED_MARKDOWN_BUDGET_BYTES
+    } else {
+        graph::format::DEFAULT_TOOL_MARKDOWN_BUDGET_BYTES
+    };
+    let budget = slice_budget.unwrap_or(default_budget);
+    if !with_body {
+        if windowed {
+            return graph::format::format_matches_markdown_with_windows(hits, budget, windows);
+        }
+        if slice_budget.is_none() {
+            return format::search(hits);
+        }
+        return graph::format::format_matches_markdown(hits, budget);
+    }
+    let render_list = |limit: usize| {
+        if windowed {
+            graph::format::format_body_index_markdown_with_windows(hits, limit, windows)
+        } else {
+            graph::format::format_body_index_markdown(hits, limit)
+        }
+    };
+    if slice_budget.is_none() {
+        let mut text = render_list(budget);
+        if !snippets.is_empty() {
+            text.push('\n');
+            text.push_str(&graph::format_read_evidence_markdown(
+                &graph::ReadEvidenceReport {
+                    snippets,
+                    ..Default::default()
+                },
+                0,
+            ));
+        }
+        if windowed {
+            text = graph::format::truncate_markdown(text, budget);
+        }
+        return text;
+    }
+    let block = if snippets.is_empty() {
+        String::new()
+    } else {
+        let report = graph::ReadEvidenceReport {
+            snippets,
+            ..Default::default()
+        };
+        format!("\n{}", graph::format_read_evidence_markdown(&report, 0))
+    };
+    let full_list = render_list(budget);
+    let first_row_len = full_list.find('\n').map_or(full_list.len(), |i| i + 1);
+    let min_list = budget.min(512).max(first_row_len.min(budget));
+    let reserve = block.len().min(budget.saturating_sub(min_list));
+    let list_budget = budget.saturating_sub(reserve);
+    let mut text = if list_budget == budget {
+        full_list
+    } else {
+        render_list(list_budget)
+    };
+    if reserve >= block.len() {
+        text.push_str(&block);
+    } else if reserve > 0 {
+        let cut = graph::format::truncate_markdown(block, reserve);
+        let is_heading = |line: &str| {
+            let ok = line.ends_with("[ok]");
+            let rest = line.ends_with("[truncated]") || line.ends_with("[missing]");
+            line.starts_with("### ") && (ok || rest)
+        };
+        let mut lines: Vec<&str> = cut.split('\n').collect();
+        let omission = if let Some(last) = lines.last().copied() {
+            if last.starts_with("... (+") && last.ends_with(" more omitted)") {
+                lines.pop()
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+        let mut dropped = 0usize;
+        loop {
+            if lines.last().copied().is_some_and(is_heading) {
+                lines.pop();
+                dropped += 1;
+                continue;
+            }
+            let prev = lines.len().saturating_sub(2);
+            let reason_tail = lines.last().is_some_and(|l| l.starts_with("[L"));
+            let heading_prev = lines.get(prev).copied().is_some_and(is_heading);
+            if omission.is_some() && lines.len() >= 2 && reason_tail && heading_prev {
+                lines.pop();
+                lines.pop();
+                dropped += 2;
+                continue;
+            }
+            break;
+        }
+        if dropped == 0 {
+            text.push_str(&cut);
+        } else {
+            let has_body = lines.iter().any(|l| !l.is_empty());
+            if has_body {
+                text.push_str(&lines.join("\n"));
+            }
+            let tail = omission.filter(|_| has_body || !text.ends_with(" more omitted)"));
+            if let Some(om) = tail {
+                let count = om
+                    .strip_prefix("... (+")
+                    .and_then(|s| s.strip_suffix(" more omitted)"))
+                    .and_then(|s| s.parse::<usize>().ok());
+                let updated = match count {
+                    Some(n) => {
+                        let total = n.saturating_add(dropped);
+                        format!("\n... (+{total} more omitted)")
+                    }
+                    None => format!("\n{om}"),
+                };
+                if updated.len() <= budget.saturating_sub(text.len()) {
+                    text.push_str(&updated);
+                }
+            }
+        }
+    }
+    if slice_budget.is_some() || windowed {
+        text = graph::format::truncate_markdown(text, budget);
+    }
+    text
+}
+
+fn run_search(view: ContextView<'_>, mut a: Args, limit: usize, markdown: bool) -> Result<String> {
+    let queries = std::mem::take(&mut a.search_queries);
+    let lang = a.lang.as_deref();
+    let kind = a.kind.as_deref();
+    let mut per = Vec::with_capacity(queries.len());
+    for q in &queries {
+        per.push(context::search_matches(view, q, lang, kind, limit)?);
+    }
+    if !markdown {
+        if a.with_body {
+            if queries.len() == 1 {
+                let hits = per.pop().unwrap_or_default();
+                let snippets = context::match_bodies(view, &hits, &queries[0])?;
+                return encode(json!({"hits":hits,"inlineSnippets":snippets}));
+            }
+            let buckets = shared_body_buckets(view, &per, &queries)?;
+            let hits: Vec<SearchMatch> = per.into_iter().flatten().collect();
+            let snippets: Vec<_> = buckets.into_iter().flatten().collect();
+            return encode(json!({"hits":hits,"inlineSnippets":snippets}));
+        }
+        if queries.len() == 1 {
+            let hits = per.pop().unwrap_or_default();
+            return encode(&hits);
+        }
+        let merged: Vec<SearchMatch> = per.into_iter().flatten().collect();
+        return encode(&merged);
+    }
+    let explicit_win = a.context_lines.is_some_and(|n| n > 0);
+    let (has_plan, allocated) =
+        allocate_search_windows(view, &per, &queries, a.context_lines, a.with_body)?;
+    if queries.len() == 1 {
+        let windowed = explicit_win || has_plan.first().copied().unwrap_or(false);
+        let snippets = if a.with_body {
+            context::match_bodies(view, &per[0], &queries[0])?
+        } else {
+            Vec::new()
+        };
+        let body = render_search_markdown_body(
+            &per[0],
+            a.with_body,
+            windowed,
+            &allocated[0],
+            snippets,
+            None,
+        );
+        return Ok(body);
+    }
+    let mut buckets = if a.with_body {
+        shared_body_buckets(view, &per, &queries)?
+    } else {
+        vec![Vec::new(); queries.len()]
+    };
+    let n = queries.len();
+    let usable = WINDOWED_MARKDOWN_BUDGET_BYTES;
+    let section_cap = usable.saturating_sub(n - 1) / n;
+    let mut sections = Vec::with_capacity(n);
+    for i in 0..n {
+        let heading = format_query_heading(&queries[i], section_cap);
+        let body_budget = section_cap.saturating_sub(heading.len() + 1).max(1);
+        let windowed = explicit_win || has_plan[i];
+        let snippets = std::mem::take(&mut buckets[i]);
+        let body = render_search_markdown_body(
+            &per[i],
+            a.with_body,
+            windowed,
+            &allocated[i],
+            snippets,
+            Some(body_budget),
+        );
+        sections.push(format!("{heading}\n{body}"));
+    }
+    let joined = sections.join("\n");
+    Ok(graph::format::truncate_markdown(joined, usable))
+}
+
 impl Session {
     pub fn new(root: PathBuf, data: PathBuf, readonly: bool) -> Self {
         Self {
@@ -571,6 +1042,13 @@ impl Session {
         self
     }
     pub fn call(&mut self, name: &str, mut a: Args) -> Result<String> {
+        if name == "search" {
+            a.search_queries =
+                resolve_search_queries(&a.query, &a.queries).map_err(|e| hint(name, e))?;
+            if a.context_lines.is_some_and(|n| n > 10) {
+                return Err(hint(name, "contextLines must be between 0 and 10").into());
+            }
+        }
         if self.identity.is_none() {
             self.identity = Some(VerifiedProjectIdentity::bind(&self.root)?);
         }
@@ -668,33 +1146,7 @@ impl Session {
                     },
                 )
             }
-            "search" => {
-                let lang = a.lang.as_deref();
-                let kind = a.kind.as_deref();
-                let hits = context::search_matches(view, &a.query, lang, kind, limit)?;
-                if !a.with_body {
-                    return render(markdown, format::search, &hits);
-                }
-                let snippets = context::match_bodies(view, &hits, &a.query)?;
-                if !markdown {
-                    return encode(json!({"hits":hits,"inlineSnippets":snippets}));
-                }
-                let mut text = graph::format::format_body_index_markdown(
-                    &hits,
-                    graph::format::DEFAULT_TOOL_MARKDOWN_BUDGET_BYTES,
-                );
-                if !snippets.is_empty() {
-                    text.push('\n');
-                    text.push_str(&graph::format_read_evidence_markdown(
-                        &graph::ReadEvidenceReport {
-                            snippets,
-                            ..Default::default()
-                        },
-                        0,
-                    ));
-                }
-                Ok(text)
-            }
+            "search" => run_search(view, a, limit, markdown),
             "callers" => render(
                 markdown,
                 format::callers,

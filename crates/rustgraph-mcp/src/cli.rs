@@ -8,7 +8,7 @@ const HELP: &str = "rustgraph [--readonly] [--root DIR] [--data-dir DIR] COMMAND
   mcp [--readonly]
   index | status [--format json|markdown] | hook [--prompt TEXT]
   skeleton [--max-modules N] [--max-hubs N] [--format markdown|json]
-  search QUERY [--with-body] [--lang LANG] [--kind KIND] [--limit N] [--format markdown|json]
+  search QUERY... [--context N] [--with-body] [--lang LANG] [--kind KIND] [--limit N] [--format markdown|json]
   callers SYMBOL | callees SYMBOL [--depth N] [--limit N] [--format markdown|json]
   impact SYMBOL [--depth N] [--format markdown|json]
   blast-siblings --target T... [--depth N] [--max-siblings N] [--max-tests N] [--format markdown|json]
@@ -45,6 +45,7 @@ pub fn run() -> Result<()> {
     let mut files = Vec::new();
     let mut symbols = Vec::new();
     let mut refs = Vec::new();
+    let mut search_words = Vec::new();
     let mut positional = None;
     while let Some(arg) = args.next() {
         let mut next = || {
@@ -77,8 +78,9 @@ pub fn run() -> Result<()> {
             "--changes-json" => params["changes"] = serde_json::from_str(&next()?)?,
             "--query" | "--lang" | "--kind" | "--format" => params[&arg[2..]] = next()?.into(),
             "--depth" | "--limit" | "--budget" | "--max-tests" | "--max-modules" | "--max-hubs"
-            | "--max-siblings" | "--max-bytes" | "--max-per-snippet" => {
+            | "--max-siblings" | "--max-bytes" | "--max-per-snippet" | "--context" => {
                 let key = match arg.as_str() {
+                    "--context" => "context_lines",
                     "--max-bytes" => "max_total_bytes",
                     "--max-per-snippet" => "max_bytes_per_snippet",
                     "--budget" => "budget_bytes",
@@ -93,6 +95,7 @@ pub fn run() -> Result<()> {
             _ if arg.starts_with('-') => return Err(format!("unknown option {arg}").into()),
             _ if command.is_empty() => command = arg.replace('-', "_"),
             _ if command == "read_evidence" => refs.push(arg),
+            _ if command == "search" => search_words.push(arg),
             _ if positional.is_none() => positional = Some(arg),
             _ => return Err("too many arguments".into()),
         }
@@ -105,6 +108,9 @@ pub fn run() -> Result<()> {
     }
     if !refs.is_empty() {
         params["refs"] = json!(refs);
+    }
+    if !search_words.is_empty() {
+        params["queries"] = json!(search_words);
     }
     if command == "status" && params.get("format").is_none() {
         params["format"] = "json".into();
@@ -127,7 +133,6 @@ pub fn run() -> Result<()> {
     }
     if let Some(word) = positional {
         let key = match command.as_str() {
-            "search" => "query",
             "callers" | "callees" | "impact" => "symbol",
             _ => return Err("unexpected positional argument".into()),
         };

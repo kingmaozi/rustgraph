@@ -2865,8 +2865,7 @@ pub mod arch_rules;
 mod recall;
 pub use recall::{SearchMatch, search_matches};
 mod inline;
-pub use inline::match_bodies;
-pub use inline::{expand_points, search_bodies};
+pub use inline::{expand_points, match_bodies, match_windows, search_bodies};
 #[path = "obligations.rs"]
 pub mod obligations;
 #[path = "test_select.rs"]

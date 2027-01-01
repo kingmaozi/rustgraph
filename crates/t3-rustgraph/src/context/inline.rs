@@ -357,3 +357,273 @@ fn truncate_prefixed_lines(numbered: &str, room: usize) -> &str {
     }
     truncate_utf8(numbered, room)
 }
+
+const MAX_WINDOW_SOURCE_BYTES: u64 = 512 * 1024;
+const MAX_WINDOW_BODY_BYTES: usize = 599;
+
+struct WindowLine<'a> {
+    ln: u32,
+    is_hit: bool,
+    prefix: String,
+    orig: &'a str,
+    slice: &'a str,
+    anchor: (usize, usize),
+}
+
+impl WindowLine<'_> {
+    fn rendered_len(&self) -> usize {
+        if self.slice.is_empty() {
+            self.prefix.len()
+        } else {
+            self.prefix.len() + 1 + self.slice.len()
+        }
+    }
+
+    fn render(&self) -> String {
+        if self.slice.is_empty() {
+            self.prefix.clone()
+        } else {
+            format!("{} {}", self.prefix, self.slice)
+        }
+    }
+
+    fn shrink_to(&mut self, max_bytes: usize) {
+        self.slice = if self.is_hit {
+            centered_slice(self.orig, self.anchor.0, self.anchor.1, max_bytes)
+        } else {
+            &self.orig[..self
+                .orig
+                .floor_char_boundary(max_bytes.min(self.orig.len()))]
+        };
+    }
+
+    fn can_shrink(&self, hit_min: usize) -> bool {
+        !self.slice.is_empty() && (!self.is_hit || self.rendered_len() > hit_min)
+    }
+
+    fn shrink_key(&self, center: u32) -> (usize, bool, u32) {
+        (self.rendered_len(), !self.is_hit, self.ln.abs_diff(center))
+    }
+}
+
+fn find_anchor(code: &str, query: &str, symbol_name: &str) -> (usize, usize) {
+    let q = query.trim();
+    if !q.is_empty()
+        && let Some(pos) = code.find(q)
+    {
+        return (pos, pos + q.len());
+    }
+    if !symbol_name.is_empty()
+        && let Some(pos) = code.find(symbol_name)
+    {
+        return (pos, pos + symbol_name.len());
+    }
+    let mid = code.floor_char_boundary(code.len() / 2);
+    (mid, mid)
+}
+
+fn centered_slice(code: &str, anchor_start: usize, anchor_end: usize, max_bytes: usize) -> &str {
+    if code.len() <= max_bytes {
+        return code;
+    }
+    if max_bytes == 0 {
+        return "";
+    }
+    let anchor_len = anchor_end.saturating_sub(anchor_start);
+    if max_bytes <= anchor_len {
+        let end = code.floor_char_boundary((anchor_start + max_bytes).min(code.len()));
+        return &code[anchor_start..end];
+    }
+    let extra = max_bytes - anchor_len;
+    let ideal_left = if anchor_end + (extra - extra / 2) > code.len() {
+        code.len().saturating_sub(max_bytes)
+    } else {
+        anchor_start.saturating_sub(extra / 2)
+    };
+    let left = code.ceil_char_boundary(ideal_left).min(anchor_start);
+    let right = code.floor_char_boundary((left + max_bytes).min(code.len()));
+    &code[left..right]
+}
+
+fn window_block_len(entries: &[WindowLine<'_>]) -> usize {
+    let lines: usize = entries.iter().map(WindowLine::rendered_len).sum();
+    lines + entries.len().saturating_sub(1)
+}
+
+fn window_block(
+    lines: &[String],
+    center: u32,
+    radius: u32,
+    query: &str,
+    symbol_name: &str,
+    body_cap: usize,
+) -> Option<String> {
+    let total = u32::try_from(lines.len()).ok()?;
+    if body_cap == 0 || total == 0 || center == 0 || center > total {
+        return None;
+    }
+    let start = center.saturating_sub(radius).max(1);
+    let end = center.saturating_add(radius).min(total);
+    if start > end {
+        return None;
+    }
+    let mut entries = Vec::with_capacity((end - start + 1) as usize);
+    let mut hit_min = 0usize;
+    for ln in start..=end {
+        let orig = lines.get((ln - 1) as usize).map_or("", String::as_str);
+        let is_hit = ln == center;
+        let prefix = if is_hit {
+            format!("{ln}|>")
+        } else {
+            format!("{ln}|")
+        };
+        let anchor = if is_hit {
+            find_anchor(orig, query, symbol_name)
+        } else {
+            (0, 0)
+        };
+        if is_hit {
+            let anchor_len = anchor.1.saturating_sub(anchor.0);
+            hit_min = if anchor_len == 0 {
+                prefix.len()
+            } else {
+                prefix.len() + 1 + anchor_len
+            };
+        }
+        let initial_cap = body_cap.saturating_sub(prefix.len() + 1);
+        let mut entry = WindowLine {
+            ln,
+            is_hit,
+            prefix,
+            orig,
+            slice: orig,
+            anchor,
+        };
+        entry.shrink_to(initial_cap);
+        entries.push(entry);
+    }
+    while window_block_len(&entries) > body_cap {
+        let candidate = entries
+            .iter()
+            .enumerate()
+            .filter(|(_, e)| e.can_shrink(hit_min))
+            .max_by_key(|(_, e)| e.shrink_key(center))
+            .map(|(idx, _)| idx);
+        if let Some(idx) = candidate {
+            let next_cap = entries[idx].slice.len() - 1;
+            entries[idx].shrink_to(next_cap);
+        } else if entries.len() > 1 {
+            if let Some(idx) = entries
+                .iter()
+                .enumerate()
+                .filter(|(_, e)| !e.is_hit)
+                .max_by_key(|(_, e)| e.ln.abs_diff(center))
+                .map(|(idx, _)| idx)
+            {
+                entries.remove(idx);
+            } else {
+                break;
+            }
+        } else if let Some(only) = entries.first_mut()
+            && !only.slice.is_empty()
+        {
+            let cap = body_cap.saturating_sub(only.prefix.len() + 1);
+            let next = if cap < only.slice.len() {
+                cap
+            } else {
+                only.slice.len() - 1
+            };
+            only.shrink_to(next);
+        } else {
+            break;
+        }
+    }
+    if window_block_len(&entries) > body_cap {
+        return None;
+    }
+    Some(
+        entries
+            .iter()
+            .map(WindowLine::render)
+            .collect::<Vec<_>>()
+            .join("\n"),
+    )
+}
+
+pub fn match_windows(
+    view: ContextView<'_>,
+    hits: &[SearchMatch],
+    centers: &[Option<u32>],
+    radius: u32,
+    query: &str,
+    body_cap: usize,
+    charge_budget: usize,
+) -> T3Result<Vec<Option<String>>> {
+    let body_cap = body_cap.min(MAX_WINDOW_BODY_BYTES);
+    if hits.is_empty()
+        || body_cap == 0
+        || charge_budget <= 1
+        || !centers.iter().any(Option::is_some)
+    {
+        return Ok(vec![None; hits.len()]);
+    }
+    let root = match view {
+        ContextView::Store(g) => &g.project_root,
+        ContextView::Resident(g) => &g.project_root,
+    };
+    let Ok(guard) = t3_core::SafePathGuard::open_existing_dir_no_follow(root) else {
+        return Ok(vec![None; hits.len()]);
+    };
+    with_adapter(view, |a| {
+        let mut cache: HashMap<String, Option<Vec<String>>> = HashMap::new();
+        let mut out = Vec::with_capacity(hits.len());
+        let mut remaining = charge_budget;
+        for (i, hit) in hits.iter().enumerate() {
+            let Some(center) = centers.get(i).copied().flatten() else {
+                out.push(None);
+                continue;
+            };
+            if remaining <= 1 {
+                out.push(None);
+                continue;
+            }
+            let Ok(rel) = checked_rel_path(&hit.symbol.rel_path) else {
+                out.push(None);
+                continue;
+            };
+            let lines = cache
+                .entry(rel)
+                .or_insert_with_key(|path| {
+                    a.file_sha(path).ok().flatten().and_then(|expected| {
+                        let bytes = guard
+                            .read_regular_limited(Path::new(path), MAX_WINDOW_SOURCE_BYTES)
+                            .ok()?;
+                        if bytes.contains(&0) || sha256_hex(&bytes) != expected {
+                            return None;
+                        }
+                        let text = String::from_utf8(bytes).ok()?;
+                        Some(text.lines().map(str::to_owned).collect::<Vec<_>>())
+                    })
+                })
+                .as_ref();
+            let Some(lines) = lines else {
+                out.push(None);
+                continue;
+            };
+            let cap = body_cap.min(remaining - 1);
+            let name = &hit.symbol.name;
+            let Some(block) = window_block(lines, center, radius, query, name, cap) else {
+                out.push(None);
+                continue;
+            };
+            let charge = block.len() + 1;
+            if charge > remaining {
+                out.push(None);
+            } else {
+                remaining -= charge;
+                out.push(Some(block));
+            }
+        }
+        Ok(out)
+    })
+}
