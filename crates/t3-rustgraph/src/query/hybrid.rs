@@ -35,6 +35,15 @@ pub(crate) fn doc(lines: &[&str], line: u32) -> String {
 pub(crate) struct Terms(Vec<String>, bool);
 impl Terms {
     pub(crate) fn new(q: &str, exact: bool, empty: bool) -> Option<Self> {
+        // A single ASCII identifier (no whitespace, no path separator)
+        // resolves via the exact/prefix/FTS/token paths only. Running
+        // the Terms scan for it would scan every symbol and doc on a
+        // miss, so composite/infix/cross-field recall through Terms is
+        // traded away here; non-ASCII, whitespace and path queries keep
+        // the scan below.
+        if q.is_ascii() && !q.contains(char::is_whitespace) && !q.contains(['/', '\\']) {
+            return None;
+        }
         if exact
             || (q.bytes().any(|b| b.is_ascii_digit()) && !q.contains(char::is_whitespace))
             || q.contains('.') && !q.contains(['/', ' ', '\\'])

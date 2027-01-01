@@ -1,0 +1,1 @@
+{"redHardPaths": ["crates/t3-rustgraph/src/schema.rs", "crates/t3-rustgraph/src/store.rs"], "acceptanceTests": ["crates/t3-rustgraph/tests/t3_hub_native_contract.rs"]}

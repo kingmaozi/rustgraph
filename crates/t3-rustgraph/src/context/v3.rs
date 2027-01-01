@@ -163,6 +163,111 @@ fn test_intent(r: &ContextRequestV3) -> bool {
         .chain(&r.files)
         .any(|q| crate::query::priority::wants_tests(q))
 }
+fn is_exact_ident_token(tok: &str) -> bool {
+    let has_marker =
+        tok.contains('_') || tok.contains("::") || tok.bytes().any(|b| b.is_ascii_uppercase());
+    has_marker
+        && tok.bytes().any(|b| b.is_ascii_alphabetic())
+        && tok.split("::").all(|seg| {
+            !seg.is_empty()
+                && seg.split('.').all(|part| {
+                    !part.is_empty() && part.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_')
+                })
+        })
+}
+/// Bound for splitting a query into per-identifier buckets, matching the
+/// MAX_TOKENS cap of `extract_prompt_code_tokens`. Longer queries keep the
+/// historical whole-query recall path instead of unbounded per-term work.
+const MAX_PURE_EXACT_TOKENS: usize = 8;
+/// A candidate is a true exact hit for `term` only when the term is its
+/// name, qualified name, or id. Partial/search matches never qualify, so
+/// they cannot be marked exact downstream.
+fn is_true_exact(s: &SymbolHit, term: &str) -> bool {
+    s.name == term || s.qualified_name == term || s.id == term
+}
+/// Candidates for one term in source order, each flagged true-exact or not:
+/// `resolve` first, and `search` only when resolution finds nothing (the
+/// rule both seed paths shared). Language filtering happens here once;
+/// an unmatched term is reported exactly as before (pre-filter emptiness).
+fn term_candidates(
+    a: &dyn ContextAdapter,
+    r: &ContextRequestV3,
+    term: &str,
+    unknowns: &mut Vec<String>,
+) -> T3Result<Vec<(SymbolHit, bool)>> {
+    let mut found = a.resolve(term)?;
+    if found.is_empty() {
+        found = a.search(term, r.lang.as_deref(), None, 64)?;
+    }
+    if found.is_empty() {
+        unknowns.push(format!("unmatched_term:{term}"));
+    }
+    found.retain(|s| {
+        r.lang
+            .as_deref()
+            .is_none_or(|l| same_lang_family(&s.lang, l))
+    });
+    Ok(found
+        .into_iter()
+        .map(|s| {
+            let exact = is_true_exact(&s, term);
+            (s, exact)
+        })
+        .collect())
+}
+/// Deal one unadded hit per bucket per round, so the first round covers
+/// every identifier before any identifier contributes a second hit.
+fn add_round_robin(
+    buckets: &[Vec<SymbolHit>],
+    add: &mut impl FnMut(&SymbolHit) -> bool,
+    rounds: &mut HashMap<String, usize>,
+    record_rounds: bool,
+) {
+    let mut cursors = vec![0usize; buckets.len()];
+    let mut round = 0usize;
+    loop {
+        let mut progressed = false;
+        for (bucket, cursor) in buckets.iter().zip(&mut cursors) {
+            while *cursor < bucket.len() {
+                let s = &bucket[*cursor];
+                *cursor += 1;
+                if add(s) {
+                    if record_rounds {
+                        rounds.insert(s.id.clone(), round);
+                    }
+                    progressed = true;
+                    break;
+                }
+            }
+        }
+        if !progressed {
+            return;
+        }
+        round += 1;
+    }
+}
+/// Append whole-query recall hits. True-exact seeds keep their definition
+/// line instead of a recall match line; callers without exact marks pass
+/// an empty round map and get the historical behavior.
+fn add_recall_hits(
+    view: ContextView<'_>,
+    a: &dyn ContextAdapter,
+    r: &ContextRequestV3,
+    query: &str,
+    lines: &mut HashMap<String, u32>,
+    exact_rounds: &HashMap<String, usize>,
+    add: &mut impl FnMut(&SymbolHit) -> bool,
+) -> T3Result<()> {
+    for hit in recall::search(view, a, query, r.lang.as_deref(), None, 50)? {
+        if !exact_rounds.contains_key(&hit.symbol.id)
+            && let Some(line) = hit.match_line
+        {
+            lines.insert(hit.symbol.id.clone(), line);
+        }
+        add(&hit.symbol);
+    }
+    Ok(())
+}
 fn seeds(
     view: ContextView<'_>,
     lines: &mut HashMap<String, u32>,
@@ -173,42 +278,87 @@ fn seeds(
 ) -> T3Result<Vec<SymbolHit>> {
     let mut selected = Vec::new();
     let mut seen = HashSet::new();
-    let mut add = |s: &SymbolHit| {
+    let mut add = |s: &SymbolHit| -> bool {
         if r.lang
             .as_deref()
             .is_none_or(|l| same_lang_family(&s.lang, l))
             && seen.insert(s.id.clone())
         {
             selected.push(s.clone());
+            true
+        } else {
+            false
         }
     };
     let query = r.query.as_deref().unwrap_or_default().trim();
-    if !query.is_empty() {
-        for hit in recall::search(view, a, query, r.lang.as_deref(), None, 50)? {
-            if let Some(line) = hit.match_line {
-                lines.insert(hit.symbol.id.clone(), line);
+    let prefer_prod = !test_intent(r);
+    let query_tokens: Vec<&str> = query
+        .split_whitespace()
+        .take(MAX_PURE_EXACT_TOKENS + 1)
+        .collect();
+    let pure_exact = (2..=MAX_PURE_EXACT_TOKENS).contains(&query_tokens.len())
+        && query_tokens.iter().copied().all(is_exact_ident_token);
+    let mut exact_rounds: HashMap<String, usize> = HashMap::new();
+    if pure_exact {
+        let mut terms = Vec::new();
+        let mut seen_terms = HashSet::new();
+        for t in r
+            .symbols
+            .iter()
+            .map(|s| s.trim())
+            .filter(|s| !s.is_empty())
+            .chain(query_tokens.iter().copied())
+        {
+            if seen_terms.insert(t) {
+                terms.push(t);
             }
-            add(&hit.symbol);
         }
-    }
-    for t in r
-        .symbols
-        .iter()
-        .chain(extract_prompt_code_tokens(r.query.as_deref().unwrap_or_default()).iter())
-    {
-        let t = t.trim();
-        if t.is_empty() {
-            continue;
+        // Partition each term's candidates into true-exact and fallback
+        // hits; only the exact partition may be marked exact.
+        let mut exact_buckets = Vec::with_capacity(terms.len());
+        let mut fallback_buckets = Vec::with_capacity(terms.len());
+        for t in terms {
+            let (mut exact, mut fallback) = (Vec::new(), Vec::new());
+            for (s, is_exact) in term_candidates(a, r, t, unknowns)? {
+                if is_exact {
+                    exact.push(s);
+                } else {
+                    fallback.push(s);
+                }
+            }
+            if prefer_prod {
+                exact.sort_by_cached_key(review_brief::is_test_symbol);
+                fallback.sort_by_cached_key(review_brief::is_test_symbol);
+            }
+            exact_buckets.push(exact);
+            fallback_buckets.push(fallback);
         }
-        let mut found = a.resolve(t)?;
-        if found.is_empty() {
-            found = a.search(t, r.lang.as_deref(), None, 64)?;
+        let all_exact = !exact_buckets.is_empty() && exact_buckets.iter().all(|b| !b.is_empty());
+        add_round_robin(&exact_buckets, &mut add, &mut exact_rounds, true);
+        if !all_exact {
+            // Search fallback and whole-query recall only add unmarked
+            // hits after every true-exact hit, never ahead of them.
+            add_round_robin(&fallback_buckets, &mut add, &mut exact_rounds, false);
+            add_recall_hits(view, a, r, query, lines, &exact_rounds, &mut add)?;
         }
-        if found.is_empty() {
-            unknowns.push(format!("unmatched_term:{t}"));
+        // All-exact: no whole-query recall and no partial-token noise is
+        // appended behind the true hits.
+    } else {
+        if !query.is_empty() {
+            add_recall_hits(view, a, r, query, lines, &exact_rounds, &mut add)?;
         }
-        for s in &found {
-            add(s);
+        for t in r
+            .symbols
+            .iter()
+            .chain(extract_prompt_code_tokens(r.query.as_deref().unwrap_or_default()).iter())
+        {
+            let t = t.trim();
+            if t.is_empty() {
+                continue;
+            }
+            for (s, _exact) in term_candidates(a, r, t, unknowns)? {
+                add(&s);
+            }
         }
     }
     for p in &r.files {
@@ -233,9 +383,16 @@ fn seeds(
             }
         }
     }
-    let prefer_prod = !test_intent(r);
     if prefer_prod {
-        selected.sort_by_cached_key(review_brief::is_test_symbol);
+        // Strict exactness outranks production preference: a true-exact
+        // hit in a test file still precedes partial production hits.
+        // Within the same exactness tier, production hits come first.
+        selected.sort_by_cached_key(|s: &SymbolHit| {
+            (
+                !exact_rounds.contains_key(&s.id),
+                review_brief::is_test_symbol(s),
+            )
+        });
     }
     // Preserve file coverage before the anchor cap, including prefix searches
     // where the strongest twelve declarations all live in the same file.
@@ -243,8 +400,12 @@ fn seeds(
         let mut visits = HashMap::new();
         let mut ranked = Vec::with_capacity(selected.len());
         for s in selected {
+            let round = exact_rounds.get(&s.id).copied().unwrap_or(usize::MAX);
             let n = visits.entry(s.rel_path.clone()).or_insert(0);
-            ranked.push(((prefer_prod && review_brief::is_test_symbol(&s), *n), s));
+            ranked.push((
+                (round, prefer_prod && review_brief::is_test_symbol(&s), *n),
+                s,
+            ));
             *n += 1;
         }
         ranked.sort_by_key(|r| r.0);
@@ -568,10 +729,13 @@ fn pack_with_limit(
             // Classify each signature once, not on every sort comparison.
             p.tiered_items.sort_by_cached_key(item_is_test);
         }
+        let preserve_evidence_refs = req.query.as_deref().is_some_and(|q| !q.trim().is_empty())
+            || req.symbols.iter().any(|s| !s.trim().is_empty());
         let budget = req.budget_bytes.clamp(600, 32000);
         fit(
             &mut p,
             inline::metadata_budget(budget, req.inline_snippets, 35),
+            preserve_evidence_refs,
         )?;
         if req.inline_snippets {
             // Reclaim only redundant navigation metadata and indirect
@@ -691,12 +855,25 @@ fn pack_with_limit(
             if budget.saturating_sub(candidate.estimated_bytes) < 512
                 && let Some(first) = refs.first()
             {
-                candidate.evidence_refs.retain(|r| {
-                    !r.obligation_ids.is_empty()
-                        || r.rel_path != first.rel_path
-                        || r.line_start != first.line_start
-                });
-                size(&mut candidate)?;
+                // Dropping the ref duplicated by the first inline body
+                // must not strand a preserved pack below four refs.
+                let removable = candidate
+                    .evidence_refs
+                    .iter()
+                    .filter(|r| {
+                        r.obligation_ids.is_empty()
+                            && r.rel_path == first.rel_path
+                            && r.line_start == first.line_start
+                    })
+                    .count();
+                if !preserve_evidence_refs || candidate.evidence_refs.len() - removable >= 4 {
+                    candidate.evidence_refs.retain(|r| {
+                        !r.obligation_ids.is_empty()
+                            || r.rel_path != first.rel_path
+                            || r.line_start != first.line_start
+                    });
+                    size(&mut candidate)?;
+                }
             }
             candidate.inline_snippets = inline::read(
                 view,
@@ -878,7 +1055,7 @@ fn size(p: &mut ContextPackV3) -> T3Result<usize> {
     p.estimated_bytes = fixed_size(json_len(p)? - digits(p.estimated_bytes));
     Ok(p.estimated_bytes)
 }
-fn fit(p: &mut ContextPackV3, budget: usize) -> T3Result<()> {
+fn fit(p: &mut ContextPackV3, budget: usize, preserve_evidence_refs: bool) -> T3Result<()> {
     p.unresolved_obligations
         .sort_by_key(|o| match o.priority.as_str() {
             "P0" | "critical" => 0,
@@ -970,16 +1147,23 @@ fn fit(p: &mut ContextPackV3, budget: usize) -> T3Result<()> {
     trim!(p.affected_files, 0);
     trim!(p.tiered_items, k1 + 2);
     trim!(p.contract_peers, 0);
-    if !p.unresolved_obligations.is_empty() || !p.unknowns.is_empty() {
+    if preserve_evidence_refs || !p.unresolved_obligations.is_empty() || !p.unknowns.is_empty() {
         trim!(p.test_plan.selected_tests, 0);
         trim!(p.test_plan.covered_obligation_ids, 0);
         trim!(p.test_plan.uncovered_obligation_ids, 0);
         trim!(p.test_plan.modules, 0);
     }
+    if preserve_evidence_refs {
+        trim!(p.tiered_items, k1);
+        trim!(p.tiered_items, 0);
+        trim!(p.anchors, 4);
+    }
     trim!(p.evidence_refs, 2);
     trim!(p.unresolved_obligations, 3);
     trim!(p.tiered_items, k1);
-    trim!(p.evidence_refs, 0);
+    if !preserve_evidence_refs {
+        trim!(p.evidence_refs, 0);
+    }
     trim!(p.test_plan.selected_tests, 0);
     trim!(p.test_plan.covered_obligation_ids, 0);
     trim!(p.test_plan.uncovered_obligation_ids, 0);
@@ -992,6 +1176,12 @@ fn fit(p: &mut ContextPackV3, budget: usize) -> T3Result<()> {
     trim!(p.unknowns, 0);
     trim!(p.anchors, 1);
     trim!(p.unresolved_obligations, 1);
+    if preserve_evidence_refs {
+        // Shed refs before the last anchor or a critical/P0 obligation:
+        // excess anchors are already gone, so at critical budgets the
+        // diagnostic core outlives the refs that described it.
+        trim!(p.evidence_refs, 0);
+    }
     trim!(p.anchors, 0);
     trim!(p.unresolved_obligations, 0);
     p.test_plan.escalation_reason = p
@@ -1389,7 +1579,83 @@ fn r22_fit_urgent() -> T3Result<()> {
     let budget = size(&mut p)?;
     p.unresolved_obligations.insert(0, ob("medium"));
     p.test_plan.modules.push("x".repeat(budget));
-    fit(&mut p, budget)?;
+    fit(&mut p, budget, false)?;
     assert_eq!(p.unresolved_obligations, [ob("critical")]);
+    Ok(())
+}
+#[test]
+fn preserve_fit_keeps_critical_core_at_critical_budget() -> T3Result<()> {
+    let ob = |id: &str, priority: &str| ChangeObligation {
+        id: id.into(),
+        kind: ObligationKind::CallerUpdate,
+        priority: priority.into(),
+        source_path: "source/module_for_obligation.rs".into(),
+        source_symbol: "source_symbol_for_obligation".into(),
+        target_path: "target/module_for_obligation.rs".into(),
+        target_symbol: None,
+        line: 7,
+        reason: "check the critical caller update".into(),
+        satisfied: false,
+        contract_key: None,
+    };
+    let anchor = |i: usize| AnchorFact {
+        match_line: None,
+        id: format!("anchor-symbol-identifier-{i:02}-with-extra-padding"),
+        rel_path: format!("src/module_path_for_anchor_{i:02}.rs"),
+        qualified_name: format!("anchor_qualified_name_{i:02}_with_padding"),
+        kind: "function".into(),
+        line_start: 10,
+        line_end: 20,
+        caller_count: 0,
+        callee_count: 0,
+        score: 1.0,
+    };
+    let evref = |i: usize| EvidenceRef {
+        id: format!("evidence-ref-identifier-{i:02}-with-padding"),
+        rel_path: format!("src/module_path_for_evidence_{i:02}.rs"),
+        file_sha: "a".repeat(64),
+        line_start: 10,
+        line_end: 20,
+        reason: "anchor".into(),
+        obligation_ids: vec![],
+        stamp: format!("stamp-{i:02}-with-padding"),
+    };
+    let critical = ob("critical-obligation-id", "critical");
+    let mut p = ContextPackV3 {
+        inline_snippets: vec![],
+        cochange_related: vec![],
+        freshness: String::new(),
+        coverage: "partial".into(),
+        anchors: vec![anchor(0)],
+        tiered_items: vec![],
+        evidence_refs: vec![],
+        unresolved_obligations: vec![critical.clone()],
+        contract_peers: vec![],
+        test_plan: ObligationTestPlan::default(),
+        affected_files: vec![],
+        estimated_bytes: 0,
+        truncated: true,
+        unknowns: vec![],
+    };
+    let budget = size(&mut p)?;
+    // Excess anchors, a non-critical obligation, and four refs must be
+    // shed before the last anchor or the critical obligation.
+    p.anchors.extend((1..6).map(anchor));
+    p.unresolved_obligations
+        .push(ob("medium-obligation-id", "medium"));
+    p.evidence_refs.extend((0..4).map(evref));
+    fit(&mut p, budget, true)?;
+    assert_eq!(
+        p.anchors.len(),
+        1,
+        "last anchor must survive at critical budget: {:?}",
+        p.anchors
+    );
+    assert_eq!(p.unresolved_obligations, [critical]);
+    assert!(
+        p.estimated_bytes <= budget,
+        "over critical budget: {} > {budget}",
+        p.estimated_bytes
+    );
     Ok(())
 }

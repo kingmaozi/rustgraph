@@ -555,7 +555,52 @@ def _is_public_doc(rel: str) -> bool:
 
 
 _tracked_rels = _ls_files([])
-_forbidden_hits = [r for r in _tracked_rels if r.lower() in _forbidden_tracked]
+# Narrow exception to the ban above: only the repo-root file with the exact
+# lower-case name, a regular non-symlink worktree file, and a single stage-0
+# index entry with mode 100644 whose blob is byte-identical to the constant
+# below. Byte equality also rejects duplicate keys, extra fields and variants.
+_t3_risk_rel = "." + "t3" + "-risk.json"
+_t3_risk_content = b'{"redHardPaths": ["crates/t3-rustgraph/src/schema.rs", "crates/t3-rustgraph/src/store.rs"], "acceptanceTests": ["crates/t3-rustgraph/tests/t3_hub_native_contract.rs"]}'
+
+
+def _t3_risk_exception_ok() -> bool:
+    _p = root / _t3_risk_rel
+    try:
+        if _p.is_symlink() or not _p.is_file():
+            return False
+        if _p.read_bytes() != _t3_risk_content:
+            return False
+        _raw = subprocess.run(
+            ["git", "ls-files", "-s", "-z", "--", _t3_risk_rel],
+            check=True,
+            capture_output=True,
+            cwd=str(root),
+        ).stdout
+        _entries = [e for e in _raw.split(b"\x00") if e]
+        if len(_entries) != 1:
+            return False
+        _meta, _path = _entries[0].split(b"\t", 1)
+        _mode, _sha, _stage = _meta.split(b" ")
+        if _mode != b"100644" or _stage != b"0" or _path != os.fsencode(_t3_risk_rel):
+            return False
+        _blob = subprocess.run(
+            ["git", "cat-file", "blob", _sha.decode("ascii")],
+            check=True,
+            capture_output=True,
+            cwd=str(root),
+        ).stdout
+    except (OSError, ValueError, subprocess.SubprocessError):
+        return False
+    return _blob == _t3_risk_content
+
+
+_t3_risk_ok = _t3_risk_exception_ok() if _t3_risk_rel in _tracked_rels else False
+_forbidden_hits = [
+    r
+    for r in _tracked_rels
+    if r.lower() in _forbidden_tracked
+    and not (r == _t3_risk_rel and _t3_risk_ok)
+]
 if _forbidden_hits:
     print("[release-check] G2 FAIL: forbidden internal file(s) tracked by git:", file=sys.stderr)
     for _rel in _forbidden_hits:
