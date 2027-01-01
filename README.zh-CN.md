@@ -6,7 +6,7 @@
 
 [![CI](https://github.com/kingmaozi/rustgraph/actions/workflows/ci.yml/badge.svg)](https://github.com/kingmaozi/rustgraph/actions/workflows/ci.yml)
 [![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
-[![Release](https://img.shields.io/badge/Release-v0.8.0-brightgreen.svg)](https://github.com/kingmaozi/rustgraph/releases/tag/v0.8.0)
+[![Release](https://img.shields.io/badge/Release-v0.8.1-brightgreen.svg)](https://github.com/kingmaozi/rustgraph/releases/tag/v0.8.1)
 ![Rust: 100% Safe](https://img.shields.io/badge/Rust-100%25%20Safe-orange.svg)
 ![15 Languages](https://img.shields.io/badge/Languages-15-informational.svg)
 ![Zero Network](https://img.shields.io/badge/Network-Zero%20%2F%20Local--Only-success.svg)
@@ -16,6 +16,8 @@
 单二进制、100% 纯安全 Rust 代码图谱引擎与 MCP Server：符号搜索、调用追踪、影响面分析、精准测试选择与有界 Agent 上下文包，零网络、零遥测，严格的 Git worktree 叠加隔离。
 
 ## 核心亮点
+
+- **v0.8.1：紧预算证据链恢复、单个 ASCII 未命中跳过全扫**：多标识符精确锚点按标识符顺序轮流选入，`fit()` 在紧凑预算下保留证据引用，使 `context_pack_v3 -> read_evidence` 链路在 `8,000 B` 下恢复。单个 ASCII 标识符经精确 SQL、FTS5 与拆词 FTS5 解析后跳过全扫，仅靠中缀、纯注释或跨字段子串命中的结果可能丢失（非 ASCII、多词与路径查询保留混合召回）。实测权衡见下文第 5 节。
 
 - **v0.8.0（R21–R29）：冷建库提速、二进制 CSR 快照缓存、字面量/正文证据与批量搜索**：79 文件 Rust 仓冷 `index` P50 `-43.8%`（`602.38 -> 338.24 ms`），455 文件多语言仓 `-41.3%`（`3036.1 -> 1783.0 ms`）；645 文件 Rust+TS 链接工作树如实在表内披露为 P50 `+3.3%` 耗时 / P95 `-14.8%` 耗时，不作严格单项归因。一次批量搜索（最多 8 词、共享一个快照）替代四次进程启动：大仓四词 P50 `1690.7 -> 307.77 ms`（`5.49×`，均值 `1671.90 -> 306.48 ms`）。`context-pack`/`review-brief` 默认内联至多四段正文（`--no-snippets` / `"inline_snippets": false` 关闭；`review-brief` 默认预算 `12 KiB`，`--budget 4096` 恢复 `<= 4 KB`），`read-evidence` 默认每段 `16 KiB`、总计 `32 KiB`，`search --context 0..10` 增加 ±N 行窗口（低扇出自动 ±5 行，`--context 0` 关闭），Markdown 证据逐行带 `{n}|` 编号。常驻快照新增一次性、代际绑定的二进制 CSR 侧文件（`graph.csr.bin`，纯安全检查解码；SQLite 仍是权威源，任何不一致都回退 SQLite——仅快照内字符串池/`u32` 记录查找是零拷贝，不包括文件解码本身）。`RUSTGRAPH_RESIDENT_BUDGET_MB` 调节托管常驻池（默认 `64 MiB`，钳制 `16..=512 MiB`；是托管字节，不是进程 RSS 硬限）。
 
@@ -86,7 +88,7 @@ RustGraph 从**工程根因**出发，全程在本地解决上下文膨胀与高
 | 项目阶段 | 核心原语 | 真实工作流与仓内受控夹具实测 |
 |---|---|---|
 | **① 扫仓理解（Explore）** | `skeleton` + `context_pack` | 553 文件仓定位核心逻辑由 **`2,051K → 6.0K` 字符**（**`-99.71%`**，相对 Agent 盲读 42 个完整源文件而非人工 `ripgrep`，单次省 `~51.1万–58.4万` tokens）；架构摸底降 **`-96.80%`**；6 语 35 题金标准 F1 达 **`0.9548`**（`--lang`，召回 **`97.94%`**，原版 **`0.8837`**）；打包/压缩产物噪音 **`100%`** 清除。 |
-| **② 精准提取（Extract）** | `context_pack_v3` + `read_evidence` | `context_pack_v3` 相对 v2 / JSON 再降 **`-78.2%` ~ `-83.1%`**；v0.6.0（R19 `345a38f`）将全部 12 个 MCP 工具切换为默认紧凑 Markdown（双仓直接 Release A/B 全 11 查询工具合计再省 **`-55.07%`**，语义留存 **`99.86%`**；`read_evidence` 较 JSON 省 `-82.0%` / `5.6×`，支持免 `fileSha` 的 `"path:start-end"` 实时速读，`read_evidence_fair` 多文件公平切片覆盖提升 **`9×`**）；单次 Diff 感知 `context_pack(include_diff=true)` 对比 3 工具组合再省 **`-63.7%`** 字节 / **`-52.4%`** P50 延迟。 v0.8.0：批量 `search`（最多 8 词、单快照）、`read_evidence` 默认 `16 KiB`/`32 KiB`、逐行 `{n}\|` 编号证据。 |
+| **② 精准提取（Extract）** | `context_pack_v3` + `read_evidence` | `context_pack_v3` 相对 v2 / JSON 再降 **`-78.2%` ~ `-83.1%`**；v0.6.0（R19 `345a38f`）将全部 12 个 MCP 工具切换为默认紧凑 Markdown（双仓直接 Release A/B 全 11 查询工具合计再省 **`-55.07%`**，语义留存 **`99.86%`**；`read_evidence` 较 JSON 省 `-82.0%` / `5.6×`，支持免 `fileSha` 的 `"path:start-end"` 实时速读，`read_evidence_fair` 多文件公平切片覆盖提升 **`9×`**）；单次 Diff 感知 `context_pack(include_diff=true)` 对比 3 工具组合再省 **`-63.7%`** 字节 / **`-52.4%`** P50 延迟。 v0.8.0：批量 `search`（最多 8 词、单快照）、`read_evidence` 默认 `16 KiB`/`32 KiB`、逐行 `{n}\|` 编号证据。 v0.8.1：紧预算精确锚点/引用恢复（`0/40 -> 40/40` 有效轮、`160/160` 回读）；单个 ASCII 未命中经精确 SQL/FTS5/拆词 FTS5 跳过全扫（仅靠中缀/注释/跨字段命中的结果可能丢失）。 |
 | **③ 写码防漏（Code）** | `blast_siblings` + 跨文件调用与重命名图谱 | 改前影响面与同构兄弟排查省 **`-98.36%`** 字符（相对盲读 15 个整文件）；真实自仓 `calls` 静态解析率为 **`55.18%`**（74 索引文件，v0.4.0 R17 `5d72341` direct Release A/B `54.94% -> 55.18%`，`4,716 / 8,547`，外部 crate/动态派发/宏刻意不猜）。在仓内公开受控夹具上：Wave 2 四语言 44 例跨文件调用召回 **`54.5% → 100.0%`**（误报 **`6 → 0`**，[r7_hook_and_resolver_wave2.rs](crates/t3-rustgraph/tests/r7_hook_and_resolver_wave2.rs)）、`git mv` 多行模块重命名全文件召回 **`0% → 100%`**（[r11_diff_context_and_api_guard.rs](crates/t3-rustgraph/tests/r11_diff_context_and_api_guard.rs)），R12 验证 Node/Python 标准库安全剪枝与 Rust 别名/变体精度（[r12_stdlib_and_workspace_precision.rs](crates/t3-rustgraph/tests/r12_stdlib_and_workspace_precision.rs)）。 R17 直接 Release A/B（真实自仓，74 索引文件）进一步将 `type_ref` 提升至 `87.69%`、`sql_table` 提升至 `89.70%`（内联 `CREATE TABLE/VIEW` DDL，`0` 假符号）、全图解析率提升至 `64.54%`。另行在受控跨语言夹具（[r17_typeref_rpc_sql_precision.rs](crates/t3-rustgraph/tests/r17_typeref_rpc_sql_precision.rs)）上，2–3 段 `rpc_dispatch` 动作绑定 `7/7`（`100%`，`0` 自环、`0` 误报）。 v0.5.0（R18 `029958d`，[r18_resident_health_and_inc_speedup.rs](crates/t3-rustgraph/tests/r18_resident_health_and_inc_speedup.rs)）进一步解析 Rust 跨 crate `{self as alias}` 与前导 `::` 重导出（`calls +4` / `ALL +8`，`64.51% -> 64.56%`），并在各深度截断前按生产优先排序 `callers()`（`callers("review_brief", 1, 15)` 生产召回 `0% -> 100%`，`tools.rs:557` Rank #1）。 v0.7.0（R20 `c5b69c0`，[r20_fields_valuerefs_select_tests.rs](crates/t3-rustgraph/tests/r20_fields_valuerefs_select_tests.rs)）新增四语言 struct/interface/enum 字段索引（`0/6 -> 6/6`、跨 crate 守卫字段 `0 -> 1`、泛化短名 `0 FP`）、Rust/JS/ESM 非调用值引用与静态 `await import('./x')`（`1/13 -> 13/13`，`0 FP`）及同函数多行 `callers` 完整保留（`1/3 -> 3/3`、紧凑 `:14,15,16`），自仓全图已解析边率由 `64.36% -> 67.89%`（`+1,700` 已解析边；如实披露取舍：冷索引 P50 `+41.42%`，DB `+13.47%`）。 v0.8.0：字面量经 AST 反查正文命中、生产优先排序、跨文件多样性。 |
 | **④ 精准测试与 Build 通过率（Test & Build）** | `select_minimal_tests` + R11 Diff 义务 | 融合 3 跳反向调用链 + 测试导入亲和度 + R11 Diff 真实 `impact_between` 义务（删除调用方、重命名导入方、跨语言 `routes.ts -> client.ts -> client.test.ts` 契约消费方），在 R11 受控 Diff 义务夹具上将义务覆盖与精准测试召回由 **`0% → 100%`**。 v0.7.0（R20 `c5b69c0`，[r20_fields_valuerefs_select_tests.rs](crates/t3-rustgraph/tests/r20_fields_valuerefs_select_tests.rs)）进一步扩展 `select_tests` 覆盖同文件 `#[cfg(test)]`、跨 crate 集成测试、JS/TS 与共变契约测试（Rust `1/4 -> 4/4` 且过滤非标注 helper `0` 误选；JS/TS `1/6 -> 6/6` 且 `0 FP`）。改码迭代期先跑命中单测提前拦住断链与编译/回归失败，收口再过全量构建——在 RustGraph 自身零信任 CI 上持续验证 **`539/539`** nextest + 连续 3 轮全工作区 soak `0` flake、`clippy -D warnings`、`cargo deny` 与 GitHub Actions 3 项 CI 作业（`ubuntu-latest`、`macos-latest`、`cargo-deny`）全绿。 |
 | **⑤ 审查与上线（Review & Ship）** | `review_brief` + `public_api_guard` + 只读 Hook | `review_brief` 默认预算 **`12 KiB`**（`--budget 4096` 为 `<= 4 KB`）（省 **`-82.4%` / `5.7×`**，按旧版 `<= 4 KB` 封顶实测；v0.8.0 默认 12 KiB），v0.6.0（R19 `345a38f`）新增零降智优先截断与重复 `ContractConsumerUpdate` 聚合（`×N refs`，`2 KB` 与 `4 KB` 下均 **`100%`** 保留 P0 破坏性 API 与本仓未改直接调用方），v0.7.0（R20 `c5b69c0`）新增字段签名变更风险抬升（`medium -> high` + `public_api_guard`）及 `cochange_peers` 平滑 `1/N` 衰减至 `150` 文件（50 文件真实功能提交精准召回，160 文件批量迁移 `0` 噪声）；单进程 `git cat-file --batch` 内存基线在公开回归夹具上实现 3 类高频漏网 Bug **`100%`** 召回 + `base_files` 模式 `public_api_guard` 公共 API 破坏夹具召回 **`0% → 100%`**（即使 `0` 内部调用方也能拦住）+ **`0%`** 存量噪音泄露 + 纯注释改动 **`0`** 误报（[r11_diff_context_and_api_guard.rs](crates/t3-rustgraph/tests/r11_diff_context_and_api_guard.rs)）；严格 Git linked-worktree 叠加隔离 + **`0.20–0.24 ms`** 零写只读 Hook。 v0.8.0：`-old/+new` Diff 片段、Top-K 调用方/守卫 ±6 行、默认预算 `12 KiB`（`--budget 4096` 为 `<= 4 KB`）。 |
@@ -391,23 +393,26 @@ Apple Silicon（macOS）独立隔离目录实测：同一份 **598 文件真实�
 
 每版实测对比表与 Schema 说明见 [CHANGELOG.md](CHANGELOG.md)，发版门禁与版本契约见 [docs/RELEASE_POLICY.md](docs/RELEASE_POLICY.md)。
 
-### 5. v0.8.0 对比 v0.7.0 实测提升（同机多轮 A/B）
+### 5. v0.8.1 对比 v0.8.0 实测提升（同机多轮 A/B）
 
-在相同仓集上用 Release 二进制 A/B（已发版 v0.7.0 对 v0.8.0 候选 R29 `fc2df358`，实测时尚未发版；冷建库小 Rust 仓每版 N=15、两大仓各 N=5，热查询每版 N=15；每轮新库使用空数据目录、保留系统缓存、CLI 串行交替）。短会话 MCP 数字只是单对补充探针，不作唯一发版证据。
+同机串行交替 A/B，脱敏语料 503 文件 / 22,405 符号 / 107,976 边（均为 `schema_version = 3`；预热不计；最近秩 P50/P95；配对差为每对 v0.8.1 - 基线中位数，正值表示更慢）。基线按行标注：完整链路与 v0.7.0 对比，因为 v0.8.0 无完整链路耗时；Hook 与单查分别与 v0.7.0（100 对）和 v0.8.0（40 对）测量，含自建库与共享基线库两种口径。原生与独立版分别统计。
 
-| 场景 | v0.7.0 | v0.8.0 | 说明 |
+| 场景 | 基线 | v0.8.1 | 说明 |
 |---|---:|---:|---|
-| 冷 `index`，79 文件 Rust 仓 | P50 `602.38 ms` | P50 `338.24 ms`（耗时 -43.8%） | 每版 15 轮；P95 `2373.2 -> 1104.1 ms` |
-| 冷 `index`，455 文件多语言仓 | P50 `3036.1 ms` | P50 `1783.0 ms`（耗时 -41.3%） | 每版 5 轮；P95 `3329.6 -> 2466.7 ms` |
-| 冷 `index`，645 文件 Rust+TS 链接工作树 | P50 `4881.5 ms` | P50 `5042.8 ms`（耗时 +3.3%） | P95 耗时 -14.8%；已披露，不作严格归因 |
-| 四词 `search`，大仓（15 轮） | P50 `1690.7 ms`；均值 `1671.90 ms` | P50 `307.77 ms`；均值 `306.48 ms`（5.49×） | 一次批量对四次启动；P95 `1953.7 -> 370.56 ms` |
-| 首次 MCP `status`，大仓 | `315.97 ms` | `20.91 ms`（15.1×） | 单对短会话补充探针 |
-| 短会话结束 RSS | `111.6 MiB` | `49.2 MiB`（-55.9%） | 退出瞬时值，非峰值 RSS |
-| Prompt `hook`，大仓 | P50 `44.62 ms` | P50 `58.03 ms` | Prompt 延迟回退已披露；裸 Hook P50 `4.58 -> 4.43 ms` 但 P95 `4.93 -> 5.20 ms`，`<5 ms` 占比 `96.7% -> 93.3%` |
-| 宽搜 / 无片段上下文 P95，大仓 | `436.16 / 427.44 ms` | `536.18 / 431.31 ms` | P95 尾部回退已披露（P50 仍大幅改善） |
-| 磁盘 SQLite+CSR P50，大 Rust+TS 仓 | `78,688,256 B`（仅 SQLite） | `108,732,512 B`（+38.2%） | 图计数不变；CSR P50 `19,898,464 B` |
+| 紧预算证据链（`8,000 B`，40 轮） | v0.8.0：1 精确锚点、0 引用、0/40 有效 | 6 精确锚点、4 引用、40/40 有效、160/160 回读 | 精确锚点 `1 -> 6`；引用 `0 -> 4` |
+| 完整链路对 v0.7.0（40 对） | 独立版 P50 `28.901 ms`；原生 P50 `1862.404 ms` | 独立版 `29.528 ms`；原生 `1852.358 ms` | 配对差独立版 `+0.373 ms`、原生 `-19.085 ms`；P95 见 CHANGELOG |
+| 原生 Hook 未命中对 v0.7.0 自建库（100 对） | P50 `17.987 ms` / P95 `31.032 ms` | P50 `18.558 ms` / P95 `31.329 ms` | 配对 `+0.698 ms`（更慢，如实披露） |
+| 原生单查未命中对 v0.7.0 自建库（100 对） | `9.126 / 9.749 ms` | `9.428 / 10.188 ms` | `+0.374 ms` 如实披露 |
+| 原生 Hook 对 v0.7.0 同库（100 对） | `18.630 / 21.552 ms` | `18.049 / 21.512 ms` | `-0.724 ms` |
+| 原生单查对 v0.7.0 同库（100 对） | `9.204 / 10.036 ms` | `9.034 / 9.866 ms` | `-0.076 ms` |
+| 原生 Hook 对 v0.8.0 自建库（40 对） | `37.615 / 41.792 ms` | `18.782 / 22.551 ms` | `-19.457 ms` |
+| 原生单查对 v0.8.0 自建库（40 对） | `29.074 / 30.914 ms` | `9.694 / 10.337 ms` | `-19.386 ms` |
+| 原生 Hook 对 v0.8.0 同库（40 对） | `35.862 / 37.865 ms` | `15.673 / 17.543 ms` | `-20.144 ms` |
+| 原生单查对 v0.8.0 同库（40 对） | `28.430 / 30.066 ms` | `9.168 / 10.278 ms` | `-19.092 ms` |
+| 独立版默认包对 v0.8.0（40 对） | `3,422 B`，P50 `43.357 ms` | `4,447 B`，P50 `47.729 ms` | 配对 `+4.546 ms`（40/40 更慢）；恢复调用/阅读/测试与四段证据 |
+| 独立版冷建库对 v0.8.0（10 对） | P50 `1492.571 ms` | P50 `1533.986 ms` | 配对 `+37.960 ms`（8/10 更慢）；不作因果归因 |
 
-说明：最近秩 P95 在 N=5–15 时等于最大值；默认上下文与证据读取耗时对比的是内容/体积不同的实际响应（v0.8.0 默认带编号代码证据）。三仓图计数两版完全一致；SQLite+CSR 合计 P50 增长至 `12,383,763 B`（小仓）与 `72,859,989 B`（多语言大仓）——完整表格见 [CHANGELOG.md](CHANGELOG.md)。探针中 探针传入 `RUSTGRAPH_RESIDENT_BUDGET_MB=1` 经钳制后实际有效 `16 MiB`，仍出现淘汰抖动（热查询 P50 >220 ms），请保持默认 `64 MiB` 或调高。
+说明：原生各对输出逐字节一致（Hook `814 B`、单查 `140 B`）。对 v0.7.0 的原生自建库行仍慢，不宣称回到基线；只有同库行达到基线。单个 ASCII 未命中现经精确 SQL/FTS5/拆词 FTS5 解析并跳过全扫，仅靠中缀/注释/跨字段子串命中的结果可能丢失。含全部 P95 与其余独立版护栏的完整表格见 [CHANGELOG.md](CHANGELOG.md)。`store.rs` 未改；`t3-rustgraph` 仍 `0.1.0`、`schema_version = 3`、12 个 MCP 工具、`0` unsafe，旧库只读打开免迁移。
 
 ## 工作区与存储
 

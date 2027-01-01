@@ -7,6 +7,45 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.8.1] - 2027-01-02
+
+Patch release restoring the tight-budget evidence chain regressed in v0.8.0 and removing the full-table scan on single-ASCII identifier misses. `crates/t3-rustgraph/src/store.rs` is unchanged, `t3-rustgraph` remains `0.1.0`, `schema_version = 3` is unchanged, the MCP surface remains exactly 12 tools, and existing v0.7.0/v0.8.0 databases open read-only in place with no writes and no migration. Measured results and trade-offs are in the table below; baselines are labelled per row.
+
+### Measured Improvement vs v0.8.0
+
+Same-host serial alternating A/B on 2027-01-02 over one anonymized corpus of 503 files, 22,405 symbols and 107,976 edges (all `schema_version = 3`); v0.8.1 was fresh-built from an empty data directory for self-built rows, and warmup rounds are excluded. P50/P95 are nearest-rank; paired diff is the median of per-pair (v0.8.1 - baseline), positive means v0.8.1 slower. Native in-host and standalone entry points are counted separately. Baselines are labelled per row: the full chain compares against v0.7.0 because v0.8.0 has no complete-chain timing, while Hook and single search are each measured against both v0.7.0 (100 pairs) and v0.8.0 (40 pairs), self-built and on the shared baseline DB.
+
+| Metric / Dimension | Prior Baseline | v0.8.1 Measured | Net Improvement | Fixture / Scope |
+|---|---|---|---|---|
+| Tight-budget (8,000 B) evidence chain, 4 identifiers, 40 rounds/version | v0.8.0: 12 anchors, 1 exact, 0 refs, `0/40` valid rounds, standalone pack `7,316 B` | 6 anchors, 6 exact, 4 refs, `40/40` valid rounds, `160/160` readbacks, standalone pack `7,742 B` | `0/40 → 40/40` valid rounds; exact anchors `1 -> 6`; refs `0 -> 4`; readbacks `160/160` | 8,000 B budget; missing refs count as broken chains |
+| Full `context_pack_v3 -> read_evidence` chain vs v0.7.0, 40 pairs | Standalone P50 `28.901 ms`, P95 `31.267 ms`; native P50 `1862.404 ms`, P95 `1917.816 ms` | Standalone P50 `29.528 ms`, P95 `31.774 ms`; native P50 `1852.358 ms`, P95 `1895.156 ms` | Standalone paired `+0.373 ms`; native paired `-19.085 ms` | v0.8.0 has no complete-chain timing (chain broken) |
+| Native Hook mixed miss vs v0.7.0, self-built DB, 100 pairs | P50 `17.987 ms`, P95 `31.032 ms` | P50 `18.558 ms`, P95 `31.329 ms` | Paired `+0.698 ms` | Same-host alternating; each arm reads its own DB |
+| Native single search miss vs v0.7.0, self-built DB, 100 pairs | P50 `9.126 ms`, P95 `9.749 ms` | P50 `9.428 ms`, P95 `10.188 ms` | Paired `+0.374 ms` | Same-host alternating; each arm reads its own DB |
+| Native Hook mixed miss vs v0.7.0, shared baseline DB, 100 pairs | P50 `18.630 ms`, P95 `21.552 ms` | P50 `18.049 ms`, P95 `21.512 ms` | Paired `-0.724 ms` | Both arms read the v0.7.0 DB unrebuilt |
+| Native single search miss vs v0.7.0, shared baseline DB, 100 pairs | P50 `9.204 ms`, P95 `10.036 ms` | P50 `9.034 ms`, P95 `9.866 ms` | Paired `-0.076 ms` | Both arms read the v0.7.0 DB unrebuilt |
+| Native Hook mixed miss vs v0.8.0, self-built DB, 40 pairs | P50 `37.615 ms`, P95 `41.792 ms` | P50 `18.782 ms`, P95 `22.551 ms` | Paired `-19.457 ms` | Same-host alternating; each arm reads its own DB |
+| Native single search miss vs v0.8.0, self-built DB, 40 pairs | P50 `29.074 ms`, P95 `30.914 ms` | P50 `9.694 ms`, P95 `10.337 ms` | Paired `-19.386 ms` | Same-host alternating; each arm reads its own DB |
+| Native Hook mixed miss vs v0.8.0, shared baseline DB, 40 pairs | P50 `35.862 ms`, P95 `37.865 ms` | P50 `15.673 ms`, P95 `17.543 ms` | Paired `-20.144 ms` | Both arms read the v0.8.0 DB unrebuilt |
+| Native single search miss vs v0.8.0, shared baseline DB, 40 pairs | P50 `28.430 ms`, P95 `30.066 ms` | P50 `9.168 ms`, P95 `10.278 ms` | Paired `-19.092 ms` | Both arms read the v0.8.0 DB unrebuilt |
+| Standalone default pack vs v0.8.0, 40 pairs | `3,422 B`; P50 `43.357 ms`, P95 `46.314 ms`; anchors + 3 evidence segments | `4,447 B`; P50 `47.729 ms`, P95 `51.030 ms`; direct calls, suggested reads/tests + 4 evidence segments | Paired `+4.546 ms` for regained context; no stage-level causal attribution claimed | Warm standalone default Markdown pack |
+| Standalone cold index vs v0.8.0, 10 pairs | P50 `1492.571 ms`, P95 `1515.189 ms` | P50 `1533.986 ms`, P95 `1574.758 ms` | Paired `+37.960 ms`; no causal attribution claimed | Empty data directory per round |
+| Other standalone guards vs v0.8.0 | Four-term batch P50 `20.823 ms`; 300-line read P50 `21.955 ms`; MCP cold first query P50 `23.152 ms` | Batch P50 `20.567 ms`; 300-line P50 `21.505 ms`; MCP cold P50 `23.122 ms` | Paired `-0.212 ms` (batch, slower 13/40), `-0.295 ms` (300-line, slower 12/40), `-0.217 ms` (MCP cold, slower 8/20) | 40/40/20 pairs; batch and 300-line output hashes identical in 40/40 pairs |
+
+### Fixed
+
+- **Tight-budget v3 evidence chain (`context_pack_v3` seeds + `fit()`)**: Queries of 2-8 all-exact-identifier tokens now take a pure-exact seed path — per-term candidates are partitioned into true-exact (candidate `name`, `qualified_name` or `id` equals the term) and fallback hits, then dealt round-robin one hit per identifier per round, so every identifier is anchored before any identifier contributes a second hit and the anchors keep identifier order within the first round (production-first ordering applies only inside the same exactness/round tier). When every identifier has a true-exact hit, fallback and whole-query recall noise are skipped entirely; otherwise they are appended only after the exact hits. `fit()` with preserved evidence refs (non-empty query/symbols) sheds tiered items and trims anchors to 4 before touching `evidence_refs`, sheds refs only as the last resort after the anchor/obligation core, and never lets dropping the ref duplicated by the first inline body strand a preserved pack below 4 refs.
+- **Single-ASCII miss full-table scan (`hybrid`)**: A single ASCII identifier with no whitespace and no path separator now resolves through the exact/prefix SQL paths, FTS5 and split-token FTS5 only; when they all miss, the `Terms` scan over every symbol and doc is skipped instead of running. Non-ASCII, multi-word and path queries keep the previous hybrid scan unchanged. Explicit retrieval boundary: queries that could only hit via an arbitrary infix substring, comment/doc-only text, or a cross-field composite substring may lose those hits on this path.
+- **Release hygiene exact-byte whitelist (`.t3-risk.json` + `scripts/release-check.sh`)**: The anonymized root `.t3-risk.json` (only the `redHardPaths` entries for `schema.rs`/`store.rs` and the native-contract `acceptanceTests` entry) is excepted from the tracked-forbidden-file ban only under an exact-byte rule: the worktree file must be a regular non-symlink byte-identical to the pinned constant, the index must hold a single stage-0 `100644` entry for it, and the index blob must be byte-identical too. Duplicate keys, extra fields or any variant fail closed.
+
+### Changed
+
+- **Standalone default pack regains context**: The default pack again carries direct call relations, suggested read ranges, suggested tests and 4 evidence segments (v0.8.0: anchors + 3 segments); it is larger and paired slower than v0.8.0 as measured in the table, with no causal attribution claimed.
+
+### SQLite Storage & Schema Notes (schema_version = 3)
+
+- **No schema change**: `schema_version = 3`, all table/index/FTS5 definitions, `cg_worktrees` slot mapping and `cg_wt_shares` layout are unchanged; `crates/t3-rustgraph/src/store.rs` is unchanged by this patch, `t3-rustgraph` remains `0.1.0`, the MCP tool count remains 12, and there are `0` `unsafe` additions. No migration is needed or performed.
+- **Existing databases open read-only in place**: v0.7.0/v0.8.0 databases open with zero writes and no migration; readonly opens keep the `t3_strict_ro` VFS with real `SHARED` locks, never `immutable=1`.
+
 ## [0.8.0] - 2027-01-01
 
 Milestone release covering batches R21–R29: substantially faster cold indexing on two measured corpora (R21/R23); a 5 P1 + 12 P2 boundary, concurrency, and security hardening pass including one unified explicit-stack iterative Tarjan SCC shared by both backends (R22); a disposable pure-safe binary CSR snapshot cache with generation-bound publication, 1-hop whole-function AST inlining, and compound review risk signals (R24); literal-in-body recall with production-first ordering and cross-file diversity (R25); larger evidence budgets (`read-evidence` 16 KiB per snippet / 32 KiB total, `review-brief` 12 KiB default) and compact one-line search (R26); per-line numbered evidence, exact AST-based Serde change detection, pinned changed symbols, and production reader/writer priority (R27); bounded `-old/+new` review diff hunks, Top-K caller/guard context at ±6 lines, throttled Git status probes, and a tunable resident memory budget (R28); and bounded low-fanout search context (`--context 0..10`, auto ±5) with batch queries (up to 8) on one shared snapshot (R29). The `t3-rustgraph` crate remains `0.1.0`, `schema_version = 3` is unchanged, and the MCP surface remains exactly 12 tools with no SQLite table, index, or FTS5 layout changes (see Storage & Schema Notes for the optional CSR sidecar file).
@@ -371,7 +410,8 @@ First open-source release of RustGraph: standalone single-binary `rustgraph` CLI
 4. Journal and readonly protocol: `DELETE` journal mode (normally no `-wal` / `-shm` sidecars), `PRAGMA auto_vacuum = INCREMENTAL`, and the `t3_strict_ro` zero-write readonly VFS (real SQLite `SHARED` locks; never `immutable=1`).
 5. Guidance for direct SQLite readers: resolve the logical `worktree_id` to its compact `slot` through `cg_worktrees` before querying worktree-scoped rows, e.g. `SELECT coalesce((SELECT slot FROM cg_worktrees WHERE worktree_id = ?1), ?1)`; join FTS5 hits back to `cg_symbols` by `rowid` - original columns cannot be read from the contentless `cg_symbols_fts_tokens` table.
 
-[Unreleased]: https://github.com/kingmaozi/rustgraph/compare/v0.8.0...HEAD
+[Unreleased]: https://github.com/kingmaozi/rustgraph/compare/v0.8.1...HEAD
+[0.8.1]: https://github.com/kingmaozi/rustgraph/compare/v0.8.0...v0.8.1
 [0.8.0]: https://github.com/kingmaozi/rustgraph/compare/v0.7.0...v0.8.0
 [0.7.0]: https://github.com/kingmaozi/rustgraph/compare/v0.6.0...v0.7.0
 [0.6.0]: https://github.com/kingmaozi/rustgraph/compare/v0.5.0...v0.6.0

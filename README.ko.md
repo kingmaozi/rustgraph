@@ -6,7 +6,7 @@
 
 [![CI](https://github.com/kingmaozi/rustgraph/actions/workflows/ci.yml/badge.svg)](https://github.com/kingmaozi/rustgraph/actions/workflows/ci.yml)
 [![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
-[![Release](https://img.shields.io/badge/Release-v0.8.0-brightgreen.svg)](https://github.com/kingmaozi/rustgraph/releases/tag/v0.8.0)
+[![Release](https://img.shields.io/badge/Release-v0.8.1-brightgreen.svg)](https://github.com/kingmaozi/rustgraph/releases/tag/v0.8.1)
 ![Rust: 100% Safe](https://img.shields.io/badge/Rust-100%25%20Safe-orange.svg)
 ![15 Languages](https://img.shields.io/badge/Languages-15-informational.svg)
 ![Zero Network](https://img.shields.io/badge/Network-Zero%20%2F%20Local--Only-success.svg)
@@ -16,6 +16,8 @@
 단일 바이너리, 100% Safe Rust 기반 코드 그래프 엔진 및 MCP 서버입니다. 빠른 심볼 검색, 호출 추적, 영향 범위 분석, 정밀 테스트 선택, 바운디드 에이전트 컨텍스트 팩을 제공하며 네트워크 요청·텔레메트리 없이 엄격한 Git worktree 오버레이 격리를 보장합니다.
 
 ## 핵심 특징
+
+- **v0.8.1: 타이트 예산 근거 체인 복원, 단일 ASCII 미스 전체 스캔 제거**: 다중 식별자의 정확 앵커는 식별자 순서대로 라운드 로빈으로 배분되고 `fit()`은 컴팩트한 예산에서도 근거 참조를 보존하므로 `context_pack_v3 -> read_evidence` 체인이 `8,000 B`에서 복원되었습니다. 단일 ASCII 식별자는 정확 SQL·FTS5·분리 토큰 FTS5로 해결한 뒤 전체 스캔을 건너뛰므로 중간 접두사·주석 전용·필드 교차 부분 문자열로만 맞는 결과는 잃을 수 있습니다(비ASCII·다중 단어·경로 질의는 하이브리드 검색 유지). 실측 트레이드오프는 아래 5절에서 공개합니다.
 
 - **v0.8.0(R21–R29): 콜드 인덱스 가속, 바이너리 CSR 스냅샷 캐시, 리터럴/본문 근거 및 일괄 검색**: 79개 파일 Rust 저장소 콜드 `index` P50 `-43.8%`(`602.38 -> 338.24 ms`), 455개 파일 다국어 저장소 `-41.3%`(`3036.1 -> 1783.0 ms`). 645개 파일 Rust+TS linked worktree는 P50 시간 `+3.3%` / P95 시간 `-14.8%`로 솔직히 공개하며 단일 변경에 대한 엄밀한 귀속은 주장하지 않습니다. 최대 8개 쿼리를 공유 스냅샷으로 일괄 검색해 프로세스 실행 4회를 1회로 대체합니다: 대형 저장소 4단어 검색 P50 `1690.7 -> 307.77 ms`(`5.49×`, 평균 `1671.90 -> 306.48 ms`). `context-pack`/`review-brief`는 기본적으로 본문 최대 4개를 인라인 포함하고(`--no-snippets` / `"inline_snippets": false`로 비활성; `review-brief` 기본 예산 `12 KiB`, `--budget 4096`이면 `<= 4 KB`), `read-evidence` 기본값은 스니펫당 `16 KiB`·합계 `32 KiB`, `search --context 0..10`은 ±N줄 창을 추가하며(저팬아웃 히트 자동 ±5줄, `--context 0`으로 비활성), Markdown 근거에는 줄마다 `{n}|` 번호가 붙습니다. 상주 스냅샷에는 세대 바인딩 일회용 바이너리 CSR 사이드카(`graph.csr.bin`, 순수 안전 검사 디코딩. SQLite가 정본이며 불일치 시 SQLite로 폴백—제로 카피는 스냅샷 내부 문자열 풀/`u32` 레코드 조회에만 적용되고 파일 디코딩 자체는 포함하지 않음)를 추가했습니다. `RUSTGRAPH_RESIDENT_BUDGET_MB`로 관리 상주 풀을 조정할 수 있습니다(기본 `64 MiB`, `16..=512 MiB`로 클램프. 프로세스 RSS 하드 리밋이 아닙니다).
 
@@ -86,7 +88,7 @@ RustGraph는 이러한 **엔지니어링 근본 원인**을 로컬 환경에서 
 | 프로젝트 단계 | RustGraph 핵심 프리미티브 | 실제 워크플로 및 공개 통제 픽스처 실측 |
 |---|---|---|
 | **1. 코드베이스 탐색(Explore)** | `skeleton` + `context_pack` | 553개 파일 저장소에서 핵심 로직 위치 파악 **`2,051K → 6.0K` 문자**(**`-99.71%`**, 에이전트가 42개 전체 소스 파일을 무차별 읽기하는 경우 대비이며 수동 `ripgrep` 대비 아님; 호출당 약 `~511k–584k` 토큰 절감). 아키텍처 파악 **`-96.80%`** 절감. 6개 언어 35문항 골드 벤치마크 F1 **`0.9548`**(`--lang`, 재현율 **`97.94%`**, 기본 **`0.8837`**). 번들·압축 산출물 노이즈 **`100%`** 제거. |
-| **2. 정밀 추출(Extract)** | `context_pack_v3` + `read_evidence` | `context_pack_v3`는 v2 / JSON 대비 **`-78.2%` ~ `-83.1%`** 추가 절감. v0.6.0(R19 `345a38f`)에서 12개 MCP 도구 전체를 기본 컴팩트 Markdown으로 전환해 듀얼 저장소 직접 Release A/B 11개 조회 도구 합산 **`-55.07%`** 절감(의미 보존 **`99.86%`**, `read_evidence` JSON 대비 `-82.0%` / `5.6×`·`fileSha` 없는 `"path:start-end"` 라이브 읽기 지원, `read_evidence_fair` 다중 파일 공정 슬라이싱 커버리지 **`9×`**). 단일 Diff 인식 `context_pack(include_diff=true)`로 3개 도구 연쇄 대비 바이트 **`-63.7%`** / P50 지연 **`-52.4%`** 추가 절감. v0.8.0: 일괄 `search`(최대 8쿼리·단일 스냅샷), `read_evidence` 기본값 `16 KiB`/`32 KiB`, 줄별 `{n}\|` 번호 근거. |
+| **2. 정밀 추출(Extract)** | `context_pack_v3` + `read_evidence` | `context_pack_v3`는 v2 / JSON 대비 **`-78.2%` ~ `-83.1%`** 추가 절감. v0.6.0(R19 `345a38f`)에서 12개 MCP 도구 전체를 기본 컴팩트 Markdown으로 전환해 듀얼 저장소 직접 Release A/B 11개 조회 도구 합산 **`-55.07%`** 절감(의미 보존 **`99.86%`**, `read_evidence` JSON 대비 `-82.0%` / `5.6×`·`fileSha` 없는 `"path:start-end"` 라이브 읽기 지원, `read_evidence_fair` 다중 파일 공정 슬라이싱 커버리지 **`9×`**). 단일 Diff 인식 `context_pack(include_diff=true)`로 3개 도구 연쇄 대비 바이트 **`-63.7%`** / P50 지연 **`-52.4%`** 추가 절감. v0.8.0: 일괄 `search`(최대 8쿼리·단일 스냅샷), `read_evidence` 기본값 `16 KiB`/`32 KiB`, 줄별 `{n}\|` 번호 근거. v0.8.1: 타이트 예산에서 정확 앵커/근거 참조 복원(유효 라운드 `0/40 -> 40/40`, 전체 읽어들이기 `160/160`). 단일 ASCII 미스는 정확 SQL/FTS5/분리 토큰 FTS5로 전체 스캔을 건너뜁니다(중간 접두사·주석 전용·필드 교차로만 맞는 결과는 잃을 수 있음). |
 | **3. 안전 코딩(Code)** | `blast_siblings` + 교차 파일 호출·리네임 그래프 | 수정 전 영향 범위 및 유사 형제 심볼 탐색 문자 **`-98.36%`** 절감(15개 전체 파일 무차별 읽기 대비). `RustGraph` 자체 3-crate Rust 저장소의 `calls` 정적 해석률은 **`55.18%`**(74개 인덱싱 파일, v0.4.0 R17 `5d72341` direct Release A/B `54.94% -> 55.18%`, `4,716 / 8,547`; 외부 crate·동적 디스패치·매크로는 추측하지 않음). 공개 통제 회귀 픽스처에서 Wave 2 4개 언어 44케이스 교차 파일 호출 재현율 **`54.5% → 100.0%`**(오탐 **`6 → 0`**, [r7_hook_and_resolver_wave2.rs](crates/t3-rustgraph/tests/r7_hook_and_resolver_wave2.rs)), `git mv` 다중 행 모듈 리네임 전체 파일 재현율 **`0% → 100%`**([r11_diff_context_and_api_guard.rs](crates/t3-rustgraph/tests/r11_diff_context_and_api_guard.rs)), R12 Node/Python 표준 라이브러리 안전한 가지치기 및 Rust 별칭/변형 정밀도([r12_stdlib_and_workspace_precision.rs](crates/t3-rustgraph/tests/r12_stdlib_and_workspace_precision.rs)) 검증. R17 직접 Release A/B(실제 자체 저장소, 74개 인덱싱 파일)는 `type_ref`를 `87.69%`, `sql_table`을 `89.70%`(인라인 `CREATE TABLE/VIEW` DDL, 가짜 심볼 `0`), 전체 그래프 해석률을 `64.54%`로 추가 향상합니다. 별도로 통제된 교차 언어 픽스처([r17_typeref_rpc_sql_precision.rs](crates/t3-rustgraph/tests/r17_typeref_rpc_sql_precision.rs))에서는 `rpc_dispatch` 세그먼트 액션이 `7/7`(`100%`, 자기 루프 `0`, 오탐 `0`)로 바인딩됩니다. v0.5.0(R18 `029958d`, [r18_resident_health_and_inc_speedup.rs](crates/t3-rustgraph/tests/r18_resident_health_and_inc_speedup.rs))은 Rust 크로스 crate `{self as alias}` / 선행 `::` 재내보내기(`calls +4` / `ALL +8`, `64.51% -> 64.56%`)를 추가 해석하고 깊이별 절단 전 `callers()`를 프로덕션 우선 정렬합니다(`callers("review_brief", 1, 15)` 프로덕션 재현율 `0% -> 100%`, `tools.rs:557` Rank #1). v0.7.0(R20 `c5b69c0`, [r20_fields_valuerefs_select_tests.rs](crates/t3-rustgraph/tests/r20_fields_valuerefs_select_tests.rs))은 4개 언어 struct/interface/enum 필드 인덱싱(`0/6 -> 6/6`, 크로스 crate 가드 필드 `0 -> 1`, 짧은 일반 이름 `0 FP`), Rust/JS/ESM 비호출 값 참조 및 정적 `await import('./x')`(`1/13 -> 13/13`, `0 FP`), 동일 함수 내 다중 행 `callers` 완전 보존(`1/3 -> 3/3`, 컴팩트 `:14,15,16`)을 추가해 자체 저장소 전체 해석률을 `64.36% -> 67.89%`(`+1,700` 해석 엣지; 솔직한 트레이드오프: 콜드 인덱싱 P50 `+41.42%`, DB `+13.47%`)로 높였습니다. v0.8.0: AST 경유 본문 내 리터럴 히트 해결, 프로덕션 우선 순위, 파일 간 다양성. |
 | **4. 정밀 테스트＆빌드(Test & Build)** | `select_minimal_tests` + R11 Diff 의무 분석 | 3홉 역방향 호출 추적 + 테스트 파일 import 친화도 + R11 실제 Diff `impact_between` 의무(삭제된 호출자, 리네임된 import 참조자, 언어 간 `routes.ts -> client.ts -> client.test.ts` 계약 소비자)를 결합해 R11 통제 Diff 의무 픽스처의 의무 커버리지와 정밀 테스트 재현율을 **`0% → 100%`**로 끌어올림. v0.7.0(R20 `c5b69c0`, [r20_fields_valuerefs_select_tests.rs](crates/t3-rustgraph/tests/r20_fields_valuerefs_select_tests.rs))은 `select_tests`를 동일 파일 `#[cfg(test)]`·크로스 crate 통합 테스트·JS/TS·공변경 계약 테스트까지 확장(Rust `1/4 -> 4/4` 및 미표기 헬퍼 오선 `0`; JS/TS `1/6 -> 6/6` 및 `0 FP`). 수정 반복 중 적중 테스트만 선행 실행해 깨진 참조와 빌드 실패를 조기 차단하고 마무리 시 전체 빌드를 통과. RustGraph 자체 제로트러스트 CI에서 **`539/539`** nextest + 3회 연속 워크스페이스 soak `0` flake, `clippy -D warnings`, `cargo deny`, GitHub Actions 3개 CI 잡(`ubuntu-latest`, `macos-latest`, `cargo-deny`) 전량 통과를 지속 검증. |
 | **5. 리뷰＆배포(Review & Ship)** | `review_brief` + `public_api_guard` + 읽기 전용 Hook | `review_brief` **`12 KiB` 기본값**(`--budget 4096`이면 `<= 4 KB`) 하드 상한(**`-82.4%` / `5.7×`** 절감. 구 `<= 4 KB` 상한 기준 실측이며 v0.8.0 기본값은 12 KiB), v0.6.0(R19 `345a38f`)에서 무저하 우선 절단 및 중복 `ContractConsumerUpdate` 집계(`×N refs`, `2 KB`·`4 KB` 모두 P0 공개 API 파괴와 미수정 직접 호출자 **`100%`** 유지), v0.7.0(R20 `c5b69c0`)에서 필드 시그니처 변경 위험 상향(`medium -> high` + `public_api_guard`)과 최대 `150`개 파일 대상 `cochange_peers` 부드러운 `1/N` 감쇠(50개 파일 실제 기능 커밋 정밀 재현, 160개 파일 대량 마이그레이션 `0` 노이즈) 추가. 단일 프로세스 `git cat-file --batch` 인메모리 베이스라인으로 공개 회귀 픽스처 기준 빈출 누락 버그 3유형 **`100%`** 재현율 + `base_files` 모드 `public_api_guard` 공개 API 파괴 픽스처 탐지 **`0% → 100%`**(내부 호출자가 `0`개여도 차단) + 기존 노이즈 유출 **`0%`** + 주석 전용 수정 오탐 **`0`**([r11_diff_context_and_api_guard.rs](crates/t3-rustgraph/tests/r11_diff_context_and_api_guard.rs)). 엄격한 Git linked-worktree 오버레이 격리 + **`0.20–0.24 ms`** 무쓰기 읽기 전용 Hook. v0.8.0: `-old/+new` Diff 헝크, Top-K 호출자/가드 ±6줄, 기본 예산 `12 KiB`(`--budget 4096`이면 `<= 4 KB`). |
@@ -391,23 +393,26 @@ Apple Silicon(macOS) 격리 디렉터리에서 동일한 **598개 파일 다중 
 
 버전별 실측 비교 표와 스키마 안내는 [CHANGELOG.md](CHANGELOG.md)에, 릴리스 게이트와 버전 계약은 [docs/RELEASE_POLICY.md](docs/RELEASE_POLICY.md)에 있습니다.
 
-### 5. v0.8.0 대 v0.7.0 실측 개선(동일 머신 다중 루프 A/B)
+### 5. v0.8.1 대 v0.8.0 실측 개선(동일 머신 다중 루프 A/B)
 
-동일 코퍼스에서 Release 바이너리 A/B(정식 v0.7.0 대 v0.8.0 후보 R29 `fc2df358`, 측정 시점 미출시. 신규 인덱스는 소형 Rust 버전당 N=15, 대형 2개 버전당 N=5, 웜은 버전당 N=15.각 신규 인덱스는 빈 데이터 디렉터리, OS 캐시 유지, CLI 직렬 교대 실행). 단기 MCP 수치는 단일 쌍 보조 프로브이며 유일한 릴리스 증거가 아닙니다.
+동일 머신에서 직렬 교대 A/B(비식별 처리된 503개 파일 / 22,405개 심볼 / 107,976개 엣지, 모두 `schema_version = 3`. 웜업 제외, 최근접 순위 P50/P95, 페어 차이는 페어별 v0.8.1 - 베이스라인의 중앙값이며 양수는 느림). 베이스라인은 행별로 명시합니다: 전체 체인은 v0.8.0에 완전 체인 타이밍이 없으므로 v0.7.0과 비교하고, Hook과 단일 검색은 각각 v0.7.0(100쌍)과 v0.8.0(40쌍) 모두에서 자체 구축 DB와 공유 베이스라인 DB 두 조건으로 측정했습니다. 네이티브와 단독판은 별도 집계합니다.
 
-| 워크로드 | v0.7.0 | v0.8.0 | 비고 |
+| 워크로드 | 베이스라인 | v0.8.1 | 비고 |
 |---|---:|---:|---|
-| 콜드 `index`, 79개 파일 Rust | P50 `602.38 ms` | P50 `338.24 ms`(시간 -43.8%) | 버전당 N=15. P95 `2373.2 -> 1104.1 ms` |
-| 콜드 `index`, 455개 파일 다국어 | P50 `3036.1 ms` | P50 `1783.0 ms`(시간 -41.3%) | 버전당 N=5. P95 `3329.6 -> 2466.7 ms` |
-| 콜드 `index`, 645개 파일 Rust+TS linked worktree | P50 `4881.5 ms` | P50 `5042.8 ms`(시간 +3.3%) | P95 시간 -14.8%. 공개됨, 엄밀한 귀속 없음 |
-| 4단어 `search`, 대형 저장소(15라운드) | P50 `1690.7 ms`, 평균 `1671.90 ms` | P50 `307.77 ms`, 평균 `306.48 ms`(5.49×) | 일괄 1회 대 실행 4회. P95 `1953.7 -> 370.56 ms` |
-| 첫 MCP `status`, 대형 저장소 | `315.97 ms` | `20.91 ms`(15.1×) | 단일 쌍 단기 세션 보조 프로브 |
-| 단기 세션 종료 RSS | `111.6 MiB` | `49.2 MiB`(-55.9%) | 종료 시점 값이며 피크 RSS가 아님 |
-| 프롬프트 `hook`, 대형 저장소 | P50 `44.62 ms` | P50 `58.03 ms` | 프롬프트 지연 회귀 공개. 베어 hook은 P50 `4.58 -> 4.43 ms`이나 P95 `4.93 -> 5.20 ms`, `<5 ms` 비율 `96.7% -> 93.3%` |
-| 광범위/스니펫 없음 P95, 대형 저장소 | `436.16 / 427.44 ms` | `536.18 / 431.31 ms` | P50 개선에도 P95 꼬리 회귀 공개 |
-| 디스크 SQLite+CSR P50, 대형 Rust+TS | `78,688,256 B`(SQLite만) | `108,732,512 B`(+38.2%) | 그래프 카운트 불변. CSR P50 `19,898,464 B` |
+| 타이트 예산 근거 체인(`8,000 B`, 40라운드) | v0.8.0: 정확 앵커 1개, 참조 0개, 유효 0/40 | 정확 앵커 6개, 참조 4개, 유효 40/40, 전체 읽어들이기 160/160 | 정확 앵커 `1 -> 6`, 참조 `0 -> 4` |
+| 전체 체인 vs v0.7.0(40쌍) | 단독판 P50 `28.901 ms`, 네이티브 P50 `1862.404 ms` | 단독판 `29.528 ms`, 네이티브 `1852.358 ms` | 페어 차이 단독판 `+0.373 ms`, 네이티브 `-19.085 ms`. P95는 CHANGELOG 참조 |
+| 네이티브 Hook 미스 vs v0.7.0 자체 구축 DB(100쌍) | P50 `17.987 ms` / P95 `31.032 ms` | P50 `18.558 ms` / P95 `31.329 ms` | 페어 차이 `+0.698 ms`(느림 공개) |
+| 네이티브 단일 검색 미스 vs v0.7.0 자체 구축 DB(100쌍) | `9.126 / 9.749 ms` | `9.428 / 10.188 ms` | `+0.374 ms` 공개 |
+| 네이티브 Hook vs v0.7.0 동일 DB(100쌍) | `18.630 / 21.552 ms` | `18.049 / 21.512 ms` | `-0.724 ms` |
+| 네이티브 단일 검색 vs v0.7.0 동일 DB(100쌍) | `9.204 / 10.036 ms` | `9.034 / 9.866 ms` | `-0.076 ms` |
+| 네이티브 Hook vs v0.8.0 자체 구축 DB(40쌍) | `37.615 / 41.792 ms` | `18.782 / 22.551 ms` | `-19.457 ms` |
+| 네이티브 단일 검색 vs v0.8.0 자체 구축 DB(40쌍) | `29.074 / 30.914 ms` | `9.694 / 10.337 ms` | `-19.386 ms` |
+| 네이티브 Hook vs v0.8.0 동일 DB(40쌍) | `35.862 / 37.865 ms` | `15.673 / 17.543 ms` | `-20.144 ms` |
+| 네이티브 단일 검색 vs v0.8.0 동일 DB(40쌍) | `28.430 / 30.066 ms` | `9.168 / 10.278 ms` | `-19.092 ms` |
+| 단독판 기본 팩 vs v0.8.0(40쌍) | `3,422 B`, P50 `43.357 ms` | `4,447 B`, P50 `47.729 ms` | 페어 차이 `+4.546 ms`(40/40쌍에서 느림). 직접 호출·추천 읽기/테스트·근거 4건 복원 |
+| 단독판 콜드 인덱싱 vs v0.8.0(10쌍) | P50 `1492.571 ms` | P50 `1533.986 ms` | 페어 차이 `+37.960 ms`(8/10쌍에서 느림). 인과 귀속 주장 없음 |
 
-참고: 근사 순위 P95는 N=5–15에서 최댓값과 일치합니다. 기본 컨텍스트·근거 읽기 시간은 크기와 내용이 다른 실제 응답 간 비교입니다(v0.8.0은 기본적으로 번호 코드 근거 포함). 전 코퍼스에서 그래프 카운트는 두 버전 동일했습니다. SQLite+CSR 합계 P50은 `12,383,763 B`(소형)·`72,859,989 B`(다국어 대형)로 증가—전체 표는 [CHANGELOG.md](CHANGELOG.md) 참조. 프로브에서 프로브에 전달한 `RUSTGRAPH_RESIDENT_BUDGET_MB=1`은 클램프되어 실제 유효값 `16 MiB`가 되며 여전히 축출 스래싱을 보였습니다(웜 P50 >220 ms). 기본 `64 MiB`를 유지하거나 상향하세요.
+참고: 네이티브 각 페어는 바이트 동일했습니다(Hook `814 B`, 단일 검색 `140 B`). v0.7.0 대비 네이티브 자체 구축 DB 행은 여전히 느리며 베이스라인 회복으로 주장하지 않습니다. 회복한 것은 동일 DB 행뿐입니다. 단일 ASCII 미스는 정확 SQL/FTS5/분리 토큰 FTS5로 해결해 전체 스캔을 건너뛰므로 중간 접두사·주석 전용·필드 교차 부분 문자열로만 맞는 결과는 잃을 수 있습니다. 모든 P95와 나머지 단독판 가드레일을 포함한 전체 표는 [CHANGELOG.md](CHANGELOG.md)를 참조하세요. `store.rs`는 무변경이며 `t3-rustgraph`는 `0.1.0` 유지, `schema_version = 3`, MCP 도구 12개, `unsafe` `0`개이고 기존 DB는 읽기 전용으로 마이그레이션 없이 열립니다.
 
 ## 워크스페이스 및 스토리지
 

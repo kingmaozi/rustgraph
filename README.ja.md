@@ -6,7 +6,7 @@
 
 [![CI](https://github.com/kingmaozi/rustgraph/actions/workflows/ci.yml/badge.svg)](https://github.com/kingmaozi/rustgraph/actions/workflows/ci.yml)
 [![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
-[![Release](https://img.shields.io/badge/Release-v0.8.0-brightgreen.svg)](https://github.com/kingmaozi/rustgraph/releases/tag/v0.8.0)
+[![Release](https://img.shields.io/badge/Release-v0.8.1-brightgreen.svg)](https://github.com/kingmaozi/rustgraph/releases/tag/v0.8.1)
 ![Rust: 100% Safe](https://img.shields.io/badge/Rust-100%25%20Safe-orange.svg)
 ![15 Languages](https://img.shields.io/badge/Languages-15-informational.svg)
 ![Zero Network](https://img.shields.io/badge/Network-Zero%20%2F%20Local--Only-success.svg)
@@ -16,6 +16,8 @@
 単一バイナリ・100% Safe Rust 製コードグラフエンジン＆MCP サーバー。高速なシンボル検索、呼び出し追跡、影響範囲分析、精密テスト選択、有界エージェントコンテキストパックを提供し、ネットワーク通信ゼロ・テレメトリゼロ・厳格な Git worktree オーバーレイ隔離を実現します。
 
 ## 主な特長
+
+- **v0.8.1: 緊い予算のエビデンス連鎖を復旧、単一 ASCII ミス時の全走査を回避**: 複数識別子の正確アンカーは識別子の順序でラウンドロビンに配分され、`fit()` はコンパクトな予算下でもエビデンス参照を保持するため、`context_pack_v3 -> read_evidence` 連鎖が `8,000 B` で復旧しました。単一 ASCII 識別子は正確 SQL・FTS5・分割トークン FTS5 で解決した後に全走査を省略するため、中置・コメントのみ・フィールド横断の部分一致でしか当たらない結果は失われる可能性があります（非 ASCII・複数語・パスのクエリはハイブリッド検索を維持）。実測トレードオフは以下の第 5 節で開示します。
 
 - **v0.8.0（R21–R29）：コールドインデックス高速化、バイナリ CSR スナップショットキャッシュ、リテラル／本文エビデンスとバッチ検索**：79 ファイル Rust リポジトリでコールド `index` P50 `-43.8%`（`602.38 -> 338.24 ms`）、455 ファイル多言語リポジトリで `-41.3%`（`3036.1 -> 1783.0 ms`）。645 ファイル Rust+TS linked worktree は P50 耗時 `+3.3%`／P95 `-14.8%` として正直に開示し、単一変更への厳密な帰属は主張しません。8 クエリまで共有スナップショットでバッチ検索でき、4 回のプロセス起動を 1 回に置換します：大規模リポジトリの 4 語検索 P50 `1690.7 -> 307.77 ms`（`5.49×`、平均 `1671.90 -> 306.48 ms`）。`context-pack`／`review-brief` は既定で最大 4 本文をインライン化し（`--no-snippets`／`"inline_snippets": false` で無効化；`review-brief` の既定予算は `12 KiB`、`--budget 4096` で `<= 4 KB` に戻せます）、`read-evidence` の既定はスニペット毎 `16 KiB`・合計 `32 KiB`、`search --context 0..10` は ±N 行ウィンドウを追加し（低ファンアウト時は自動 ±5 行、`--context 0` で無効化）、Markdown エビデンスは行毎に `{n}|` 番号付きです。常駐スナップショットには世代束縛付きの使い捨てバイナリ CSR サイドカー（`graph.csr.bin`、純粋安全な検査付きデコード。SQLite が正であり不一致時は SQLite にフォールバック——ゼロコピーはスナップショット内の文字列プール／`u32` レコード参照のみで、ファイルデコード自体は含まれません）を追加しました。`RUSTGRAPH_RESIDENT_BUDGET_MB` で管理常駐プールを調整できます（既定 `64 MiB`、`16..=512 MiB` にクランプ。プロセス RSS のハードリミットではありません）。
 
@@ -86,7 +88,7 @@ RustGraph はこの**エンジニアリング上の根本原因**をローカル
 | 開発フェーズ | RustGraph プリミティブ | 実ワークフローおよび公開統制フィクスチャの実測 |
 |---|---|---|
 | **1. 探索（Explore）** | `skeleton` + `context_pack` | 553 ファイルのリポジトリでコア機能の特定が **`2,051K → 6.0K` 文字**へ削減（**`-99.71%`**、エージェントによる 42 ファイル全文の盲目的読み込みとの比較であり手動 `ripgrep` 比ではない；1 回あたり `~511k–584k` トークン節約）。アーキテクチャ把握は **`-96.80%`** 削減。6 言語 35 問ゴールドベンチマーク F1 **`0.9548`**（`--lang`、再現率 **`97.94%`**、素の実行 **`0.8837`**）。バンドル／ミニファイ由来ノイズを **`100%`** 除去。 |
-| **2. 精密抽出（Extract）** | `context_pack_v3` + `read_evidence` | `context_pack_v3` は v2 / JSON 比でさらに **`-78.2%` ～ `-83.1%`** 削減。v0.6.0（R19 `345a38f`）で全 12 MCP ツールのデフォルトをコンパクト Markdown 化し、2 リポジトリ直接 Release A/B の全 11 クエリツール合計で **`-55.07%`** 削減（意味保持 **`99.86%`**、`read_evidence` は JSON 比 `-82.0%` / `5.6×`・`fileSha` 不要の `"path:start-end"` ライブ読取対応、`read_evidence_fair` で複数ファイル公平スライスカバレッジ **`9×`**）。単一 Diff 認識 `context_pack(include_diff=true)` は 3 ツール連鎖比でバイト数 **`-63.7%`**・P50 レイテンシ **`-52.4%`** 削減。 v0.8.0：バッチ `search`（最大 8 クエリ・単一スナップショット）、`read_evidence` 既定 `16 KiB`／`32 KiB`、行毎 `{n}\|` 番号付きエビデンス。 |
+| **2. 精密抽出（Extract）** | `context_pack_v3` + `read_evidence` | `context_pack_v3` は v2 / JSON 比でさらに **`-78.2%` ～ `-83.1%`** 削減。v0.6.0（R19 `345a38f`）で全 12 MCP ツールのデフォルトをコンパクト Markdown 化し、2 リポジトリ直接 Release A/B の全 11 クエリツール合計で **`-55.07%`** 削減（意味保持 **`99.86%`**、`read_evidence` は JSON 比 `-82.0%` / `5.6×`・`fileSha` 不要の `"path:start-end"` ライブ読取対応、`read_evidence_fair` で複数ファイル公平スライスカバレッジ **`9×`**）。単一 Diff 認識 `context_pack(include_diff=true)` は 3 ツール連鎖比でバイト数 **`-63.7%`**・P50 レイテンシ **`-52.4%`** 削減。 v0.8.0：バッチ `search`（最大 8 クエリ・単一スナップショット）、`read_evidence` 既定 `16 KiB`／`32 KiB`、行毎 `{n}\|` 番号付きエビデンス。 v0.8.1: 緊い予算下で正確アンカー／エビデンス参照を復旧（有効ラウンド `0/40 -> 40/40`、読み戻し `160/160`）。単一 ASCII ミスは正確 SQL／FTS5／分割トークン FTS5 で全走査を省略します（中置・コメントのみ・フィールド横断でのみ当たる結果は失われる可能性）。 |
 | **3. 実装・漏れ防止（Code）** | `blast_siblings` + クロスファイル呼び出し＆リネームグラフ | 変更前の影響範囲・類似兄弟関数の洗い出しで **`-98.36%`** 文字削減（15 ファイル全文の盲目読み込み比）。`RustGraph` 実リポジトリ自身の `calls` 静的解決率は **`55.18%`**（74 インデックスファイル、v0.4.0 R17 `5d72341` direct Release A/B `54.94% -> 55.18%`、`4,716 / 8,547`、外部 crate／動的ディスパッチ／マクロは推測しない）。公開統制回帰フィクスチャでは、Wave 2 の 4 言語 44 ケース・クロスファイル呼び出し再現率 **`54.5% → 100.0%`**（誤検知 **`6 → 0`**、[r7_hook_and_resolver_wave2.rs](crates/t3-rustgraph/tests/r7_hook_and_resolver_wave2.rs)）、複数行モジュール `git mv` リネーム全体再現率 **`0% → 100%`**（[r11_diff_context_and_api_guard.rs](crates/t3-rustgraph/tests/r11_diff_context_and_api_guard.rs)）、および R12 の Node/Python 標準ライブラリ安全な枝刈り＆Rust エイリアス／バリアント精度（[r12_stdlib_and_workspace_precision.rs](crates/t3-rustgraph/tests/r12_stdlib_and_workspace_precision.rs)）を検証。 R17 の直接 Release A/B（実リポジトリ、74 インデックスファイル）はさらに `type_ref` を `87.69%`、`sql_table` を `89.70%`（インライン `CREATE TABLE/VIEW` DDL、偽シンボル `0`）、全体解決率を `64.54%` へ引き上げます。別途、統制済み言語横断フィクスチャ（[r17_typeref_rpc_sql_precision.rs](crates/t3-rustgraph/tests/r17_typeref_rpc_sql_precision.rs)）では `rpc_dispatch` セグメントアクションが `7/7`（`100%`、自己ループ `0`、誤検知 `0`）でバインドされます。 v0.5.0（R18 `029958d`、[r18_resident_health_and_inc_speedup.rs](crates/t3-rustgraph/tests/r18_resident_health_and_inc_speedup.rs)）はさらに Rust の crate 横断 `{self as alias}` / 先頭 `::` 再エクスポート（`calls +4` / `ALL +8`、`64.51% -> 64.56%`）を解決し、深さごとの切り詰め前に `callers()` を本番優先整列します（`callers("review_brief", 1, 15)` 本番再現率 `0% -> 100%`、`tools.rs:557` Rank #1）。 v0.7.0（R20 `c5b69c0`、[r20_fields_valuerefs_select_tests.rs](crates/t3-rustgraph/tests/r20_fields_valuerefs_select_tests.rs)）は 4 言語 struct/interface/enum フィールド索引（`0/6 -> 6/6`、crate 横断ガードフィールド `0 -> 1`、汎用短名 `0 FP`）、Rust/JS/ESM 非呼び出し値参照＆静的 `await import('./x')`（`1/13 -> 13/13`、`0 FP`）、および同一関数内の複数行 `callers` 完全保持（`1/3 -> 3/3`、コンパクト `:14,15,16`）を追加し、自リポジトリの全体解決率を `64.36% -> 67.89%`（`+1,700` 解決済みエッジ；正直なトレードオフ：コールドインデックス P50 `+41.42%`、DB `+13.47%`）へ引き上げました。 v0.8.0：リテラルを AST 経由で本文内ヒットにも解決、本番優先順序、ファイル横断の多様性。 |
 | **4. 精密テスト＆ビルド（Test & Build）** | `select_minimal_tests` + R11 Diff 義務解析 | 3 ホップ逆呼び出し追跡＋テストのインポート親和性＋R11 の実 Diff `impact_between` 義務（削除呼び出し元、リネーム後の旧インポート元、言語横断 `routes.ts -> client.ts -> client.test.ts` 契約コンシューマ）を統合し、R11 統制 Diff 義務フィクスチャ上の義務カバレッジと精密テスト再現率を **`0% → 100%`** へ引き上げ。 v0.7.0（R20 `c5b69c0`、[r20_fields_valuerefs_select_tests.rs](crates/t3-rustgraph/tests/r20_fields_valuerefs_select_tests.rs)）はさらに `select_tests` を同一ファイル `#[cfg(test)]`・crate 横断統合テスト・JS/TS・共変契約テストへ拡張（Rust `1/4 -> 4/4` かつ未注釈ヘルパー誤選 `0`；JS/TS `1/6 -> 6/6` かつ `0 FP`）。編集サイクル中に該当テストのみ先行実行してリンク切れ・ビルド失敗を早期遮断し、最終確認で全量ビルドを実行。RustGraph 自身のゼロトラスト CI でも **`539/539`** nextest＋3 回連続ワークスペース soak `0` flake、`clippy -D warnings`、`cargo deny`、および GitHub Actions 3 ジョブ（`ubuntu-latest`、`macos-latest`、`cargo-deny`）全通過を継続検証。 |
 | **5. レビュー＆出荷（Review & Ship）** | `review_brief` + `public_api_guard` + 読み取り専用 Hook | `review_brief` を **`12 KiB` デフォルト**（`--budget 4096` で `<= 4 KB`）に上限化（**`-82.4%` / `5.7×`** 削減。旧 `<= 4 KB` 上限での実測であり、v0.8.0 の既定は 12 KiB）、v0.6.0（R19 `345a38f`）でゼロ劣化優先切り詰め＆重複 `ContractConsumerUpdate` 集約（`×N refs`、`2 KB`・`4 KB` 双方で P0 破壊的 API と未変更直接呼び出し元を **`100%`** 保持）、v0.7.0（R20 `c5b69c0`）でフィールドシグネチャ変更のリスク昇格（`medium -> high`＋`public_api_guard`）および `cochange_peers` の最大 `150` ファイル滑らかな `1/N` 減衰（50 ファイル実機能コミットを的確に再現、160 ファイル一括移行は `0` ノイズ）を追加。単一プロセス `git cat-file --batch` のメモリ内ベースラインにより、公開回帰フィクスチャ上の頻出見逃しバグ 3 類型で **`100%`** 再現率＋`base_files` モードの `public_api_guard` 公開 API 破壊フィクスチャ検出 **`0% → 100%`**（内部呼び出し元が `0` 件でも検知）＋既存ノイズ漏洩 **`0%`**＋コメントのみ変更の誤検知 **`0`**（[r11_diff_context_and_api_guard.rs](crates/t3-rustgraph/tests/r11_diff_context_and_api_guard.rs)）。厳格な Git linked-worktree オーバーレイ隔離＋**`0.20–0.24 ms`** ゼロ書き込み読み取り専用 Hook。 v0.8.0：`-old/+new` Diff ハンク、Top-K 呼び出し元／ガード ±6 行、既定予算 `12 KiB`（`--budget 4096` で `<= 4 KB`）。 |
@@ -391,23 +393,26 @@ Apple Silicon（macOS）の独立隔離ディレクトリで、同一の **598 �
 
 バージョンごとの実測比較表とスキーマ説明は [CHANGELOG.md](CHANGELOG.md) に、リリースゲートとバージョン契約は [docs/RELEASE_POLICY.md](docs/RELEASE_POLICY.md) に記載されています。
 
-### 5. v0.8.0 vs v0.7.0 実測改善（同一マシン複数ループ A/B）
+### 5. v0.8.1 vs v0.8.0 実測改善（同一マシン複数ループ A/B）
 
-同一コーパスで Release バイナリを A/B（正式版 v0.7.0 対 v0.8.0 候補 R29 `fc2df358`、計測時点では未リリース。新鮮インデックスは小規模 Rust で各版 N=15、大規模 2 件は各版 N=5、ウォームは各版 N=15。各新鮮インデックスは空データディレクトリ、OS キャッシュ保持、CLI 直列交互実行）。短命 MCP の数値は単一ペアの補助プローブであり、唯一のリリース証拠ではありません。
+同一マシンでの直列交替 A/B（匿名化済み 503 ファイル / 22,405 シンボル / 107,976 エッジ、`schema_version = 3` 共通。ウォームアップは除外、最近傍ランク P50/P95、ペア差は各ペア v0.8.1 - ベースライン の中央値で正値は劣化）。ベースラインは行ごとに明記します：完全連鎖は v0.8.0 に完全連鎖の計測がないため v0.7.0 と比較し、Hook と単一検索はそれぞれ v0.7.0（100 ペア）と v0.8.0（40 ペア）の両方で、自建 DB と共有ベースライン DB の両条件で計測しました。ネイティブと単独版は別々に集計します。
 
-| ワークロード | v0.7.0 | v0.8.0 | 備考 |
+| ワークロード | ベースライン | v0.8.1 | 備考 |
 |---|---:|---:|---|
-| コールド `index`、79 ファイル Rust | P50 `602.38 ms` | P50 `338.24 ms`（耗時 -43.8%） | 各版 N=15。P95 `2373.2 -> 1104.1 ms` |
-| コールド `index`、455 ファイル多言語 | P50 `3036.1 ms` | P50 `1783.0 ms`（耗時 -41.3%） | 各版 N=5。P95 `3329.6 -> 2466.7 ms` |
-| コールド `index`、645 ファイル Rust+TS linked worktree | P50 `4881.5 ms` | P50 `5042.8 ms`（耗時 +3.3%） | P95 耗時 -14.8%。開示済み、厳密な帰属なし |
-| 4 語 `search`、大規模リポジトリ（15 ラウンド） | P50 `1690.7 ms`、平均 `1671.90 ms` | P50 `307.77 ms`、平均 `306.48 ms`（5.49×） | 1 バッチ対 4 起動。P95 `1953.7 -> 370.56 ms` |
-| 初回 MCP `status`、大規模リポジトリ | `315.97 ms` | `20.91 ms`（15.1×） | 単一ペア短命セッションの補助プローブ |
-| 短命セッション終了時 RSS | `111.6 MiB` | `49.2 MiB`（-55.9%） | 終了瞬間の値でありピーク RSS ではない |
-| プロンプト `hook`、大規模リポジトリ | P50 `44.62 ms` | P50 `58.03 ms` | プロンプト遅延後退を開示。ベア Hook は P50 `4.58 -> 4.43 ms` だが P95 `4.93 -> 5.20 ms`、`<5 ms` 率 `96.7% -> 93.3%` |
-| 広範／スニペットなし P95、大規模リポジトリ | `436.16 / 427.44 ms` | `536.18 / 431.31 ms` | P50 改善にもかかわらず P95 後退を開示 |
-| ディスク SQLite+CSR P50、大規模 Rust+TS | `78,688,256 B`（SQLite のみ） | `108,732,512 B`（+38.2%） | グラフカウント不変。CSR P50 `19,898,464 B` |
+| 緊い予算エビデンス連鎖（`8,000 B`、40 ラウンド） | v0.8.0: 正確アンカー 1 件、参照 0 件、有効 0/40 | 正確アンカー 6 件、参照 4 件、有効 40/40、読み戻し 160/160 | 正確アンカー `1 -> 6`、参照 `0 -> 4` |
+| 完全連鎖 vs v0.7.0（40 ペア） | 単独版 P50 `28.901 ms`、ネイティブ P50 `1862.404 ms` | 単独版 `29.528 ms`、ネイティブ `1852.358 ms` | ペア差 単独版 `+0.373 ms`、ネイティブ `-19.085 ms`。P95 は CHANGELOG 参照 |
+| ネイティブ Hook ミス vs v0.7.0 自建 DB（100 ペア） | P50 `17.987 ms` / P95 `31.032 ms` | P50 `18.558 ms` / P95 `31.329 ms` | ペア差 `+0.698 ms`（劣化を開示） |
+| ネイティブ単一検索ミス vs v0.7.0 自建 DB（100 ペア） | `9.126 / 9.749 ms` | `9.428 / 10.188 ms` | `+0.374 ms` を開示 |
+| ネイティブ Hook vs v0.7.0 同一 DB（100 ペア） | `18.630 / 21.552 ms` | `18.049 / 21.512 ms` | `-0.724 ms` |
+| ネイティブ単一検索 vs v0.7.0 同一 DB（100 ペア） | `9.204 / 10.036 ms` | `9.034 / 9.866 ms` | `-0.076 ms` |
+| ネイティブ Hook vs v0.8.0 自建 DB（40 ペア） | `37.615 / 41.792 ms` | `18.782 / 22.551 ms` | `-19.457 ms` |
+| ネイティブ単一検索 vs v0.8.0 自建 DB（40 ペア） | `29.074 / 30.914 ms` | `9.694 / 10.337 ms` | `-19.386 ms` |
+| ネイティブ Hook vs v0.8.0 同一 DB（40 ペア） | `35.862 / 37.865 ms` | `15.673 / 17.543 ms` | `-20.144 ms` |
+| ネイティブ単一検索 vs v0.8.0 同一 DB（40 ペア） | `28.430 / 30.066 ms` | `9.168 / 10.278 ms` | `-19.092 ms` |
+| 単独版デフォルトパック vs v0.8.0（40 ペア） | `3,422 B`、P50 `43.357 ms` | `4,447 B`、P50 `47.729 ms` | ペア差 `+4.546 ms`（40/40 ペアで劣化）。呼び出し・読み取り・テストとエビデンス 4 件を復旧 |
+| 単独版コールドインデックス vs v0.8.0（10 ペア） | P50 `1492.571 ms` | P50 `1533.986 ms` | ペア差 `+37.960 ms`（8/10 ペアで劣化）。因果の帰属は主張しません |
 
-注記：最近傍ランク P95 は N=5–15 では最大値と一致します。既定コンテキストとエビデンス読み取りの所要時間は、サイズ・内容の異なる実際の応答同士の比較です（v0.8.0 は既定で番号付きコードエビデンスを含みます）。全コーパスでグラフカウントは両バージョン同一でした。SQLite+CSR 合計 P50 は `12,383,763 B`（小規模）と `72,859,989 B`（多言語大規模）に増加——全表は [CHANGELOG.md](CHANGELOG.md) を参照してください。プローブで プローブで渡した `RUSTGRAPH_RESIDENT_BUDGET_MB=1` はクランプされ実効 `16 MiB` となり、それでも退避スラッシングを示しました（ウォーム P50 >220 ms）。既定 `64 MiB` を維持するか引き上げてください。
+備考：ネイティブの各ペアはバイト同一でした（Hook `814 B`、単一検索 `140 B`）。v0.7.0 に対するネイティブ自建 DB の行は依然遅く、ベースライン回復とは主張しません。回復したのは同一 DB の行のみです。単一 ASCII ミスは正確 SQL／FTS5／分割トークン FTS5 で解決して全走査を省略するため、中置・コメントのみ・フィールド横断の部分一致でしか当たらない結果は失われる可能性があります。全 P95 と残りの単独版ガードレールを含む完全な表は [CHANGELOG.md](CHANGELOG.md) を参照してください。`store.rs` は無変更で、`t3-rustgraph` は `0.1.0` のまま、`schema_version = 3`、MCP ツール 12 件、`unsafe` は `0` 件、既存 DB は読み取り専用で移行不要です。
 
 ## ワークスペース構成とストレージ
 
