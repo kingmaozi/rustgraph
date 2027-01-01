@@ -160,6 +160,8 @@ pub struct ReviewExtras {
     pub audit_hints: Vec<String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub inline_snippets: Vec<EvidenceSnippet>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub snippet_changes: BTreeMap<String, u32>,
 }
 impl std::ops::DerefMut for ReviewBrief {
     fn deref_mut(&mut self) -> &mut Self::Target {
@@ -475,6 +477,23 @@ pub fn review_brief(
     base: Option<ContextView<'_>>,
     req: &ReviewBriefRequest,
 ) -> T3Result<ReviewBrief> {
+    review_brief_with_metadata_limit(head, base, req, usize::MAX)
+}
+
+/// Retain the single-file JSON summary size while expanding the source budget.
+pub fn compact_review_brief(
+    head: ContextView<'_>,
+    req: &ReviewBriefRequest,
+) -> T3Result<ReviewBrief> {
+    review_brief_with_metadata_limit(head, None, req, inline::metadata_budget(6144, true, 38))
+}
+
+fn review_brief_with_metadata_limit(
+    head: ContextView<'_>,
+    base: Option<ContextView<'_>>,
+    req: &ReviewBriefRequest,
+    metadata_limit: usize,
+) -> T3Result<ReviewBrief> {
     let _head = pin(head)?;
     let _base = base.map(pin).transpose()?;
     let mut changes = req.changes.clone();
@@ -552,7 +571,7 @@ pub fn review_brief(
             is_exported: s.is_exported,
         })
         .collect();
-    let (alerts, siblings, cross_crate_callees, signals) = with_adapter(head, |a| {
+    let (alerts, siblings, cross_crate_callees, signals, selected) = with_adapter(head, |a| {
         let files = paths
             .iter()
             .map(|p| Ok((p.clone(), a.symbols_in_file(p)?)))
@@ -581,6 +600,11 @@ pub fn review_brief(
             siblings(a, &files, &modified_ids)?,
             cross_callees(a, &files, &modified_ids, &mut obs)?,
             signals::collect(head, a, &files, &changed_symbols, &changes)?,
+            if req.inline_snippets {
+                inline::review_refs(a, &files, &modified_ids, &changes)?
+            } else {
+                Vec::new()
+            },
         ))
     })?;
     let omitted_counts = compact_consumers(&mut obs);
@@ -630,25 +654,50 @@ pub fn review_brief(
     };
     let max_cap = if req.inline_snippets { 16384 } else { 8192 };
     let budget = req.budget_bytes.clamp(512, max_cap);
-    // Select source before trimming so a dropped declaration is still readable.
-    let refs = if req.inline_snippets {
-        with_adapter(head, |a| inline::review_refs(a, &brief, &changes))?
+    let mut refs = Vec::new();
+    for (r, line) in selected {
+        if budget >= 3000 {
+            brief.snippet_changes.insert(r.id.clone(), line);
+        }
+        refs.push(r);
+    }
+    // Large briefs reserve space for the selected source first. Return unused
+    // space to callers and obligations instead of truncating a short review.
+    let reserve_source = budget > 8192 && !refs.is_empty() && metadata_limit >= budget;
+    if reserve_source {
+        let percent = 30 + 10 * refs.len().saturating_sub(1);
+        let floor = inline::metadata_budget(budget, true, percent);
+        let occupied = brief.sync_bytes()?.min(floor);
+        // Reserve bounded independent space for audit hints before
+        // allocating source: fit() adds metadata back up to its target,
+        // so without the reserve it would fill the budget and starve
+        // hints, while attaching hints first at usize::MAX let fit()
+        // evict callers/obligations/breaking exports/alerts for them.
+        // attach(budget) after the fit only ever drops a non-breaking
+        // changed symbol or the hint itself.
+        const HINT_RESERVE: usize = 2048;
+        brief.inline_snippets =
+            inline::read_shared(head, &refs, budget.saturating_sub(occupied + HINT_RESERVE))?;
+        brief.fit(budget - HINT_RESERVE)?;
+        signals.attach(&mut brief, budget)?;
+        brief.fit(budget)?;
     } else {
-        Vec::new()
-    };
-    let reserve_percent = if budget > 8192 { 30 } else { 38 };
-    brief.fit(inline::metadata_budget(
-        budget,
-        req.inline_snippets,
-        reserve_percent,
-    ))?;
+        let metadata = inline::metadata_budget(budget, req.inline_snippets, 38).min(metadata_limit);
+        brief.fit(metadata)?;
+        signals.attach(&mut brief, budget)?;
+        if !refs.is_empty() {
+            brief.inline_snippets =
+                inline::read_shared(head, &refs, budget.saturating_sub(brief.estimated_bytes))?;
+        }
+    }
     order_for_budget(&mut brief.unresolved_obligations);
     if !refs.is_empty() {
-        brief.inline_snippets =
-            inline::read(head, &refs, budget.saturating_sub(brief.estimated_bytes))?;
+        let extras = &mut brief.omitted_counts.extras;
+        extras
+            .snippet_changes
+            .retain(|id, _| extras.inline_snippets.iter().any(|s| s.id == *id));
         brief.sync_bytes()?;
     }
-    signals.attach(&mut brief, budget)?;
     Ok(brief)
 }
 
@@ -1521,10 +1570,21 @@ impl ReviewBrief {
             .partition_point(|c| c.depth == 1 && c.edge_kind != "rpc_dispatch");
         trim!(unmodified_callers, direct);
         trim!(unresolved_obligations, normal_floor);
+        if !self.inline_snippets.is_empty() {
+            // Preserve a direct caller and an obligation even under a large API diff.
+            trim!(changed_symbols, 1);
+            trim!(incremental_arch_alerts, 1);
+        }
         trim!(unmodified_callers, direct.min(1));
         trim!(unresolved_obligations, normal_floor.min(1));
         trim!(changed_symbols, 1);
         trim!(incremental_arch_alerts, 1);
+        // Heuristic hints are reclaimed before the last core rows.
+        while self.audit_hints.pop().is_some() {
+            if self.sync_bytes()? <= budget {
+                return Ok(());
+            }
+        }
         trim!(unmodified_callers, 0);
         trim!(unresolved_obligations, 0);
         trim!(changed_symbols, 0);
@@ -1601,9 +1661,24 @@ fn append_section(
 
 /// Render evidence in review order and cut only at UTF-8 boundaries.
 pub fn format_review_brief(b: &ReviewBrief, max_bytes: usize) -> String {
-    let limit = inline::metadata_budget(max_bytes, !b.inline_snippets.is_empty(), 38);
-    let mut s = render_metadata(b, limit);
-    inline::append(&mut s, max_bytes, &b.inline_snippets, b.ranges());
+    // Guarantee the title and risk metadata a bounded share first, as in
+    // format_context_pack_v3. metadata_budget only reserves its 38%
+    // evidence share at >= 3000 bytes, so apply the same reserve below.
+    let metadata_cap = if b.inline_snippets.is_empty() {
+        max_bytes
+    } else if max_bytes >= 3000 {
+        inline::metadata_budget(max_bytes, true, 38)
+    } else {
+        max_bytes - (max_bytes / 100 * 38 + max_bytes % 100 * 38 / 100)
+    };
+    let mut s = render_metadata(b, metadata_cap);
+    inline::append(
+        &mut s,
+        max_bytes,
+        &b.inline_snippets,
+        Some(&b.snippet_changes),
+        b.ranges(),
+    );
     for hint in &b.audit_hints {
         if s.len() + hint.len() + 4 <= max_bytes {
             s.push_str(&format!("\n- {hint}\n"));

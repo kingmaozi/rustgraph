@@ -13,6 +13,21 @@ pub struct SearchMatch {
     pub symbol: SymbolHit,
     #[serde(rename = "matchLine", skip_serializing_if = "Option::is_none")]
     pub match_line: Option<u32>,
+    #[serde(skip)]
+    pub(crate) preview: String,
+    #[serde(rename = "matchLines", skip_serializing_if = "Vec::is_empty")]
+    pub match_lines: Vec<u32>,
+}
+
+impl SearchMatch {
+    fn indexed(symbol: SymbolHit) -> Self {
+        Self {
+            symbol,
+            match_line: None,
+            preview: String::new(),
+            match_lines: Vec::new(),
+        }
+    }
 }
 
 fn literal(q: &str) -> bool {
@@ -76,38 +91,46 @@ fn anchor(path: &str, lang: &str, line: u32, test: bool) -> SymbolHit {
     }
 }
 
+struct Scan {
+    sha: String,
+    source: String,
+    sites: Vec<(u32, bool, usize)>,
+}
+
 struct Pattern<'a> {
     query: &'a str,
     words: Vec<&'a str>,
 }
 impl Pattern<'_> {
-    fn scan(
-        &self,
-        guard: &t3_core::SafePathGuard,
-        path: &str,
-    ) -> Option<(String, Vec<(u32, bool)>)> {
+    fn scan(&self, guard: &t3_core::SafePathGuard, path: &str) -> Option<Scan> {
         let bytes = guard
             .read_regular_limited(Path::new(path), MAX_SOURCE_FILE_BYTES)
             .ok()?;
         if bytes.contains(&0) {
             return None;
         }
-        let src = std::str::from_utf8(&bytes).ok()?;
+        let src = String::from_utf8(bytes).ok()?;
         if self.words.is_empty() && !src.contains(self.query) {
             return None;
         }
         let mut sites = Vec::new();
-        for (i, line) in src.lines().enumerate() {
+        let mut offset = 0;
+        for (i, line) in src.split_inclusive('\n').enumerate() {
             let exact = line.contains(self.query);
             if exact || self.words.iter().any(|w| line.contains(w)) {
-                sites.push((i as u32 + 1, exact));
+                sites.push((i as u32 + 1, exact, offset));
             }
+            offset += line.len();
         }
         if sites.is_empty() {
             return None;
         }
-        sites.sort_by_key(|&(_, exact)| !exact);
-        Some((sha256_hex(&bytes), sites))
+        sites.sort_by_key(|&(_, exact, _)| !exact);
+        Some(Scan {
+            sha: sha256_hex(src.as_bytes()),
+            source: src,
+            sites,
+        })
     }
 }
 
@@ -144,13 +167,10 @@ pub(super) fn search(
         return Ok(hits
             .into_iter()
             .take(limit)
-            .map(|symbol| SearchMatch {
-                symbol,
-                match_line: None,
-            })
+            .map(SearchMatch::indexed)
             .collect());
     }
-    let mut rows = Vec::new();
+    let mut rows = Vec::<(_, SearchMatch)>::new();
     let mut seen = HashSet::new();
     let root = match view {
         ContextView::Store(g) => &g.project_root,
@@ -181,15 +201,17 @@ pub(super) fn search(
                 .map(|(p, _)| pattern.scan(&guard, p))
                 .collect();
             for ((path, l), result) in batch.iter().zip(found) {
-                let Some((sha, sites)) = result else { continue };
+                let Some(Scan { sha, source, sites }) = result else {
+                    continue;
+                };
                 if a.file_sha(path)?.as_ref() != Some(&sha) {
                     continue;
                 }
                 let symbols = a.symbols_in_file(path)?;
                 let mut counts = [[0; 2]; 2];
                 let file_test = is_test_rel_path(path);
-                let mut local = HashSet::new();
-                for (line, exact) in sites {
+                let mut local = HashMap::<_, usize>::new();
+                for (line, exact, offset) in sites {
                     let owner = symbols
                         .iter()
                         .filter(|s| {
@@ -221,7 +243,15 @@ pub(super) fn search(
                         continue;
                     }
                     let n = &mut counts[usize::from(test)][usize::from(!exact)];
-                    if *n >= limit || owner.is_some_and(|s| !local.insert(&s.id)) {
+                    if let Some(&idx) = owner.and_then(|s| local.get(&s.id)) {
+                        let prev = &mut rows[idx].1;
+                        if prev.match_lines.is_empty() {
+                            prev.match_lines.extend(prev.match_line);
+                        }
+                        prev.match_lines.push(line);
+                        continue;
+                    }
+                    if *n >= limit || exact_files == limit {
                         continue;
                     }
                     let mut symbol = owner
@@ -231,20 +261,28 @@ pub(super) fn search(
                     if hits.iter().any(|h| h.id == symbol.id) {
                         seen.insert(symbol.id.clone());
                     }
+                    if let Some(s) = owner {
+                        local.insert(&s.id, rows.len());
+                    }
                     rows.push((
                         (test, !definition(&symbol, q), !exact, *n),
                         SearchMatch {
                             symbol,
                             match_line: Some(line),
+                            match_lines: Vec::new(),
+                            preview: crate::format::preview(
+                                source[offset..].lines().next().unwrap_or_default(),
+                            ),
                         },
                     ));
                     *n += 1;
                     if !test && exact && *n == 1 {
                         exact_files += 1;
-                        if exact_files == limit {
-                            break 'scan;
-                        }
                     }
+                }
+                // Finish the last owner’s line list without admitting further hits.
+                if exact_files == limit {
+                    break 'scan;
                 }
             }
             rows.sort_by_key(|r| r.0);
@@ -258,10 +296,7 @@ pub(super) fn search(
             let test = prefer_prod && is_test_symbol(&symbol);
             rows.push((
                 (test, !definition(&symbol, q), false, limit),
-                SearchMatch {
-                    symbol,
-                    match_line: None,
-                },
+                SearchMatch::indexed(symbol),
             ));
         }
     }

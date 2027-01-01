@@ -24,7 +24,7 @@ const TOOLS: [(&str, &str, &[&str], &[&str]); 12] = [
     ),
     (
         "search",
-        "Find symbols by name, path or terms. Use withBody for up to three bodies",
+        "Search symbols or literals with one-line Markdown previews. Use withBody for at most two bodies (6 KiB total)",
         &["query"],
         &["lang", "kind", "limit", "with_body", "format"],
     ),
@@ -85,7 +85,7 @@ const TOOLS: [(&str, &str, &[&str], &[&str]); 12] = [
     ),
     (
         "review_brief",
-        "Review ranges or a working tree diff. Top-3 source snippets are on by default. Set inline_snippets: false to disable. Batch additional refs in one read_evidence call",
+        "Review ranges or a working tree diff. Up to four changed source snippets are on by default. Set inline_snippets: false to disable. Batch additional refs in one read_evidence call",
         &[],
         &[
             "changes",
@@ -243,8 +243,8 @@ fn aliases(key: &str) -> &'static [&'static str] {
         "include_diff" => &["includeDiff"],
         "base_ref" => &["baseRef"],
         "max_tests" => &["maxTests"],
-        "max_total_bytes" => &["maxTotalBytes"],
-        "max_bytes_per_snippet" => &["maxBytesPerSnippet"],
+        "max_total_bytes" => &["maxTotalBytes", "maxBytes"],
+        "max_bytes_per_snippet" => &["maxBytesPerSnippet", "maxPerSnippet"],
         "prev_stamps" => &["prevStamps"],
         "max_modules" => &["maxModules"],
         "max_hubs" => &["maxHubs"],
@@ -679,7 +679,10 @@ impl Session {
                 if !markdown {
                     return encode(json!({"hits":hits,"inlineSnippets":snippets}));
                 }
-                let mut text = format::search(&hits);
+                let mut text = graph::format::format_body_index_markdown(
+                    &hits,
+                    graph::format::DEFAULT_TOOL_MARKDOWN_BUDGET_BYTES,
+                );
                 if !snippets.is_empty() {
                     text.push('\n');
                     text.push_str(&graph::format_read_evidence_markdown(
@@ -731,17 +734,20 @@ impl Session {
             ),
             "context_pack" => pack(view, a, root, auto_diff),
             "read_evidence" => {
-                let budget = size(a.max_total_bytes, 32768);
+                // Core uses zero as a fair-share sentinel. At the tool boundary
+                // an explicit zero per snippet means no source bytes.
+                let budget = if a.max_bytes_per_snippet == Some(0) {
+                    0
+                } else {
+                    size(a.max_total_bytes, 32_768)
+                };
                 context::expand_points(view, &mut a.refs, &a.points)?;
                 let report = graph::read_evidence_fair(
                     id.canonical_root(),
                     &a.refs,
                     &a.prev_stamps,
                     budget,
-                    size(
-                        a.max_bytes_per_snippet,
-                        if a.points.is_empty() { 4096 } else { budget },
-                    ),
+                    size(a.max_bytes_per_snippet, 16_384),
                 )?;
                 if markdown {
                     Ok(format::evidence(&report, budget))
@@ -882,7 +888,7 @@ fn review(view: ContextView<'_>, a: Args, root: &Path, auto_diff: bool) -> Resul
         budget_bytes: size(
             a.budget_bytes,
             if inline_snippets {
-                6144
+                12_288
             } else {
                 d.budget_bytes
             },
@@ -891,7 +897,20 @@ fn review(view: ContextView<'_>, a: Args, root: &Path, auto_diff: bool) -> Resul
         max_tests: size(a.max_tests, d.max_tests),
         ..d
     };
-    let brief = graph::review_brief(view, None, &req)?;
+    // Preserve the compact single-file JSON summary. Extra default space
+    // belongs to source and alerts; explicit budgets control the entire brief.
+    let brief = if a.format == "json"
+        && inline_snippets
+        && a.budget_bytes.is_none()
+        && req
+            .changes
+            .windows(2)
+            .all(|p| p[0].rel_path == p[1].rel_path)
+    {
+        context::compact_review_brief(view, &req)?
+    } else {
+        graph::review_brief(view, None, &req)?
+    };
     if a.format == "json" {
         encode(brief)
     } else {

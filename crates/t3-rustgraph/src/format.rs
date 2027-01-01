@@ -74,13 +74,66 @@ fn symbol(s: &SymbolHit) -> String {
     }
     line
 }
+pub(crate) fn preview(line: &str) -> String {
+    let mut out = String::new();
+    for word in line.split_whitespace() {
+        if !out.is_empty() {
+            out.push(' ');
+        }
+        let room = 100 - out.len();
+        out.push_str(&word[..word.floor_char_boundary(room.min(word.len()))]);
+        if word.len() >= room {
+            break;
+        }
+    }
+    out
+}
+
 pub fn format_matches_markdown(items: &[crate::context::SearchMatch], max_bytes: usize) -> String {
+    match_index(items, max_bytes, false)
+}
+
+pub fn format_body_index_markdown(
+    items: &[crate::context::SearchMatch],
+    max_bytes: usize,
+) -> String {
+    match_index(items, max_bytes, true)
+}
+
+fn match_index(items: &[crate::context::SearchMatch], max_bytes: usize, bodies: bool) -> String {
     bounded(
         rows(items, "No symbols found.", |m| {
-            let mut row = symbol(&m.symbol);
-            if let Some(line) = m.match_line {
-                row.push_str(&format!(" · match {}:L{line}", m.symbol.rel_path));
+            let s = &m.symbol;
+            let mut row = String::new();
+            if s.line_start == s.line_end && m.match_line.is_none() {
+                row.push_str(&format!("{}:{}-{} ", s.rel_path, s.line_start, s.line_end));
             }
+            row.push_str(&format!("{}:L{}-L{}", s.rel_path, s.line_start, s.line_end));
+            let use_signature = m.preview.is_empty()
+                || (bodies && crate::query::priority::is_test_symbol(s) && !s.signature.is_empty());
+            let code = if use_signature {
+                preview(&s.signature)
+            } else {
+                m.preview.clone()
+            };
+            if s.kind != "line" && !code.contains(&s.name) {
+                row.push_str(&format!(" {}", s.qualified_name));
+            }
+            if let Some(line) = m.match_line {
+                if line != s.line_start || (bodies && !m.match_lines.is_empty()) {
+                    row.push_str(&format!(" · match {}:L{line}", s.rel_path));
+                }
+                if bodies {
+                    for other in m.match_lines.iter().skip(1) {
+                        row.push_str(&format!(",L{other}"));
+                    }
+                }
+            }
+            row.push_str(" — ");
+            // Target 2.5 KB at the default limit, retaining the location
+            // and at least a short preview even for unusually long paths.
+            let room = (2500 / items.len()).saturating_sub(row.len() + 3).max(32);
+            row.push_str(&code[..code.floor_char_boundary(room.min(code.len()))]);
             row
         }),
         max_bytes,
@@ -288,7 +341,7 @@ pub fn format_read_evidence_markdown(r: &crate::ReadEvidenceReport, max_bytes: u
             "### {}:L{}-L{} [{}]",
             s.rel_path, s.line_start, s.line_end, s.status
         );
-        if s.status == "ok"
+        if matches!(s.status.as_str(), "ok" | "truncated")
             && let Some(content) = &s.content
         {
             let longest = content

@@ -1156,7 +1156,7 @@ pub fn format_context_pack_v3(pack: &ContextPackV3, max_bytes: usize) -> String 
                 .iter()
                 .map(|a| (a.rel_path.as_str(), a.line_start, a.line_end)),
         );
-    inline::append(&mut out, total, &pack.inline_snippets, refs);
+    inline::append(&mut out, total, &pack.inline_snippets, None, refs);
     out
 }
 #[test]

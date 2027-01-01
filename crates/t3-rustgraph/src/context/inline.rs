@@ -139,51 +139,82 @@ pub fn search_bodies(view: ContextView<'_>, hits: &[SymbolHit]) -> T3Result<Vec<
 
 fn search_refs(
     view: ContextView<'_>,
-    hits: Vec<(&SymbolHit, Option<u32>)>,
+    mut hits: Vec<(&SymbolHit, Option<u32>)>,
     query: &str,
 ) -> T3Result<Vec<EvidenceSnippet>> {
+    let tests = crate::query::priority::wants_tests(query);
+    if !tests && hits.iter().any(|(s, _)| !review_brief::is_test_symbol(s)) {
+        hits.retain(|(s, _)| !review_brief::is_test_symbol(s));
+    }
+    // Exact definitions outrank literal/comment scans across score scales
+    // (indexed definitions score <= 149, scans score 150); scores only
+    // order hits within the same definition layer, ties stay stable.
+    let q = query.trim();
+    hits.sort_by(|(a, _), (b, _)| {
+        recall::definition(b, q)
+            .cmp(&recall::definition(a, q))
+            .then_with(|| {
+                b.score
+                    .unwrap_or_default()
+                    .total_cmp(&a.score.unwrap_or_default())
+            })
+    });
+    let mut seen = HashSet::new();
     with_adapter(view, |a| {
         let mut refs = Vec::new();
-        for (s, line) in slots(hits, query, crate::query::priority::wants_tests(query), 3) {
-            if let Some(r) = body(a, s, line.unwrap_or(s.line_start), 80)? {
+        for (s, line) in hits {
+            if seen.insert((&s.rel_path, &s.name, s.line_start))
+                && let Some(r) = body(a, s, line.unwrap_or(s.line_start), 70)?
+            {
                 refs.push(r);
+                if refs.len() == 2 {
+                    break;
+                }
             }
         }
-        read(view, &refs, 32_768)
+        read_shared(view, &refs, 6144)
     })
 }
 
 pub(super) fn review_refs(
     a: &dyn ContextAdapter,
-    brief: &ReviewBrief,
+    files: &BTreeMap<String, Vec<SymbolHit>>,
+    modified: &HashSet<&str>,
     changes: &[ChangedRange],
-) -> T3Result<Vec<EvidenceRef>> {
-    let mut out = Vec::new();
-    let mut files = HashMap::new();
-    let mut seen = HashSet::new();
-    for (p, l, _) in brief.ranges() {
-        if is_test_rel_path(p) {
-            continue;
-        }
-        if !files.contains_key(p) {
-            files.insert(p, a.symbols_in_file(p)?);
-        }
-        let Some(s) = covering(&files[p], l) else {
-            continue;
-        };
-        if review_brief::is_test_symbol(s) || !seen.insert(s.id.clone()) {
-            continue;
-        }
-        let focus = changes
+) -> T3Result<Vec<(EvidenceRef, u32)>> {
+    let mut candidates = Vec::new();
+    for (path, symbols) in files {
+        let mut changed = symbols
             .iter()
-            .filter(|c| c.rel_path == p)
-            .map(|c| c.new_line_start)
-            .find(|line| (s.line_start..=s.line_end).contains(line))
-            .unwrap_or(l);
-        if let Some(r) = body(a, s, focus, 100)? {
-            out.push(r);
+            .filter(|s| modified.contains(s.id.as_str()) && !review_brief::is_test_symbol(s))
+            .collect::<Vec<_>>();
+        changed.sort_by_key(|s| !matches!(s.kind.as_str(), "function" | "method"));
+        for (slot, s) in changed.into_iter().take(2).enumerate() {
+            let line = changes
+                .iter()
+                .filter(|c| {
+                    c.rel_path == *path
+                        && c.new_line_start <= s.line_end
+                        && c.new_line_end >= s.line_start
+                })
+                .map(|c| c.new_line_start.max(s.line_start))
+                .min()
+                .unwrap_or(s.line_start);
+            candidates.push((
+                !matches!(s.kind.as_str(), "function" | "method"),
+                slot,
+                s,
+                line,
+            ));
         }
-        if out.len() == MAX_SNIPPETS {
+    }
+    candidates.sort_by_key(|&(other, slot, _, _)| (other, slot));
+    let mut out = Vec::new();
+    for (_, _, s, line) in candidates {
+        if let Some(r) = body(a, s, line, 100)? {
+            out.push((r, line));
+        }
+        if out.len() == 4 {
             break;
         }
     }
@@ -194,6 +225,23 @@ pub(super) fn read(
     view: ContextView<'_>,
     refs: &[EvidenceRef],
     left: usize,
+) -> T3Result<Vec<EvidenceSnippet>> {
+    read_inner(view, refs, left, false)
+}
+
+pub(super) fn read_shared(
+    view: ContextView<'_>,
+    refs: &[EvidenceRef],
+    left: usize,
+) -> T3Result<Vec<EvidenceSnippet>> {
+    read_inner(view, refs, left, true)
+}
+
+fn read_inner(
+    view: ContextView<'_>,
+    refs: &[EvidenceRef],
+    left: usize,
+    share: bool,
 ) -> T3Result<Vec<EvidenceSnippet>> {
     let root = match view {
         ContextView::Store(g) => &g.project_root,
@@ -206,8 +254,13 @@ pub(super) fn read(
     let mut left = left.saturating_sub(r#","inlineSnippets":[]"#.len() + 2);
     let ranges = &refs[..n];
     let report = read_evidence_fair(root, ranges, &BTreeMap::new(), left * n, left)?;
+    let mut pending: Vec<_> = report.snippets.into_iter().enumerate().collect();
+    if share {
+        // Charge small bodies first and redistribute unused space to larger bodies.
+        pending.sort_by_key(|(_, s)| s.content.as_ref().map_or(0, String::len));
+    }
     let mut out = Vec::new();
-    for (i, mut snippet) in report.snippets.into_iter().enumerate() {
+    for (pos, (i, mut snippet)) in pending.into_iter().enumerate() {
         let Some(mut raw) = snippet.content.take() else {
             continue;
         };
@@ -220,9 +273,14 @@ pub(super) fn read(
             snippet.stamp = format!("{}:{}-{end}", ranges[i].file_sha, snippet.line_start);
         }
         if ranges[i].reason.starts_with("[L") {
-            raw = format!("{}\n{raw}", ranges[i].reason);
+            let reason = &ranges[i].reason;
+            if share {
+                raw = format!("{}\n{raw}", crate::format::preview(reason));
+            } else {
+                raw = format!("{reason}\n{raw}");
+            }
         }
-        let quota = left;
+        let quota = if share { left / (n - pos) } else { left };
         // Replace null with a quoted JSON string and charge one array separator.
         let overhead = json_len(&snippet)? - "null".len() + 1;
         let mut room = quota.saturating_sub(overhead);
@@ -230,7 +288,7 @@ pub(super) fn read(
             continue;
         }
         if json_len(&raw)? > room {
-            if !out.is_empty() {
+            if !share && !out.is_empty() {
                 continue;
             }
             snippet.status = "truncated".into();
@@ -248,15 +306,17 @@ pub(super) fn read(
         }
         snippet.content = Some(raw);
         left -= json_len(&snippet)? + 1;
-        out.push(snippet);
+        out.push((i, snippet));
     }
-    Ok(out)
+    out.sort_by_key(|(i, _)| *i);
+    Ok(out.into_iter().map(|(_, s)| s).collect())
 }
 
 pub(super) fn append<'a>(
     out: &mut String,
     max: usize,
     snippets: &[EvidenceSnippet],
+    changes: Option<&BTreeMap<String, u32>>,
     mut refs: impl Iterator<Item = (&'a str, u32, u32)>,
 ) {
     let mut shown = Vec::new();
@@ -268,8 +328,12 @@ pub(super) fn append<'a>(
         } else {
             ""
         };
+        let label = changes
+            .and_then(|lines| lines.get(&s.id))
+            .map(|line| format!(" · changed L{line}"))
+            .unwrap_or_default();
         let prefix = format!(
-            "{heading}\n### {}:L{}-L{}\n```\n",
+            "{heading}\n### {}:L{}-L{}{label}\n```\n",
             s.rel_path, s.line_start, s.line_end
         );
         let suffix = "\n```\n";
