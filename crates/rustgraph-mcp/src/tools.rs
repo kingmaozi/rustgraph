@@ -594,7 +594,22 @@ impl Session {
                 || (matches!(name, "context_pack" | "select_tests")
                     && (a.include_diff || a.base_ref.is_some())));
         if auto_diff {
-            a.changes = diff::changes(root, a.base_ref.as_deref())?;
+            a.changes = match diff::changes(root, a.base_ref.as_deref()) {
+                Err(_)
+                    if name == "review_brief"
+                        && a.base_ref
+                            .as_deref()
+                            .is_some_and(|base| diff::missing_parent(root, base)) =>
+                {
+                    let hint = "No parent commit available for this diff (root commit or shallow clone). Try context-pack --query <term> or search --with-body <term>.";
+                    return if a.format == "json" {
+                        encode(json!({"hint":hint}))
+                    } else {
+                        Ok(hint.into())
+                    };
+                }
+                result => result?,
+            };
         }
         let current = storage::probe(&self.data, id)?;
         if self.database.is_some() && self.database != current {
@@ -656,14 +671,11 @@ impl Session {
             "search" => {
                 let lang = a.lang.as_deref();
                 let kind = a.kind.as_deref();
-                let hits = match view {
-                    ContextView::Resident(g) => g.search(&a.query, lang, kind, limit),
-                    ContextView::Store(g) => g.search(&a.query, lang, kind, limit)?,
-                };
+                let hits = context::search_matches(view, &a.query, lang, kind, limit)?;
                 if !a.with_body {
                     return render(markdown, format::search, &hits);
                 }
-                let snippets = context::search_bodies(view, &hits)?;
+                let snippets = context::match_bodies(view, &hits, &a.query)?;
                 if !markdown {
                     return encode(json!({"hits":hits,"inlineSnippets":snippets}));
                 }

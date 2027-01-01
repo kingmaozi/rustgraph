@@ -159,6 +159,7 @@ pub(crate) struct InheritedRebindings {
     edge_override_paths: HashSet<String>,
     overlay_to_bases: HashMap<String, Vec<String>>,
     pub(crate) hidden: HashSet<String>,
+    pub(crate) rebound_tests: HashSet<String>,
 }
 impl InheritedRebindings {
     pub(crate) fn has_override(&self, path: &str) -> bool {
@@ -272,7 +273,7 @@ impl InheritedRebindings {
                 }
             }
         }
-        for group in groups.into_values() {
+        for ((path, name, _), group) in groups {
             for originals in group.old.into_values() {
                 // Reserve exact matches before allowing a changed signature to take a slot.
                 let mut available = vec![true; group.live.len()];
@@ -304,7 +305,10 @@ impl InheritedRebindings {
                 }
                 for ((id, _, _), slot) in originals.into_iter().zip(matches) {
                     if let Some(i) = slot {
-                        let target = &group.live[i].0;
+                        let (target, signature, _) = &group.live[i];
+                        if crate::query::priority::test_parts(&path, &name, signature) {
+                            out.rebound_tests.insert(target.clone());
+                        }
                         out.base_to_overlay.insert(id.clone(), target.clone());
                         out.overlay_to_bases
                             .entry(target.clone())

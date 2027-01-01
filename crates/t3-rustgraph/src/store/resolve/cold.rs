@@ -155,19 +155,48 @@ pub(crate) fn insert_cold(
         }
         Some((kind, (sym, sym.map(|s| s.file.as_str()))))
     };
-    let targets: Vec<_> = if let Some(pool) = pool {
-        pool.install(|| (0..edges.len()).into_par_iter().map(resolve).collect())
-    } else {
-        (0..edges.len()).map(resolve).collect()
+    // Rebuilding the text index only reads the already inserted symbols.
+    // Keep SQLite on the caller thread and overlap the in-memory resolution.
+    let rebuild = || {
+        tx.execute_batch("INSERT INTO cg_symbols_fts(cg_symbols_fts) VALUES('rebuild')")
+            .map_err(sqlite_err)
     };
-    let mut ids: Vec<_> = index
-        .symbols
-        .values()
-        .flatten()
-        .map(|s| s.id.as_str())
-        .collect();
-    ids.sort_unstable();
-    ids.dedup();
+    let sorted_ids = || {
+        let mut ids: Vec<_> = index
+            .symbols
+            .values()
+            .flatten()
+            .map(|s| s.id.as_str())
+            .collect();
+        ids.sort_unstable();
+        ids.dedup();
+        ids
+    };
+    let (targets, ids) = if let Some(pool) = pool {
+        std::thread::scope(|scope| {
+            let worker = scope.spawn(|| {
+                pool.install(|| {
+                    rayon::join(
+                        || {
+                            (0..edges.len())
+                                .into_par_iter()
+                                .map(resolve)
+                                .collect::<Vec<_>>()
+                        },
+                        sorted_ids,
+                    )
+                })
+            });
+            let status = rebuild();
+            let result = worker
+                .join()
+                .map_err(|_| T3Error::Other("cold resolution worker failed".into()))?;
+            status.map(|()| result)
+        })?
+    } else {
+        rebuild()?;
+        ((0..edges.len()).map(resolve).collect(), sorted_ids())
+    };
     let mut graph = rank::ColdGraph {
         ids,
         edges: Vec::with_capacity(edges.len()),

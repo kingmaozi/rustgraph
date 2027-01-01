@@ -773,14 +773,7 @@ fn exports(
         })
         .collect())
 }
-pub(super) fn is_test_symbol(s: &SymbolHit) -> bool {
-    is_test_rel_path(&s.rel_path)
-        || test_select::test_attribute(&s.signature)
-        || s.signature.contains("#[cfg(test)]")
-        || s.qualified_name
-            .split([':', '.'])
-            .any(|part| part == "tests" || part.starts_with("test_"))
-}
+pub(super) use crate::query::priority::is_test_symbol;
 
 fn production_function(s: &SymbolHit) -> bool {
     matches!(s.kind.as_str(), "function" | "method") && !is_test_symbol(s)

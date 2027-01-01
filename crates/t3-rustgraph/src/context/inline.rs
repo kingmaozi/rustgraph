@@ -71,7 +71,10 @@ pub(super) fn body(
     };
     let (start, end) = (s.line_start, s.line_end);
     let mut r = EvidenceRef::from_line_range(&s.rel_path, start, end);
-    if end.saturating_sub(start) >= cap {
+    if s.kind == "line" {
+        r.line_start = hit.saturating_sub(5).max(1);
+        r.line_end = hit.saturating_add(5);
+    } else if end.saturating_sub(start) >= cap {
         let focus = hit.clamp(start, end);
         r.line_start = focus.saturating_sub(7).max(start);
         r.line_end = focus.saturating_add(14).min(end);
@@ -82,11 +85,67 @@ pub(super) fn body(
     Ok(Some(r))
 }
 
+pub(super) fn slots<'a>(
+    mut candidates: Vec<(&'a SymbolHit, Option<u32>)>,
+    query: &str,
+    explicit: bool,
+    limit: usize,
+) -> Vec<(&'a SymbolHit, Option<u32>)> {
+    if !explicit
+        && candidates
+            .iter()
+            .any(|(s, _)| !review_brief::is_test_symbol(s))
+    {
+        candidates.retain(|(s, _)| !review_brief::is_test_symbol(s));
+    }
+    candidates.sort_by_key(|(s, line)| {
+        (
+            !recall::definition(s, query.trim()),
+            line.is_none(),
+            !matches!(s.kind.as_str(), "function" | "method"),
+        )
+    });
+    let mut counts = HashMap::new();
+    let mut ranked = Vec::new();
+    for (s, line) in candidates {
+        let count = counts.entry(&s.rel_path).or_insert(0);
+        ranked.push((*count, (s, line)));
+        *count += 1;
+    }
+    ranked.sort_by_key(|r| r.0);
+    ranked
+        .into_iter()
+        .filter(|r| counts.len() < 2 || r.0 < 2)
+        .take(limit)
+        .map(|r| r.1)
+        .collect()
+}
+
+pub fn match_bodies(
+    view: ContextView<'_>,
+    hits: &[SearchMatch],
+    query: &str,
+) -> T3Result<Vec<EvidenceSnippet>> {
+    search_refs(
+        view,
+        hits.iter().map(|m| (&m.symbol, m.match_line)).collect(),
+        query,
+    )
+}
+
 pub fn search_bodies(view: ContextView<'_>, hits: &[SymbolHit]) -> T3Result<Vec<EvidenceSnippet>> {
+    search_refs(view, hits.iter().map(|s| (s, None)).collect(), "")
+}
+
+fn search_refs(
+    view: ContextView<'_>,
+    hits: Vec<(&SymbolHit, Option<u32>)>,
+    query: &str,
+) -> T3Result<Vec<EvidenceSnippet>> {
     with_adapter(view, |a| {
         let mut refs = Vec::new();
-        for s in hits.iter().take(3) {
-            if let Some(r) = body(a, s, s.line_start, 80)? {
+        for (s, line) in slots(hits, query, crate::query::priority::wants_tests(query), 3) {
+            if let Some(r) = body(a, s, line.unwrap_or(s.line_start), 80)? {
                 refs.push(r);
             }
         }

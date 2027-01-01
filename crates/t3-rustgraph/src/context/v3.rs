@@ -156,13 +156,22 @@ fn file_symbols<'a>(
     }
     Ok(&cache[path])
 }
+fn test_intent(r: &ContextRequestV3) -> bool {
+    r.query
+        .iter()
+        .chain(&r.symbols)
+        .chain(&r.files)
+        .any(|q| crate::query::priority::wants_tests(q))
+}
 fn seeds(
+    view: ContextView<'_>,
+    lines: &mut HashMap<String, u32>,
     cache: &mut HashMap<String, Vec<SymbolHit>>,
     a: &dyn ContextAdapter,
     r: &ContextRequestV3,
     unknowns: &mut Vec<String>,
-) -> T3Result<Vec<String>> {
-    let mut ids = Vec::new();
+) -> T3Result<Vec<SymbolHit>> {
+    let mut selected = Vec::new();
     let mut seen = HashSet::new();
     let mut add = |s: &SymbolHit| {
         if r.lang
@@ -170,13 +179,16 @@ fn seeds(
             .is_none_or(|l| same_lang_family(&s.lang, l))
             && seen.insert(s.id.clone())
         {
-            ids.push(s.id.clone());
+            selected.push(s.clone());
         }
     };
     let query = r.query.as_deref().unwrap_or_default().trim();
     if !query.is_empty() {
-        for s in a.search(query, r.lang.as_deref(), None, 12)? {
-            add(&s);
+        for hit in recall::search(view, a, query, r.lang.as_deref(), None, 50)? {
+            if let Some(line) = hit.match_line {
+                lines.insert(hit.symbol.id.clone(), line);
+            }
+            add(&hit.symbol);
         }
     }
     for t in r
@@ -221,7 +233,24 @@ fn seeds(
             }
         }
     }
-    Ok(ids)
+    let prefer_prod = !test_intent(r);
+    if prefer_prod {
+        selected.sort_by_cached_key(review_brief::is_test_symbol);
+    }
+    // Preserve file coverage before the anchor cap, including prefix searches
+    // where the strongest twelve declarations all live in the same file.
+    if !query.is_empty() && selected.len() > r.max_anchors && lines.is_empty() {
+        let mut visits = HashMap::new();
+        let mut ranked = Vec::with_capacity(selected.len());
+        for s in selected {
+            let n = visits.entry(s.rel_path.clone()).or_insert(0);
+            ranked.push(((prefer_prod && review_brief::is_test_symbol(&s), *n), s));
+            *n += 1;
+        }
+        ranked.sort_by_key(|r| r.0);
+        selected = ranked.into_iter().map(|r| r.1).collect();
+    }
+    Ok(selected)
 }
 fn interval(path: &str, start: u32, end: u32, reason: &str) -> EvidenceRef {
     EvidenceRef {
@@ -240,11 +269,15 @@ fn evidence(a: &dyn ContextAdapter, p: &ContextPackV3, cap: u32) -> T3Result<Vec
     let mut ranges = vec![];
     let mut weights = BTreeMap::new();
     for s in &p.anchors {
+        let start = s.match_line.map_or(s.line_start, |l| {
+            l.saturating_sub(cap / 2)
+                .max(s.line_start)
+                .min(s.line_end.saturating_sub(cap - 1).max(s.line_start))
+        });
         ranges.push(interval(
             &s.rel_path,
-            s.line_start,
-            s.line_end
-                .min(s.line_start.saturating_add(cap.saturating_sub(1))),
+            start,
+            s.line_end.min(start.saturating_add(cap.saturating_sub(1))),
             "anchor",
         ));
     }
@@ -320,7 +353,16 @@ fn evidence(a: &dyn ContextAdapter, p: &ContextPackV3, cap: u32) -> T3Result<Vec
 }
 /// Build a layered summary from one shared reverse traversal.
 pub fn context_pack_v3(view: ContextView<'_>, req: &ContextRequestV3) -> T3Result<ContextPackV3> {
-    pack_with_limit(view, req, inline::MAX_SNIPPETS, false)
+    pack_with_limit(
+        view,
+        req,
+        if req.query.is_some() {
+            4
+        } else {
+            inline::MAX_SNIPPETS
+        },
+        false,
+    )
 }
 
 /// Interactive tools can spend their larger budget on four bodies and one caller.
@@ -337,10 +379,17 @@ fn pack_with_limit(
     with_adapter(view, |a| {
         let mut unknowns = vec![];
         let mut cache = HashMap::new();
-        let mut targets = seeds(&mut cache, a, req, &mut unknowns)?;
+        let mut lines = HashMap::new();
+        let mut seeds = seeds(view, &mut lines, &mut cache, a, req, &mut unknowns)?;
         let cap = req.max_anchors.clamp(1, 64);
-        let mut truncated = targets.len() > cap;
-        targets.truncate(cap);
+        let mut truncated = seeds.len() > cap;
+        seeds.truncate(cap);
+        // Synthetic line anchors have no graph node. Never resolve their label as a name.
+        let targets = seeds
+            .iter()
+            .filter(|s| s.kind != "line")
+            .map(|s| s.id.clone())
+            .collect();
         let bfs = multi_source_bfs(
             view,
             &MultiSeedRequest {
@@ -357,14 +406,15 @@ fn pack_with_limit(
         let mut tiered_items = vec![];
         let mut files = BTreeSet::new();
         let mut seen = HashSet::new();
-        for s in bfs.seeds.iter().cloned() {
-            if req.include_contract_peers {
+        for s in seeds.iter().cloned() {
+            if req.include_contract_peers && s.kind != "line" {
                 foundation::peers(a, &s.id, Some("consumer"), &mut peers)?;
             }
             files.insert(s.rel_path.clone());
             seen.insert(s.id.clone());
             tiered_items.push(item(&s, 0, "anchor"));
             anchors.push(AnchorFact {
+                match_line: lines.get(&s.id).copied(),
                 id: s.id,
                 rel_path: s.rel_path,
                 qualified_name: s.qualified_name,
@@ -512,15 +562,12 @@ fn pack_with_limit(
             p.truncated = true;
             p.evidence_refs.truncate(req.max_evidence);
         }
-        let test_paths: HashSet<_> = p
-            .affected_files
-            .iter()
-            .filter(|p| is_test_rel_path(p))
-            .collect();
-        p.tiered_items.sort_by(|a, b| {
-            item_key(a, test_paths.contains(&a.rel_path))
-                .cmp(&item_key(b, test_paths.contains(&b.rel_path)))
-        });
+        let explicit = test_intent(req);
+        p.tiered_items.sort_by(|a, b| item_key(a).cmp(&item_key(b)));
+        if !explicit {
+            // Classify each signature once, not on every sort comparison.
+            p.tiered_items.sort_by_cached_key(item_is_test);
+        }
         let budget = req.budget_bytes.clamp(600, 32000);
         fit(
             &mut p,
@@ -541,19 +588,23 @@ fn pack_with_limit(
                 size(&mut candidate)?;
             }
             let mut refs = Vec::new();
-            let mut anchors = bfs
-                .seeds
+            let candidates = seeds
                 .iter()
-                .filter(|s| !review_brief::is_test_symbol(s))
-                .collect::<Vec<_>>();
-            anchors.sort_by_key(|s| !matches!(s.kind.as_str(), "function" | "method"));
-            for s in anchors.into_iter().take(limit) {
+                .map(|s| (s, lines.get(&s.id).copied()))
+                .collect();
+            for (s, line) in inline::slots(
+                candidates,
+                req.query.as_deref().unwrap_or_default(),
+                test_intent(req),
+                limit,
+            ) {
                 let focus = req
                     .changes
                     .iter()
                     .filter(|c| c.rel_path == s.rel_path)
                     .map(|c| c.new_line_start)
                     .find(|line| (s.line_start..=s.line_end).contains(line))
+                    .or(line)
                     .unwrap_or(s.line_start);
                 if let Some(r) = inline::body(a, s, focus, 100)? {
                     refs.push(r);
@@ -607,7 +658,10 @@ fn pack_with_limit(
         Ok(p)
     })
 }
-fn item_key(s: &TieredSummaryItem, is_test: bool) -> (u8, bool, u8, &str, u32, &str) {
+fn item_is_test(s: &TieredSummaryItem) -> bool {
+    crate::query::priority::test_parts(&s.rel_path, &s.qualified_name, &s.signature)
+}
+fn item_key(s: &TieredSummaryItem) -> (u8, u8, &str, u32, &str) {
     let priority = match s.relation.as_str() {
         "anchor" => 0,
         "obligation" | "contract" => 1,
@@ -617,7 +671,6 @@ fn item_key(s: &TieredSummaryItem, is_test: bool) -> (u8, bool, u8, &str, u32, &
     };
     (
         s.tier,
-        is_test,
         priority,
         &s.rel_path,
         s.line_start,
@@ -979,9 +1032,11 @@ pub fn format_context_pack_v3(pack: &ContextPackV3, max_bytes: usize) -> String 
     let site = |path: &str, start: u32, end: u32| format!("{path}:L{start}-L{end}");
     for a in &pack.anchors {
         sections[0].push(format!(
-            "- {} {}\n",
+            "- {} {}{}\n",
             site(&a.rel_path, a.line_start, a.line_end),
-            a.qualified_name
+            a.qualified_name,
+            a.match_line
+                .map_or_else(String::new, |l| format!(" · match {}:L{l}", a.rel_path))
         ));
     }
     for o in &pack.unresolved_obligations {
@@ -1006,9 +1061,7 @@ pub fn format_context_pack_v3(pack: &ContextPackV3, max_bytes: usize) -> String 
         .iter()
         .filter(|s| s.tier >= 1 && matches!(s.relation.as_str(), "caller" | "callee"))
         .collect();
-    calls.sort_by(|a, b| {
-        item_key(a, is_test_rel_path(&a.rel_path)).cmp(&item_key(b, is_test_rel_path(&b.rel_path)))
-    });
+    calls.sort_by_cached_key(|s| (item_is_test(s), item_key(s)));
     let anchor_crates: BTreeSet<_> = pack
         .anchors
         .iter()

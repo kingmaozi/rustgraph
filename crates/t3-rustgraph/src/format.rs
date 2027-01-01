@@ -74,6 +74,18 @@ fn symbol(s: &SymbolHit) -> String {
     }
     line
 }
+pub fn format_matches_markdown(items: &[crate::context::SearchMatch], max_bytes: usize) -> String {
+    bounded(
+        rows(items, "No symbols found.", |m| {
+            let mut row = symbol(&m.symbol);
+            if let Some(line) = m.match_line {
+                row.push_str(&format!(" · match {}:L{line}", m.symbol.rel_path));
+            }
+            row
+        }),
+        max_bytes,
+    )
+}
 pub fn format_search_markdown(items: &[SymbolHit], max_bytes: usize) -> String {
     bounded(rows(items, "No symbols found.", symbol), max_bytes)
 }

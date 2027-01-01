@@ -2,6 +2,7 @@
 //! and deterministic anti-bloat reports.
 
 pub(crate) mod hybrid;
+pub(crate) mod priority;
 pub(crate) mod walk;
 use crate::census::module_bucket_for_path;
 use crate::schema::sqlite_err;
@@ -102,6 +103,7 @@ impl RustGraph {
             .filter(|s| !s.is_empty())
             .map(str::to_ascii_lowercase);
 
+        let prefer_prod = !priority::wants_tests(trimmed);
         let mut scored: HashMap<String, f64> = HashMap::new();
 
         // 1. Exact and prefix symbol name hits receive highest priority.
@@ -114,27 +116,32 @@ impl RustGraph {
             let mut stmt = self
                 .conn
                 .prepare(&format!(
-                    "SELECT s.id, s.name, s.qualified_name FROM cg_symbols s \
+                    "SELECT s.id, s.name, s.qualified_name,s.rel_path,s.signature FROM cg_symbols s \
                      LEFT JOIN cg_files cf ON cf.worktree_id=s.worktree_id AND cf.rel_path=s.rel_path \
                      WHERE (s.name = ?1 OR s.qualified_name = ?1 OR s.name LIKE ?2 ESCAPE '\\') AND (?4 IS NULL OR cf.lang=?4) AND (?5 IS NULL OR s.kind=?5) \
                      AND {}
-                     ORDER BY (s.name=?1 OR s.qualified_name=?1) DESC LIMIT 60",self.visible_scope(wt).symbol_visible("+s",3)),
+                     ORDER BY (s.name=?1 OR s.qualified_name=?1) DESC",self.visible_scope(wt).symbol_visible("+s",3)),
                 )
                 .map_err(sqlite_err)?;
-            let rows = stmt
-                .query_map(
-                    params![trimmed, prefix_pat, wt, lang_norm, kind_norm],
-                    |r| {
-                        Ok((
-                            r.get::<_, String>(0)?,
-                            r.get::<_, String>(1)?,
-                            r.get::<_, String>(2)?,
-                        ))
-                    },
-                )
+            let mut rows = stmt
+                .query(params![trimmed, prefix_pat, wt, lang_norm, kind_norm])
                 .map_err(sqlite_err)?;
-            for row in rows {
-                let (id, name, qname) = row.map_err(sqlite_err)?;
+            let mut counts = [0; 2];
+            while let Some(row) = rows.next().map_err(sqlite_err)? {
+                let field = |i: usize| {
+                    row.get_ref(i)
+                        .ok()
+                        .and_then(|v| v.as_str().ok())
+                        .unwrap_or_default()
+                };
+                let (name, qname) = (field(1), field(2));
+                let test = prefer_prod && priority::test_parts(field(3), qname, field(4));
+                let count = &mut counts[usize::from(test)];
+                if *count >= 60 {
+                    continue;
+                }
+                *count += 1;
+                let id = row.get::<_, String>(0).map_err(sqlite_err)?;
                 let boost = if name == trimmed || qname == trimmed {
                     100.0
                 } else {
@@ -143,6 +150,9 @@ impl RustGraph {
                 let entry = scored.entry(id).or_insert(0.0);
                 if boost > *entry {
                     *entry = boost;
+                }
+                if counts[0] == 60 {
+                    break;
                 }
             }
         }
@@ -431,18 +441,31 @@ impl RustGraph {
                 }
             }
         }
-        let ranked = hybrid::ranked(scored, clamped_limit, |id| id.clone());
-        let ids = ranked.iter().map(|(id, _)| id.clone()).collect::<Vec<_>>();
-        let mut symbols =
-            hydrate_with_columns(&self.conn, &ids, wt, self.edge_features(), rebindings)?;
-        let mut hits = Vec::with_capacity(clamped_limit);
-        for (sym_id, score) in ranked {
-            let Some(mut hit) = symbols.remove(&sym_id) else {
-                continue;
-            };
-            hit.score = Some((score * 100.0).round() / 100.0);
-            hits.push(hit);
+        let ranked = hybrid::ranked(scored, |id| id.clone());
+        let mut hits = Vec::new();
+        let mut tests = Vec::new();
+        for ranked in ranked.chunks(clamped_limit.max(16)) {
+            let ids = ranked.iter().map(|(id, _)| id.clone()).collect::<Vec<_>>();
+            let mut symbols =
+                hydrate_with_columns(&self.conn, &ids, wt, self.edge_features(), rebindings)?;
+            for (sym_id, score) in ranked {
+                let Some(mut hit) = symbols.remove(sym_id) else {
+                    continue;
+                };
+                hit.score = Some((score * 100.0).round() / 100.0);
+                if prefer_prod && priority::is_test_symbol(&hit) {
+                    if tests.len() < clamped_limit {
+                        tests.push(hit);
+                    }
+                } else {
+                    hits.push(hit);
+                    if hits.len() == clamped_limit {
+                        return Ok(hits);
+                    }
+                }
+            }
         }
+        hits.extend(tests.into_iter().take(clamped_limit - hits.len()));
         Ok(hits)
     }
 
@@ -519,6 +542,7 @@ impl RustGraph {
         let wt = scope_id.as_str();
 
         let mut walk = walk::Walk::new(limit);
+        let prefer_prod = impact.is_none() && !priority::wants_tests(trimmed);
         let mut covered_types = HashSet::new();
         let mut enqueue = |id: String, name: String, kind: &str, path: &str, qname: &str| {
             if walk::is_type(kind) {
@@ -564,33 +588,29 @@ impl RustGraph {
             }
             let next_depth = depth + 1;
             let step_edges = if incoming {
-                if step_limit == 100 && impact.is_none() {
-                    query_incoming_edges(
-                        &self.conn,
-                        rebindings,
-                        wt,
-                        &sym_id,
-                        &sym_name,
-                        self.edge_features(),
-                    )?
-                } else {
-                    let (edges, step_truncated) = query_incoming_edges_with_limit(
-                        &self.conn,
-                        rebindings,
-                        wt,
-                        &sym_id,
-                        &sym_name,
-                        self.edge_features(),
-                        (step_limit, false),
-                    )?;
-                    walk.truncated |= step_truncated;
-                    edges
-                }
+                let (edges, step_truncated) = query_incoming_edges_with_limit(
+                    &self.conn,
+                    rebindings,
+                    wt,
+                    &sym_id,
+                    &sym_name,
+                    self.edge_features(),
+                    (step_limit, prefer_prod),
+                )?;
+                walk.truncated |= step_truncated;
+                edges
             } else {
-                query_outgoing_edges(&self.conn, rebindings, wt, &sym_id, self.has_qualifier())?
+                query_outgoing_edges(
+                    &self.conn,
+                    rebindings,
+                    wt,
+                    &sym_id,
+                    self.has_qualifier(),
+                    prefer_prod,
+                )?
             };
 
-            for mut edge in step_edges {
+            for (mut edge, is_test) in step_edges {
                 if impact.is_some()
                     && !walk::follows(&edge.src_name, &edge.src_rel_path, &edge.edge_kind, depth)
                 {
@@ -622,9 +642,7 @@ impl RustGraph {
                 if !seen_edges.insert(dedup) {
                     continue;
                 }
-                let test = incoming
-                    && impact.is_none()
-                    && crate::store::is_test_rel_path(&edge.src_rel_path);
+                let test = prefer_prod && is_test;
                 let next = if incoming {
                     (!edge.src_symbol_id.is_empty())
                         .then(|| (edge.src_symbol_id.clone(), edge.src_name.clone()))
@@ -639,7 +657,7 @@ impl RustGraph {
             }
             walk.finish_layer(depth);
         }
-        Ok((walk.results, walk.truncated))
+        Ok(walk.finish())
     }
 
     fn resolve_seed_stubs(&self, target: &str, limit: usize) -> T3Result<Vec<SeedStub>> {
@@ -1514,7 +1532,7 @@ fn incoming_sql_with_limit(
     );
     format!(
         "SELECT e.id,e.edge_kind,e.src_symbol_id,COALESCE(s.qualified_name,e.src_rel_path),
-        e.src_rel_path,{dst},e.dst_symbol_id,e.dst_rel_path,e.line,e.confidence,e.worktree_id{columns},{sites}
+        e.src_rel_path,{dst},e.dst_symbol_id,e.dst_rel_path,e.line,e.confidence,e.worktree_id{columns},s.signature,{sites}
         FROM cg_edges e LEFT JOIN cg_symbols s ON s.id=e.src_symbol_id {join}
         WHERE (e.edge_kind<>'imports' OR (s.id IS NOT NULL AND s.kind<>'constant'))
           AND {filter} {extra} AND {visible} {limit}"
@@ -1785,26 +1803,7 @@ fn edge_hit(r: &rusqlite::Row<'_>) -> rusqlite::Result<EdgeHit> {
     })
 }
 
-fn query_incoming_edges(
-    conn: &Connection,
-    rebindings: &InheritedRebindings,
-    wt: &str,
-    dst_symbol_id: &str,
-    dst_name: &str,
-    has_qualifier: EdgeFeatures,
-) -> T3Result<Vec<EdgeHit>> {
-    query_incoming_edges_with_limit(
-        conn,
-        rebindings,
-        wt,
-        dst_symbol_id,
-        dst_name,
-        has_qualifier,
-        (100, true),
-    )
-    .map(|(edges, _)| edges)
-}
-
+type RankedEdge = (EdgeHit, bool);
 fn query_incoming_edges_with_limit(
     conn: &Connection,
     rebindings: &InheritedRebindings,
@@ -1813,23 +1812,26 @@ fn query_incoming_edges_with_limit(
     dst_name: &str,
     has_qualifier: EdgeFeatures,
     (step_limit, prod_first): (usize, bool),
-) -> T3Result<(Vec<EdgeHit>, bool)> {
+) -> T3Result<(Vec<RankedEdge>, bool)> {
     let mut out = Vec::new();
     let sql_limit = if prod_first { 0 } else { step_limit };
     let mut tests = Vec::new();
-    let finish = |mut prod: Vec<(EdgeHit, Vec<u32>)>, tests: Vec<_>, capped: bool| {
+    let finish = |mut prod: Vec<(RankedEdge, Vec<u32>)>, tests: Vec<_>, capped: bool| {
         prod.extend(tests.into_iter().take(step_limit - prod.len()));
         let capped = capped || prod.len() >= step_limit;
         let mut hits = Vec::new();
-        for (edge, lines) in prod {
-            hits.push(edge);
+        for ((edge, test), lines) in prod {
+            hits.push((edge, test));
             if !lines.is_empty() {
                 let first = hits.len() - 1;
                 for line in lines {
-                    hits.push(EdgeHit {
-                        line,
-                        ..hits[first].clone()
-                    });
+                    hits.push((
+                        EdgeHit {
+                            line,
+                            ..hits[first].0.clone()
+                        },
+                        test,
+                    ));
                 }
             }
         }
@@ -1866,13 +1868,18 @@ fn query_incoming_edges_with_limit(
                     hit.dst_symbol_id = Some(dst_symbol_id.to_owned());
                 }
                 let lines = crate::store::site_lines(r, r.as_ref().column_count() - 1)?;
-                let dest = if prod_first && crate::store::is_test_rel_path(&hit.src_rel_path) {
-                    &mut tests
-                } else {
-                    &mut out
-                };
+                let test = prod_first
+                    && priority::test_parts(
+                        &hit.src_rel_path,
+                        &hit.src_name,
+                        r.get_ref(r.as_ref().column_count() - 2)
+                            .map_err(sqlite_err)?
+                            .as_str()
+                            .unwrap_or_default(),
+                    );
+                let dest = if test { &mut tests } else { &mut out };
                 if dest.len() < step_limit {
-                    dest.push((hit, lines));
+                    dest.push(((hit, test), lines));
                 }
             }
             if (!prod_first && stmt_rows >= step_limit) || out.len() >= step_limit {
@@ -2038,12 +2045,11 @@ fn outgoing_sql(wt: &str, has_q: bool, shared: bool, sites: &str) -> String {
     } else {
         (sources.as_str(), "wts CROSS JOIN", "wts.wt")
     };
-    let limit = probe_limit(wt, 100);
     format!("{cte} SELECT e.id,e.edge_kind,e.src_symbol_id,COALESCE(s.qualified_name,e.src_rel_path),
-            e.src_rel_path,e.dst_name,e.dst_symbol_id,e.dst_rel_path,e.line,e.confidence,ds.qualified_name,e.worktree_id,{sites}
+            e.src_rel_path,e.dst_name,e.dst_symbol_id,e.dst_rel_path,e.line,e.confidence,ds.qualified_name,e.worktree_id,{sites},ds.signature
             FROM {driver} cg_edges e
             LEFT JOIN cg_symbols s ON s.id=e.src_symbol_id LEFT JOIN cg_symbols ds ON ds.id=e.dst_symbol_id
-            WHERE e.worktree_id={scope} AND e.src_symbol_id=?1 AND (e.edge_kind NOT IN ('imports','type_ref'){dynamic}) {external} {limit}")
+            WHERE e.worktree_id={scope} AND e.src_symbol_id=?1 AND (e.edge_kind NOT IN ('imports','type_ref'){dynamic}) {external}")
 }
 
 /// Production SQL for read-only query plan diagnostics.
@@ -2083,7 +2089,8 @@ fn query_outgoing_edges(
     wt: &str,
     src_symbol_id: &str,
     has_q: bool,
-) -> T3Result<Vec<EdgeHit>> {
+    prefer_prod: bool,
+) -> T3Result<Vec<RankedEdge>> {
     if src_symbol_id.is_empty() {
         return Ok(Vec::new());
     }
@@ -2097,30 +2104,67 @@ fn query_outgoing_edges(
         .map_err(sqlite_err)?;
     let mut rows = stmt.query(params![src_symbol_id, wt]).map_err(sqlite_err)?;
     let mut raw_edges = Vec::new();
+    let mut tests = Vec::new();
     let mut base_count = 0;
+    let mut test_count = 0;
     while base_count < 100
         && let Some(row) = rows.next().map_err(sqlite_err)?
     {
         if visible_row(row, 11, 4, wt, rebindings)? {
-            base_count += 1;
-            let hit = edge_hit(row).map_err(sqlite_err)?;
-            let canonical = row.get::<_, Option<String>>(10).map_err(sqlite_err)?;
+            let mut hit = edge_hit(row).map_err(sqlite_err)?;
+            let mut canonical = row.get::<_, Option<String>>(10).map_err(sqlite_err)?;
+            // Rebindings preserve path and qualified name, but can change
+            // attributes. A hidden declaration contributes no metadata.
+            let rebound = hit
+                .dst_symbol_id
+                .as_ref()
+                .and_then(|id| rebindings.base_to_overlay.get(id));
+            let test = if let Some(mapped) = rebound {
+                hit.dst_symbol_id = Some(mapped.clone());
+                prefer_prod && rebindings.rebound_tests.contains(mapped)
+            } else {
+                let hidden = hit
+                    .dst_symbol_id
+                    .as_ref()
+                    .is_some_and(|id| rebindings.hidden.contains(id) || canonical.is_none());
+                if hidden {
+                    hit.dst_symbol_id = None;
+                    hit.dst_rel_path = None;
+                    canonical = None;
+                }
+                prefer_prod
+                    && priority::test_parts(
+                        hit.dst_rel_path.as_deref().unwrap_or_default(),
+                        canonical.as_deref().unwrap_or(&hit.dst_name),
+                        if hidden {
+                            ""
+                        } else {
+                            row.get_ref(13)
+                                .map_err(sqlite_err)?
+                                .as_str()
+                                .unwrap_or_default()
+                        },
+                    )
+            };
+            let dest = if test {
+                if test_count >= 100 {
+                    continue;
+                }
+                test_count += 1;
+                &mut tests
+            } else {
+                base_count += 1;
+                &mut raw_edges
+            };
             let lines = crate::store::site_lines(row, 12)?;
-            for line in std::iter::once(hit.line).chain(lines) {
-                raw_edges.push((
-                    EdgeHit {
-                        line,
-                        ..hit.clone()
-                    },
-                    canonical.clone(),
-                ));
-            }
+            dest.push((hit, canonical, test, lines));
         }
     }
+    raw_edges.extend(tests.into_iter().take(100 - base_count));
     let mut out = Vec::with_capacity(raw_edges.len());
     // Retain lexical references when several spellings in one body collapse to one call target.
     let mut spellings = HashMap::<&str, HashSet<&str>>::new();
-    for (edge, _) in &raw_edges {
+    for (edge, _, _, _) in &raw_edges {
         if edge.edge_kind == "calls"
             && let Some(id) = edge.dst_symbol_id.as_deref()
         {
@@ -2133,27 +2177,35 @@ fn query_outgoing_edges(
         .map(|(k, _)| k.to_owned())
         .collect();
     let mut references = Vec::new();
-    for (mut edge, canonical) in raw_edges {
-        if let Some(id) = edge.dst_symbol_id.as_ref() {
-            if let Some(mapped) = rebindings.base_to_overlay.get(id) {
-                edge.dst_symbol_id = Some(mapped.clone());
-            } else if rebindings.hidden.contains(id) || canonical.is_none() {
-                edge.dst_symbol_id = None;
-                edge.dst_rel_path = None;
-            }
-        }
+    for (mut edge, canonical, test, lines) in raw_edges {
         if edge.edge_kind == "calls"
             && let (Some(id), Some(name)) = (&edge.dst_symbol_id, canonical)
         {
             if multiple.contains(id) && edge.dst_name != name {
-                references.push(EdgeHit {
-                    edge_kind: "references".to_owned(),
-                    ..edge.clone()
-                });
+                for line in std::iter::once(edge.line).chain(lines.iter().copied()) {
+                    references.push((
+                        EdgeHit {
+                            edge_kind: "references".into(),
+                            line,
+                            ..edge.clone()
+                        },
+                        test,
+                    ));
+                }
             }
             edge.dst_name = name;
         }
-        out.push(edge);
+        let first = out.len();
+        out.push((edge, test));
+        for line in lines {
+            out.push((
+                EdgeHit {
+                    line,
+                    ..out[first].0.clone()
+                },
+                test,
+            ));
+        }
     }
     out.extend(references);
     Ok(out)

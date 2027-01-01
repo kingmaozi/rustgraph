@@ -2,16 +2,12 @@
 use super::{binary::Binary, *};
 use crate::resident::snapshot::ResidentStamp;
 use t3_core::SafePathGuard;
-fn checksum(bytes: &[u8]) -> [u8; 8] {
-    let mut hash = 0xcbf29ce484222325u64;
-    for &b in bytes {
-        hash = (hash ^ u64::from(b)).wrapping_mul(0x100000001b3);
-    }
-    hash.to_le_bytes()
-}
+// Use the same accelerated digest as source stamps. The disposable v1
+// cache falls back to SQLite until the next writable publish.
+const DIGEST_BYTES: usize = 64;
 
 const NAME: &str = "graph.csr.bin";
-const MAGIC: &[u8; 8] = b"RGCSR\x01\0\0";
+const MAGIC: &[u8; 8] = b"RGCSR\x02\0\0";
 
 pub(in crate::resident) fn header(
     g: &RustGraph,
@@ -39,9 +35,9 @@ pub(in crate::resident) fn read(
 ) -> Option<Loaded> {
     let guard = SafePathGuard::open_existing_dir_no_follow(g.db_path().parent()?).ok()?;
     let bytes = guard.read_regular_limited(NAME.as_ref(), max as u64).ok()?;
-    let (body, hash) = bytes.split_at_checked(bytes.len().checked_sub(8)?)?;
+    let (body, hash) = bytes.split_at_checked(bytes.len().checked_sub(DIGEST_BYTES)?)?;
     let mut input = body.strip_prefix(header)?;
-    if checksum(body) != hash || !grow(usize::get(&mut input)?) {
+    if t3_core::sha256_hex(body).as_bytes() != hash || !grow(usize::get(&mut input)?) {
         return None;
     }
     let value = Loaded::get(&mut input)?;
@@ -54,7 +50,7 @@ pub(in crate::resident) fn publish(dir: &SafePathGuard, mut header: Vec<u8>, val
     bytes.put(&mut header);
     value.put(&mut header);
 
-    header.extend(checksum(&header));
+    header.extend_from_slice(t3_core::sha256_hex(&header).as_bytes());
 
     let _ = dir.atomic_cache_0600(NAME, &header);
 }

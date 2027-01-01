@@ -140,6 +140,9 @@ impl Default for ContextRequestV2 {
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 #[serde(rename_all = "camelCase")]
 pub struct AnchorFact {
+    /// Source occurrence within this declaration, if selected by body search.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub match_line: Option<u32>,
     /// Stable or legacy symbol identifier.
     pub id: String,
     /// Repository-relative file path.
@@ -1566,6 +1569,7 @@ fn context_pack_impl(
     let anchors: Vec<AnchorFact> = ranked
         .into_iter()
         .map(|h| AnchorFact {
+            match_line: None,
             id: h.id,
             rel_path: h.rel_path,
             qualified_name: h.qualified_name,
@@ -2858,7 +2862,10 @@ pub(super) fn assert_blank_kind_matches(
 
 #[path = "arch_rules.rs"]
 pub mod arch_rules;
+mod recall;
+pub use recall::{SearchMatch, search_matches};
 mod inline;
+pub use inline::match_bodies;
 pub use inline::{expand_points, search_bodies};
 #[path = "obligations.rs"]
 pub mod obligations;

@@ -187,10 +187,11 @@ pub(crate) fn id_scope<'a>(wt: &'a str, sha: &str) -> std::borrow::Cow<'a, str> 
         wt.into()
     } else {
         format!(
-            "{wt}\0{sha}\0{}\0{}\0{}",
+            "{wt}\0{sha}\0{}\0{}\0{}\0{}",
             crate::store::EXTRACTOR_VERSION,
             crate::store::EXTRACTOR_REV,
-            crate::store::DOC_VERSION
+            crate::store::DOC_VERSION,
+            crate::store::TEST_SCOPE_VERSION
         )
         .into()
     }
@@ -297,6 +298,7 @@ pub(crate) fn extract_with_facts(
     };
     let file_sym_id = file_anchor_id(wt, rel);
     let mut ctx = WalkCtx {
+        in_test_scope: false,
         truncated: false,
         side,
         facts,
@@ -345,6 +347,7 @@ pub(crate) fn extract_with_facts(
 const MAX_AST_DEPTH: usize = 384;
 
 struct WalkCtx<'a> {
+    in_test_scope: bool,
     truncated: bool,
     side: &'a mut SideFacts,
     facts: &'a mut Vec<TypeFact>,
@@ -433,11 +436,13 @@ impl<'a> WalkCtx<'a> {
     }
 
     fn rust_test_attr(&self, node: Node<'_>) -> Option<&'static str> {
+        let mut test_scope = self.in_test_scope;
         let mut prev = node.prev_named_sibling();
         while let Some(attr) = prev {
             match attr.kind() {
                 "attribute_item" => {
                     let text: String = self.txt(attr).split_whitespace().collect();
+                    test_scope |= text == "#[cfg(test)]";
                     let norm = if text == "#[test]" {
                         Some("#[test]")
                     } else if text == "#[tokio::test]" || text.starts_with("#[tokio::test(") {
@@ -469,7 +474,7 @@ impl<'a> WalkCtx<'a> {
             }
             prev = attr.prev_named_sibling();
         }
-        None
+        test_scope.then_some("#[cfg(test)]")
     }
 
     // Signatures are outside the normal body walk. Stop at named paths so
@@ -611,9 +616,15 @@ impl<'a> WalkCtx<'a> {
 
     fn walk_body(&mut self, node: Node<'_>, owner: Option<&str>, src: &str, depth: usize) {
         if let Some(body) = node.child_by_field_name("body") {
+            let previous = self.in_test_scope;
+            self.in_test_scope = previous
+                || (node.kind() == "mod_item"
+                    && owner.is_some_and(|q| q.rsplit("::").next() == Some("tests")))
+                || self.rust_attr(node, &["#[cfg(test)]"]).is_some();
             for ch in body.children(&mut body.walk()) {
                 self.walk(ch, owner, Some(src), false, depth + 1);
             }
+            self.in_test_scope = previous;
         }
     }
 
@@ -982,6 +993,12 @@ impl<'a> WalkCtx<'a> {
             Self::line_bounds(node),
             (0, String::new()),
         );
+        if self.lang == L::Rust
+            && (self.in_test_scope || self.rust_attr(node, &["#[cfg(test)]"]).is_some())
+            && let Some(sym) = self.symbols.last_mut()
+        {
+            sym.signature.insert_str(0, "#[cfg(test)] ");
+        }
         if matches!(kind, "struct_item" | "type_item") {
             self.rust_decl_fact(node, &id);
         }

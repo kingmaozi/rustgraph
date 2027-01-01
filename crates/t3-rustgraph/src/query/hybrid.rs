@@ -114,11 +114,9 @@ impl Terms {
 
 pub(crate) fn ranked<S: Ord, K: Eq + std::hash::Hash>(
     scores: HashMap<K, f64>,
-    limit: usize,
     id: impl Fn(&K) -> S,
 ) -> Vec<(K, f64)> {
     let mut rows: Vec<_> = scores.into_iter().collect();
     rows.sort_unstable_by(|a, b| b.1.total_cmp(&a.1).then_with(|| id(&a.0).cmp(&id(&b.0))));
-    rows.truncate(limit);
     rows
 }

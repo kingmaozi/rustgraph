@@ -7,7 +7,7 @@ use crate::{
     ProjectSkeleton, RustGraph, RustGraphStatus, SymbolHit,
     census::module_bucket_for_path,
     query::{
-        LangFamily,
+        LangFamily, priority,
         walk::{self, is_type},
     },
     schema::sqlite_err,
@@ -58,7 +58,7 @@ impl ResidentStamp {
                     coalesce(max(CASE WHEN key='base_sync_gen' THEN CAST(value AS INTEGER) END),0)
                     FROM cg_meta WHERE key IN
  ('schema_version','base_sync_gen','last_sync_ms','base_edge_count','base_git_head',?1,?2,?3,?4,?5,
- 'cochange_version','cochange_input','cochange_complete',?6,?7,?8,?9,?10)",
+ 'cochange_version','cochange_input','cochange_complete',?6,?7,?8,?9,?10,?11)",
                 )
                 .map_err(sqlite_err)?
                 .query_row(
@@ -73,6 +73,7 @@ impl ResidentStamp {
                         scope_key("cochange_complete", &wt),
                         scope_key("extractor_rev", &wt),
                         scope_key("doc_version", &wt),
+                        scope_key("test_scope_version", &wt),
                     ],
                     |r| Ok((r.get(0)?, r.get(1)?)),
                 )
@@ -660,6 +661,7 @@ impl GraphSnapshot {
         }
         let c = &self.csr;
         let mut walk = walk::Walk::new(limit);
+        let prefer_prod = impact.is_none() && !priority::wants_tests(target);
         let depth = depth.clamp(1, 4) as u32;
         let resolved;
         let seeds = if let Some(s) = impact {
@@ -705,14 +707,9 @@ impl GraphSnapshot {
                     walk.member(id, ());
                 }
             }
-            let step_edges = if step_limit == 100 && impact.is_none() {
-                c.step(n, target, incoming)
-            } else {
-                let (edges, step_truncated) =
-                    c.step_limited(n, target, incoming, step_limit, false);
-                walk.truncated |= step_truncated;
-                edges
-            };
+            let (step_edges, step_truncated) =
+                c.step_limited(n, target, incoming, step_limit, prefer_prod);
+            walk.truncated |= step_truncated;
             for (id, reference, line) in step_edges.into_iter().flat_map(|(id, reference)| {
                 std::iter::once(c.edges[id as usize].line)
                     .chain(c.sites.get(&id).into_iter().flat_map(|v| v.iter().copied()))
@@ -771,18 +768,44 @@ impl GraphSnapshot {
                     line,
                     confidence: f64::from(e.conf_x1000) / 1000.,
                 };
-                let test = incoming && impact.is_none() && file.flags & 1 != 0;
+                let test = prefer_prod
+                    && if incoming {
+                        c.test_node(next) || file.flags & 1 != 0
+                    } else {
+                        c.test_target(e)
+                    };
                 if walk.push((next != NONE).then_some((next, ())), edge, test) {
                     break;
                 }
             }
             walk.finish_layer(d);
         }
-        (walk.results, walk.truncated)
+        walk.finish()
     }
 }
 
 impl Csr {
+    fn test_target(&self, e: &EdgeRecord) -> bool {
+        if e.dst_node_or_none != NONE {
+            return self.test_node(e.dst_node_or_none);
+        }
+        let path = if e.dst_rel_str == NONE {
+            ""
+        } else {
+            self.text(e.dst_rel_str)
+        };
+        priority::test_parts(path, self.text(e.dst_name_str), "")
+    }
+
+    fn test_node(&self, n: u32) -> bool {
+        self.symbols.get(n as usize).is_some_and(|s| {
+            priority::test_parts(
+                self.text(self.files[s.file as usize].path_str),
+                self.text(s.qname_str),
+                self.text(s.sig_str),
+            )
+        })
+    }
     fn seeds(&self, target: &str) -> Vec<u32> {
         self.seeds_limited(target, 24)
     }
@@ -898,9 +921,6 @@ impl Csr {
             || (LangFamily::from_storage(lang) != LangFamily::Other
                 && LangFamily::from_storage(lang) == LangFamily::from_storage(src))
     }
-    fn step(&self, n: u32, target: &str, incoming: bool) -> Vec<(u32, bool)> {
-        self.step_limited(n, target, incoming, 100, true).0
-    }
     fn step_limited(
         &self,
         n: u32,
@@ -919,7 +939,8 @@ impl Csr {
             let mut tests = Vec::new();
             let mut collect = |id: u32| {
                 if prod_first
-                    && self.files[self.edges[id as usize].src_file as usize].flags & 1 != 0
+                    && (self.files[self.edges[id as usize].src_file as usize].flags & 1 != 0
+                        || self.test_node(self.edges[id as usize].src_node))
                 {
                     if tests.len() < step_limit {
                         tests.push((id, false))
@@ -947,6 +968,7 @@ impl Csr {
             return finish(prod);
         }
         let mut out = Vec::new();
+        let mut tests = Vec::new();
         let mut spelling = HashMap::new();
         for i in self.adjacency(n, false) {
             let e = &self.edges[i];
@@ -966,11 +988,18 @@ impl Csr {
                     })
                     .or_insert(e.dst_name_str);
             }
+            if prod_first && self.test_target(e) {
+                if tests.len() < step_limit {
+                    tests.push((i as u32, false));
+                }
+                continue;
+            }
             out.push((i as u32, false));
             if out.len() >= step_limit {
                 break;
             }
         }
+        out.extend(tests.into_iter().take(step_limit - out.len()));
         for i in 0..out.len() {
             let id = out[i].0;
             let e = &self.edges[id as usize];
@@ -1104,30 +1133,36 @@ impl GraphSnapshot {
         };
         let lower = q.to_ascii_lowercase();
         let mut scores = HashMap::<u32, f64>::new();
+        let prefer_prod = !priority::wants_tests(q);
+        let mut counts = [0; 2];
+        let mut insert = |n, score| {
+            let count = &mut counts[usize::from(prefer_prod && c.test_node(n))];
+            if *count < 60
+                && let std::collections::hash_map::Entry::Vacant(entry) = scores.entry(n)
+            {
+                entry.insert(score);
+                *count += 1;
+            }
+            counts[0] >= 60
+        };
         let exact = c.find(&lower);
         for map in [&c.by_name_lower, &c.by_qname_lower] {
             if let Some(ids) = exact.map(|id| map.get(id)) {
                 for &n in ids.iter() {
                     let s = &c.symbols[n as usize];
-                    if accept(n) && (c.text(s.name_str) == q || c.text(s.qname_str) == q) {
-                        scores.insert(n, 100.);
-                    }
-                    if scores.len() >= 60 {
+                    if accept(n)
+                        && (c.text(s.name_str) == q || c.text(s.qname_str) == q)
+                        && insert(n, 100.)
+                    {
                         break;
                     }
                 }
             }
         }
-        for id in c.prefix(&lower) {
-            if scores.len() >= 60 {
-                break;
-            }
+        'prefix: for id in c.prefix(&lower) {
             for &n in c.by_name_lower.get(id) {
-                if accept(n) {
-                    scores.entry(n).or_insert(50.);
-                }
-                if scores.len() >= 60 {
-                    break;
+                if accept(n) && insert(n, 50.) {
+                    break 'prefix;
                 }
             }
         }
@@ -1298,8 +1333,14 @@ impl GraphSnapshot {
                 }
             }
         }
-        crate::query::hybrid::ranked(scores, limit, |&n| c.text(c.symbols[n as usize].id_str))
+        let mut ranked =
+            crate::query::hybrid::ranked(scores, |&n| c.text(c.symbols[n as usize].id_str));
+        if prefer_prod {
+            ranked.sort_by_cached_key(|&(n, _)| c.test_node(n));
+        }
+        ranked
             .into_iter()
+            .take(limit)
             .filter_map(|(n, v)| {
                 let mut h = c.hit(n)?;
                 h.score = Some((v * 100.).round() / 100.);

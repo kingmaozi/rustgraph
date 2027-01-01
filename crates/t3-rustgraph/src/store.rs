@@ -1100,6 +1100,7 @@ fn base_needs_sync(conn: &Connection, base_root: &Path) -> T3Result<bool> {
         || !version_matches(conn, "filter_version", FILTER_VERSION)?
         || !version_matches(conn, "pagerank_version", PAGERANK_VERSION)?
         || !version_matches(conn, "extractor_version", EXTRACTOR_VERSION)?
+        || !version_matches(conn, "test_scope_version", TEST_SCOPE_VERSION)?
         || !version_matches(conn, "doc_version", DOC_VERSION)?
         || !version_matches(conn, "extractor_rev", EXTRACTOR_REV)?
     {
@@ -1123,6 +1124,7 @@ fn base_needs_sync(conn: &Connection, base_root: &Path) -> T3Result<bool> {
 /// databases re-resolve edges in place on the next sync without re-parsing unchanged files.
 pub(crate) const EDGE_RESOLVER_VERSION: &str = "15";
 pub(crate) const EXTRACTOR_REV: &str = "1";
+pub(crate) const TEST_SCOPE_VERSION: &str = "1";
 pub(crate) const DOC_VERSION: &str = "1";
 // The same source hash can produce different symbols in different builds.
 // Preserve the historical marker for the complete grammar set.
@@ -1281,7 +1283,7 @@ fn share_candidates(
     let mut result = HashMap::new();
     if !wt.is_empty() && filter.is_none_or(|paths| !paths.is_empty()) {
         let predicate = if filter.is_some() {
-            "AND f.rel_path IN (SELECT value FROM json_each(?5))"
+            "AND f.rel_path IN (SELECT value FROM json_each(?6))"
         } else {
             ""
         };
@@ -1290,6 +1292,7 @@ fn share_candidates(
                 "SELECT f.rel_path,f.content_sha,f.worktree_id FROM cg_files f
             JOIN cg_meta m ON m.key='extractor_version:'||f.worktree_id AND m.value=?2
             JOIN cg_meta rev ON rev.key='extractor_rev:'||f.worktree_id AND rev.value=?3
+            JOIN cg_meta ts ON ts.key='test_scope_version:'||f.worktree_id AND ts.value=?5
             JOIN cg_meta doc ON doc.key='doc_version:'||f.worktree_id AND doc.value=?4
             WHERE (f.worktree_id GLOB 's[1-9]*' OR f.worktree_id GLOB 'w[1-9]*')
             AND f.worktree_id<>?1 AND f.deleted=0 {predicate} ORDER BY f.worktree_id"
@@ -1301,10 +1304,17 @@ fn share_candidates(
                 EXTRACTOR_VERSION,
                 EXTRACTOR_REV,
                 DOC_VERSION,
+                TEST_SCOPE_VERSION,
                 json!(paths).to_string()
             ])
         } else {
-            q.query([wt, EXTRACTOR_VERSION, EXTRACTOR_REV, DOC_VERSION])
+            q.query([
+                wt,
+                EXTRACTOR_VERSION,
+                EXTRACTOR_REV,
+                DOC_VERSION,
+                TEST_SCOPE_VERSION,
+            ])
         }
         .map_err(sqlite_err)?;
         while let Some(r) = rows.next().map_err(sqlite_err)? {
@@ -1339,10 +1349,11 @@ fn promote_file(tx: &Connection, src: &str, path: &str) -> T3Result<String> {
             "SELECT (SELECT substr(key,length('extractor_version:')+1) AS slot FROM cg_meta
         WHERE key GLOB 'extractor_version:s[1-9]*' AND value=?1
         AND EXISTS(SELECT 1 FROM cg_meta rev WHERE rev.key='extractor_rev:'||substr(cg_meta.key,length('extractor_version:')+1) AND rev.value=?3)
+        AND EXISTS(SELECT 1 FROM cg_meta ts WHERE ts.key='test_scope_version:'||substr(cg_meta.key,length('extractor_version:')+1) AND ts.value=?5)
         AND EXISTS(SELECT 1 FROM cg_meta doc WHERE doc.key='doc_version:'||substr(cg_meta.key,length('extractor_version:')+1) AND doc.value=?4)
         AND NOT EXISTS(SELECT 1 FROM cg_files WHERE worktree_id=substr(key,length('extractor_version:')+1) AND rel_path=?2)
         ORDER BY length(key),key LIMIT 1)",
-            [EXTRACTOR_VERSION, path, EXTRACTOR_REV, DOC_VERSION],
+            [EXTRACTOR_VERSION, path, EXTRACTOR_REV, DOC_VERSION, TEST_SCOPE_VERSION],
             |r| r.get(0),
         )
         .map_err(sqlite_err)?;
@@ -1362,6 +1373,11 @@ fn promote_file(tx: &Connection, src: &str, path: &str) -> T3Result<String> {
             EXTRACTOR_VERSION,
         )?;
         set_meta(tx, &scope_key("extractor_rev", &slot), EXTRACTOR_REV)?;
+        set_meta(
+            tx,
+            &scope_key("test_scope_version", &slot),
+            TEST_SCOPE_VERSION,
+        )?;
         set_meta(tx, &scope_key("doc_version", &slot), DOC_VERSION)?;
         slot
     };
@@ -1558,7 +1574,9 @@ fn sync_tree_scope(
     let extractor_key = scope_key("extractor_version", worktree_id);
     let rev_key = scope_key("extractor_rev", worktree_id);
     let doc_key = scope_key("doc_version", worktree_id);
-    let reextract = !version_matches(conn, &doc_key, DOC_VERSION)?
+    let test_key = scope_key("test_scope_version", worktree_id);
+    let reextract = !version_matches(conn, &test_key, TEST_SCOPE_VERSION)?
+        || !version_matches(conn, &doc_key, DOC_VERSION)?
         || !version_matches(conn, &extractor_key, EXTRACTOR_VERSION)?
         || !version_matches(conn, &rev_key, EXTRACTOR_REV)?;
 
@@ -2196,8 +2214,6 @@ fn sync_tree_scope(
     };
     if full || !dirty.is_empty() {
         if buffered {
-            tx.execute_batch("INSERT INTO cg_symbols_fts(cg_symbols_fts) VALUES('rebuild')")
-                .map_err(sqlite_err)?;
             resolve::insert_cold(tx, &manifest, &mut pending, pool, now_ms)?;
         } else if resolve_needed {
             freelist_dirty |= resolve::resolve_edges(
@@ -2231,6 +2247,7 @@ fn sync_tree_scope(
         }
         if reextract && complete {
             set_meta(tx, &extractor_key, EXTRACTOR_VERSION)?;
+            set_meta(tx, &test_key, TEST_SCOPE_VERSION)?;
             set_meta(tx, &doc_key, DOC_VERSION)?;
             set_meta(tx, &rev_key, EXTRACTOR_REV)?;
         }
@@ -2795,7 +2812,7 @@ pub(crate) fn is_test_rel_path(rel_path: &str) -> bool {
     parts.any(|seg| {
         matches!(
             seg,
-            "test" | "tests" | "__tests__" | "fixtures" | "testdata"
+            "test" | "tests" | "__tests__" | "spec" | "fixtures" | "mocks" | "testdata"
         )
     }) || matches!(file, "tests.rs" | "test.rs")
         || (file.starts_with("tests_") && file.ends_with(".rs"))
@@ -2803,6 +2820,7 @@ pub(crate) fn is_test_rel_path(rel_path: &str) -> bool {
         || file.contains(".test.")
         || file.contains(".spec.")
         || file.contains("_test.")
+        || file.contains("_tests.")
         || file.ends_with(".tests.ps1")
         || [".java", ".kt", ".swift", ".m", ".mm"]
             .iter()

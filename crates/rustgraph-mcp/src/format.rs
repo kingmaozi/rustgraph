@@ -1,7 +1,8 @@
 //! Compact tool responses use the core renderer and a shared query budget.
 use t3_rustgraph::{
     self as graph, CoChangeHit, EdgeHit, ImpactReport, ObligationTestPlan, ProjectSkeleton,
-    SymbolHit, context::BlastReport, format as md,
+    context::{BlastReport, SearchMatch},
+    format as md,
 };
 pub fn status(s: &graph::RustGraphStatus) -> String {
     md::format_status_markdown(s)
@@ -9,8 +10,8 @@ pub fn status(s: &graph::RustGraphStatus) -> String {
 pub fn skeleton(s: &ProjectSkeleton) -> String {
     md::format_skeleton_markdown(s, md::DEFAULT_TOOL_MARKDOWN_BUDGET_BYTES)
 }
-pub fn search(items: &[SymbolHit]) -> String {
-    md::format_search_markdown(items, md::DEFAULT_TOOL_MARKDOWN_BUDGET_BYTES)
+pub fn search(items: &[SearchMatch]) -> String {
+    md::format_matches_markdown(items, md::DEFAULT_TOOL_MARKDOWN_BUDGET_BYTES)
 }
 pub fn callers(items: &[EdgeHit]) -> String {
     md::format_callers_markdown(items, md::DEFAULT_TOOL_MARKDOWN_BUDGET_BYTES)

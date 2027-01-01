@@ -185,6 +185,29 @@ pub(crate) fn bounded(cmd: &mut Command, limit: u64) -> io::Result<std::process:
         status,
     })
 }
+pub(crate) fn missing_parent(root: &Path, base: &str) -> bool {
+    if !validate_base(base) {
+        return false;
+    }
+    let resolves = |rev: &str| {
+        bounded(
+            git(root).args([
+                "rev-parse",
+                "--verify",
+                "--quiet",
+                "--end-of-options",
+                &format!("{rev}^{{commit}}"),
+            ]),
+            65536,
+        )
+        .map(|o| o.status.success())
+        .ok()
+    };
+    resolves("HEAD") == Some(true)
+        && resolves("HEAD^") == Some(false)
+        && resolves(base) == Some(false)
+}
+
 pub(crate) fn changes(root: &Path, base: Option<&str>) -> Result<Vec<ChangedRange>> {
     if base.is_some_and(|b| !validate_base(b)) {
         return Err("invalid base_ref".into());

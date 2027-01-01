@@ -1,5 +1,5 @@
-//! A layer is drained production-first on both backends. Tests cannot crowd
-//! out production nodes at the same depth or jump ahead of their parents.
+//! Visit in breadth-first order, reserving the result budget for production
+//! edges across all depths. Deferred tests can still lead to production nodes.
 use super::{EdgeHit, ImpactReport, SymbolHit, module_bucket_for_path};
 use std::collections::{BTreeSet, HashSet, VecDeque};
 
@@ -7,7 +7,8 @@ pub(crate) struct Walk<K, V> {
     queue: VecDeque<(K, V, u32)>,
     visited: HashSet<K>,
     tests: Vec<(Option<(K, V)>, EdgeHit)>,
-    pub results: Vec<EdgeHit>,
+    deferred: Vec<EdgeHit>,
+    results: Vec<EdgeHit>,
     limit: usize,
     pub truncated: bool,
 }
@@ -17,6 +18,7 @@ impl<K: Clone + Eq + std::hash::Hash, V> Walk<K, V> {
             queue: VecDeque::new(),
             visited: HashSet::new(),
             tests: vec![],
+            deferred: vec![],
             results: vec![],
             limit: limit.max(1),
             truncated: false,
@@ -52,7 +54,7 @@ impl<K: Clone + Eq + std::hash::Hash, V> Walk<K, V> {
     }
     pub fn push(&mut self, next: Option<(K, V)>, edge: EdgeHit, test: bool) -> bool {
         if test {
-            if self.tests.len() < self.limit - self.results.len() {
+            if self.tests.len() + self.deferred.len() < self.limit - self.results.len() {
                 self.tests.push((next, edge));
             }
             return false;
@@ -67,9 +69,20 @@ impl<K: Clone + Eq + std::hash::Hash, V> Walk<K, V> {
                 .into_iter()
                 .take(self.limit - self.results.len())
             {
-                self.add(next, edge);
+                if let Some((id, v)) = next
+                    && self.visited.insert(id.clone())
+                {
+                    self.queue.push_back((id, v, edge.depth));
+                }
+                self.deferred.push(edge);
             }
         }
+    }
+    pub fn finish(mut self) -> (Vec<EdgeHit>, bool) {
+        let room = self.limit - self.results.len();
+        self.truncated |= self.deferred.len() > room;
+        self.results.extend(self.deferred.into_iter().take(room));
+        (self.results, self.truncated)
     }
 }
 pub(crate) fn follows(name: &str, path: &str, kind: &str, depth: u32) -> bool {
