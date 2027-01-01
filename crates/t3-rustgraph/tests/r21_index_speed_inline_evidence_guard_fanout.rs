@@ -164,7 +164,10 @@ fn rpc_fanout_keeps_local_evidence() -> R {
     assert!(
         md.contains("×40 refs")
             && md.contains("guard field retry_allowed")
-            && md.contains("ONE read_evidence"),
+            && md.trim_end().ends_with(
+                "_Verify upstream guards & branch reachability via ONE batched read_evidence call before reporting any defect; do NOT re-read already-shown ranges or report unverified hypotheses._"
+            )
+            && !md.contains("_Next:"),
         "{md}"
     );
     Ok(())

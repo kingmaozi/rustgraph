@@ -9,7 +9,17 @@ use std::{
 };
 use t3_core::T3Result;
 
-pub const DEFAULT_MEMORY_BUDGET_BYTES: usize = 90_000_000;
+const MIB: usize = 1024 * 1024;
+const MIN_MEMORY_BUDGET_MB: i64 = 16;
+const MAX_MEMORY_BUDGET_MB: i64 = 512;
+
+/// Default managed resident pool budget (`64 MiB`).
+///
+/// This caps managed resident snapshot bytes (`managed_bytes`), not whole-process OS RSS.
+pub const DEFAULT_MEMORY_BUDGET_BYTES: usize = 64 * MIB;
+pub const MIN_MEMORY_BUDGET_BYTES: usize = 16 * MIB;
+pub const MAX_MEMORY_BUDGET_BYTES: usize = 512 * MIB;
+pub const RESIDENT_BUDGET_ENV_VAR: &str = "RUSTGRAPH_RESIDENT_BUDGET_MB";
 
 #[derive(Clone)]
 pub struct MemoryBudget {
@@ -17,8 +27,11 @@ pub struct MemoryBudget {
     max: usize,
 }
 impl Default for MemoryBudget {
+    /// Builds a managed resident pool budget (not whole-process OS RSS) from
+    /// [`RESIDENT_BUDGET_ENV_VAR`] as integer MiB, clamped to `16..=512 MiB`,
+    /// falling back to `64 MiB` when missing or invalid.
     fn default() -> Self {
-        Self::new(DEFAULT_MEMORY_BUDGET_BYTES)
+        Self::from_env()
     }
 }
 impl MemoryBudget {
@@ -27,6 +40,23 @@ impl MemoryBudget {
             used: Arc::default(),
             max: max_bytes,
         }
+    }
+    /// Parses an optional MiB value for the managed resident pool budget
+    /// (not process RSS): trims whitespace, parses as `i64`, clamps to
+    /// `16..=512 MiB`, and falls back to [`DEFAULT_MEMORY_BUDGET_BYTES`] (`64 MiB`)
+    /// when missing or invalid.
+    pub fn bytes_from_env_mb(raw: Option<&str>) -> usize {
+        let Some(mb) = raw.and_then(|s| s.trim().parse::<i64>().ok()) else {
+            return DEFAULT_MEMORY_BUDGET_BYTES;
+        };
+        let clamped = mb.clamp(MIN_MEMORY_BUDGET_MB, MAX_MEMORY_BUDGET_MB);
+        usize::try_from(clamped).map_or(DEFAULT_MEMORY_BUDGET_BYTES, |mib| mib * MIB)
+    }
+    /// Reads [`RESIDENT_BUDGET_ENV_VAR`] on each call to construct a managed
+    /// resident pool budget (clamped to `16..=512 MiB`, fallback `64 MiB`).
+    pub fn from_env() -> Self {
+        let raw = std::env::var(RESIDENT_BUDGET_ENV_VAR).ok();
+        Self::new(Self::bytes_from_env_mb(raw.as_deref()))
     }
     pub fn used_bytes(&self) -> usize {
         self.used.load(Ordering::Acquire)

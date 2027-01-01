@@ -153,7 +153,7 @@ pub struct ReviewBrief {
 
 // Keep exhaustive ReviewBrief literals source-compatible. The defaulted
 // tail owns extensions, but their wire fields live beside omittedCounts.
-#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[derive(Debug, Clone, Eq, Default, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ReviewExtras {
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -162,6 +162,17 @@ pub struct ReviewExtras {
     pub inline_snippets: Vec<EvidenceSnippet>,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub snippet_changes: BTreeMap<String, u32>,
+    #[serde(skip)]
+    pub(crate) diff_hunks: String,
+    #[serde(skip)]
+    pub(crate) extra_snippets: Vec<(EvidenceSnippet, String)>,
+}
+impl PartialEq for ReviewExtras {
+    fn eq(&self, other: &Self) -> bool {
+        self.audit_hints == other.audit_hints
+            && self.inline_snippets == other.inline_snippets
+            && self.snippet_changes == other.snippet_changes
+    }
 }
 impl std::ops::DerefMut for ReviewBrief {
     fn deref_mut(&mut self) -> &mut Self::Target {
@@ -517,11 +528,24 @@ fn review_brief_with_metadata_limit(
         ..Default::default()
     };
     let rules = req.arch_rules.as_ref().unwrap_or(&defaults);
+    let mut impact_changes = changes.clone();
+    for c in &mut impact_changes {
+        if c.old_line_start > 0 && c.old_line_end.saturating_add(1) == c.old_line_start {
+            c.old_line_end = 0;
+        } else if c.old_line_start == 0 && c.old_line_end > 0 {
+            c.old_line_start = 1;
+        }
+        if c.new_line_start > 0 && c.new_line_end.saturating_add(1) == c.new_line_start {
+            c.new_line_end = 0;
+        } else if c.new_line_start == 0 && c.new_line_end > 0 {
+            c.new_line_start = 1;
+        }
+    }
     let (report, base_exports) = obligations::impact_between_with_exports(
         base,
         head,
         &ImpactBetweenRequest {
-            changes: changes.clone(),
+            changes: impact_changes,
             base_files: req.base_files.clone(),
             memory_anchors: req.memory_anchors.clone(),
             max_depth: req.max_depth.clamp(1, 4),
@@ -572,42 +596,49 @@ fn review_brief_with_metadata_limit(
             is_exported: s.is_exported,
         })
         .collect();
-    let (alerts, siblings, cross_crate_callees, signals, selected) = with_adapter(head, |a| {
-        let files = paths
-            .iter()
-            .map(|p| Ok((p.clone(), a.symbols_in_file(p)?)))
-            .collect::<T3Result<Files>>()?;
-        let modified_ids = modified_ids(&files, &changed_symbols);
-        let mut alerts = topology(a, base, &paths, rules)?;
-        alerts.extend(file_alerts(
-            head,
-            a,
-            base,
-            &base_exports,
-            &files,
-            &modified_ids,
-            rules,
-        )?);
-        for v in &mut alerts {
-            v.severity = if rules.advisory_mode {
-                "advisory"
-            } else {
-                "error"
+    let (alerts, siblings, cross_crate_callees, signals, selected, diff_hunks) =
+        with_adapter(head, |a| {
+            let files = paths
+                .iter()
+                .map(|p| Ok((p.clone(), a.symbols_in_file(p)?)))
+                .collect::<T3Result<Files>>()?;
+            let modified_ids = modified_ids(&files, &changed_symbols);
+            let mut alerts = topology(a, base, &paths, rules)?;
+            alerts.extend(file_alerts(
+                head,
+                a,
+                base,
+                &base_exports,
+                &files,
+                &modified_ids,
+                rules,
+            )?);
+            for v in &mut alerts {
+                v.severity = if rules.advisory_mode {
+                    "advisory"
+                } else {
+                    "error"
+                }
+                .into();
             }
-            .into();
-        }
-        Ok((
-            alerts,
-            siblings(a, &files, &modified_ids)?,
-            cross_callees(a, &files, &modified_ids, &mut obs)?,
-            signals::collect(head, a, &files, &changed_symbols, &changes, &req.base_files)?,
-            if req.inline_snippets {
-                review_refs(a, &files, &modified_ids, &changed_symbols, &changes)?
+            let diff_hunks = if req.inline_snippets && !req.base_files.is_empty() {
+                collect_diff_hunks(head, a, &files, &changed_symbols, &changes, &req.base_files)?
             } else {
-                Vec::new()
-            },
-        ))
-    })?;
+                String::new()
+            };
+            Ok((
+                alerts,
+                siblings(a, &files, &modified_ids)?,
+                cross_callees(a, &files, &modified_ids, &mut obs)?,
+                signals::collect(head, a, &files, &changed_symbols, &changes, &req.base_files)?,
+                if req.inline_snippets {
+                    review_refs(a, &files, &modified_ids, &changed_symbols, &changes)?
+                } else {
+                    Vec::new()
+                },
+                diff_hunks,
+            ))
+        })?;
     let omitted_counts = compact_consumers(&mut obs);
     let risk_level = if !alerts.is_empty() || report.risk_level == "high" {
         "high"
@@ -638,6 +669,7 @@ fn review_brief_with_metadata_limit(
             tests.push(p);
         }
     }
+    let all_changed = changed_symbols.clone();
     let mut brief = ReviewBrief {
         cross_crate_callees,
         risk_level: risk_level.into(),
@@ -700,6 +732,10 @@ fn review_brief_with_metadata_limit(
             .snippet_changes
             .retain(|id, _| extras.inline_snippets.iter().any(|s| s.id == *id));
         brief.sync_bytes()?;
+    }
+    brief.diff_hunks = diff_hunks;
+    if req.inline_snippets && req.budget_bytes >= 8192 {
+        brief.extra_snippets = collect_extra_snippets(head, &brief, &all_changed)?;
     }
     Ok(brief)
 }
@@ -1525,6 +1561,754 @@ fn review_refs(
     Ok(out)
 }
 
+const DIFF_HEADING: &str = "## Diff hunks\n";
+const DIFF_SECTION_MAX: usize = 3500;
+const DIFF_FRAGMENT_MAX: usize = 1024;
+const DIFF_ALIGN_CELL_LIMIT: usize = 262_144;
+const DIFF_ALIGN_WORK_LIMIT: usize = DIFF_ALIGN_CELL_LIMIT * 8;
+const EXTRAS_BLOCK_MAX: usize = 2800;
+const VERIFY_TAIL: &str = "_Verify upstream guards & branch reachability via ONE batched read_evidence call before reporting any defect; do NOT re-read already-shown ranges or report unverified hypotheses._";
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum DiffLineKind {
+    Context,
+    Deleted,
+    Added,
+}
+
+struct ChangeGroup {
+    old_lo: usize,
+    old_hi: usize,
+    new_lo: usize,
+    new_hi: usize,
+}
+
+struct RawDiffFragment {
+    tier: u8,
+    new_start: u32,
+    old_start: u32,
+    entries: Vec<(DiffLineKind, usize, String)>,
+}
+
+struct DiffFragment {
+    tier: u8,
+    new_start: u32,
+    old_start: u32,
+    text: String,
+}
+
+fn slice_bounds(len: usize, start: u32, end: u32) -> (usize, usize) {
+    let clamp = |v: u32| usize::try_from(v).unwrap_or(len).min(len);
+    if start == 0 && end == 0 {
+        (0, 0)
+    } else if start > 0 && end == start - 1 {
+        let idx = clamp(start - 1);
+        (idx, idx)
+    } else if end == 0 || end < start {
+        let idx = clamp(start);
+        (idx, idx)
+    } else {
+        let lo = clamp(start.saturating_sub(1));
+        let hi = clamp(end).max(lo);
+        (lo, hi)
+    }
+}
+
+fn align_range_changes(
+    old_lines: &[&str],
+    (old_lo, old_hi): (usize, usize),
+    new_lines: &[&str],
+    (new_lo, new_hi): (usize, usize),
+    dp: &mut Vec<usize>,
+) -> Vec<ChangeGroup> {
+    let mut out = Vec::new();
+    let mut stack = vec![(old_lo, old_hi, new_lo, new_hi)];
+    let mut work_used = 0usize;
+    while let Some((o0, o1, n0, n1)) = stack.pop() {
+        let common_max = (o1 - o0).min(n1 - n0);
+        let mut prefix = 0usize;
+        while prefix < common_max && old_lines[o0 + prefix] == new_lines[n0 + prefix] {
+            prefix += 1;
+        }
+        let mut suffix = 0usize;
+        while prefix + suffix < common_max
+            && old_lines[o1 - 1 - suffix] == new_lines[n1 - 1 - suffix]
+        {
+            suffix += 1;
+        }
+        let mo0 = o0 + prefix;
+        let mo1 = o1 - suffix;
+        let mn0 = n0 + prefix;
+        let mn1 = n1 - suffix;
+        let m_old = mo1 - mo0;
+        let m_new = mn1 - mn0;
+        if m_old == 0 && m_new == 0 {
+            continue;
+        }
+        let area = m_old.saturating_mul(m_new);
+        if m_old == 0
+            || m_new == 0
+            || area > DIFF_ALIGN_CELL_LIMIT
+            || work_used.saturating_add(area) > DIFF_ALIGN_WORK_LIMIT
+        {
+            out.push(ChangeGroup {
+                old_lo: mo0,
+                old_hi: mo1,
+                new_lo: mn0,
+                new_hi: mn1,
+            });
+            continue;
+        }
+        work_used += area;
+        dp.clear();
+        dp.resize(m_new + 1, 0);
+        let mut best_len = 0usize;
+        let mut best_i = 0usize;
+        let mut best_j = 0usize;
+        for i in (0..m_old).rev() {
+            let old_line = old_lines[mo0 + i];
+            for j in 0..m_new {
+                let run = if old_line == new_lines[mn0 + j] {
+                    dp[j + 1] + 1
+                } else {
+                    0
+                };
+                dp[j] = run;
+                if run > best_len || (run == best_len && run > 0 && (i, j) < (best_i, best_j)) {
+                    best_len = run;
+                    best_i = i;
+                    best_j = j;
+                }
+            }
+        }
+        if best_len == 0 {
+            out.push(ChangeGroup {
+                old_lo: mo0,
+                old_hi: mo1,
+                new_lo: mn0,
+                new_hi: mn1,
+            });
+        } else {
+            let ro0 = mo0 + best_i + best_len;
+            let rn0 = mn0 + best_j + best_len;
+            if ro0 < mo1 || rn0 < mn1 {
+                stack.push((ro0, mo1, rn0, mn1));
+            }
+            let lo1 = mo0 + best_i;
+            let ln1 = mn0 + best_j;
+            if mo0 < lo1 || mn0 < ln1 {
+                stack.push((mo0, lo1, mn0, ln1));
+            }
+        }
+    }
+    out
+}
+
+fn format_diff_entry(
+    out: &mut String,
+    kind: DiffLineKind,
+    line_no: usize,
+    width: usize,
+    text: &str,
+) {
+    use std::fmt::Write;
+    match kind {
+        DiffLineKind::Context => {
+            let _ = writeln!(out, "{line_no}|  {text}");
+        }
+        DiffLineKind::Added => {
+            let _ = writeln!(out, "{line_no}|+ {text}");
+        }
+        DiffLineKind::Deleted => {
+            let _ = writeln!(out, "{:width$}|- {text}", "");
+        }
+    }
+}
+
+fn has_diff_change_line(chunk: &str) -> bool {
+    chunk.lines().any(|line| {
+        if line.starts_with("### ") {
+            return false;
+        }
+        let Some((prefix, rest)) = line.split_once('|') else {
+            return false;
+        };
+        !prefix.is_empty()
+            && ((prefix.bytes().all(|b| b.is_ascii_digit()) && rest.starts_with("+ "))
+                || (prefix.bytes().all(|b| b == b' ') && rest.starts_with("- ")))
+    })
+}
+
+fn build_diff_fragment_text(
+    rel_path: &str,
+    entries: &[(DiffLineKind, usize, String)],
+    initial_max_line: usize,
+) -> Option<String> {
+    let first_change = entries
+        .iter()
+        .position(|(k, _, _)| !matches!(k, DiffLineKind::Context))?;
+    let header = format!("### {rel_path}\n");
+    if header.len() >= DIFF_FRAGMENT_MAX {
+        return None;
+    }
+    let mut leading_ctx = Vec::new();
+    let mut deletions = Vec::new();
+    let mut additions = Vec::new();
+    let mut trailing_ctx = Vec::new();
+    for (idx, (kind, _, _)) in entries.iter().enumerate() {
+        match kind {
+            DiffLineKind::Context if idx < first_change => leading_ctx.push(idx),
+            DiffLineKind::Context => trailing_ctx.push(idx),
+            DiffLineKind::Deleted => deletions.push(idx),
+            DiffLineKind::Added => additions.push(idx),
+        }
+    }
+    let pairs = deletions.len().min(additions.len());
+    let mut order = Vec::with_capacity(entries.len());
+    order.extend_from_slice(&leading_ctx);
+    for i in 0..pairs {
+        order.push(deletions[i]);
+        order.push(additions[i]);
+    }
+    order.extend_from_slice(&deletions[pairs..]);
+    order.extend_from_slice(&additions[pairs..]);
+    order.extend_from_slice(&trailing_ctx);
+
+    let width0 = digits(initial_max_line.max(1));
+    let mut used = header.len();
+    let mut selected = vec![false; entries.len()];
+    let mut line_buf = String::new();
+    for idx in order {
+        let (kind, n, ref text) = entries[idx];
+        line_buf.clear();
+        format_diff_entry(&mut line_buf, kind, n, width0, text);
+        if used + line_buf.len() > DIFF_FRAGMENT_MAX {
+            continue;
+        }
+        used += line_buf.len();
+        selected[idx] = true;
+    }
+    let has_change = entries
+        .iter()
+        .enumerate()
+        .any(|(i, (k, _, _))| selected[i] && !matches!(k, DiffLineKind::Context));
+    if !has_change {
+        return None;
+    }
+    let max_shown = entries
+        .iter()
+        .enumerate()
+        .filter(|&(i, &(k, _, _))| selected[i] && !matches!(k, DiffLineKind::Deleted))
+        .map(|(_, &(_, n, _))| n)
+        .max()
+        .unwrap_or(1);
+    let actual_width = digits(max_shown.max(1));
+    let mut out = String::with_capacity(used);
+    out.push_str(&header);
+    for (i, &(kind, n, ref text)) in entries.iter().enumerate() {
+        if selected[i] {
+            format_diff_entry(&mut out, kind, n, actual_width, text);
+        }
+    }
+    Some(out)
+}
+
+fn fragment_tier(
+    path: &str,
+    files: &Files,
+    changed: &[ReviewChangedSymbol],
+    (diff_new_lo, diff_new_hi): (usize, usize),
+    (old_lo, old_hi): (usize, usize),
+) -> u8 {
+    let (new_a, new_b) = if diff_new_lo < diff_new_hi {
+        (
+            u32::try_from(diff_new_lo)
+                .unwrap_or(u32::MAX)
+                .saturating_add(1),
+            u32::try_from(diff_new_hi).unwrap_or(u32::MAX),
+        )
+    } else {
+        let pt = u32::try_from(diff_new_lo).unwrap_or(u32::MAX);
+        (pt, pt.saturating_add(1).max(1))
+    };
+    let (old_a, old_b) = if old_lo < old_hi {
+        (
+            u32::try_from(old_lo).unwrap_or(u32::MAX).saturating_add(1),
+            u32::try_from(old_hi).unwrap_or(u32::MAX),
+        )
+    } else {
+        let pt = u32::try_from(old_lo).unwrap_or(u32::MAX);
+        (pt, pt.saturating_add(1).max(1))
+    };
+    let live_syms = files.get(path);
+    let mut best = 4u8;
+    for cs in changed.iter().filter(|cs| cs.rel_path == path) {
+        let overlaps = if cs.change_type == SymbolChangeKind::Deleted {
+            cs.line >= old_a && cs.line <= old_b
+        } else {
+            let (sym_lo, sym_hi) = live_syms
+                .and_then(|list| {
+                    list.iter().find(|s| {
+                        s.qualified_name == cs.qualified_name
+                            && s.kind == cs.kind
+                            && s.line_start == cs.line
+                    })
+                })
+                .map_or((cs.line, cs.line), |s| (s.line_start, s.line_end));
+            sym_lo <= new_b && sym_hi >= new_a
+        };
+        if overlaps {
+            let t = if cs.kind == "struct" {
+                0
+            } else if cs.change_type == SymbolChangeKind::SignatureChanged {
+                1
+            } else if matches!(cs.kind.as_str(), "function" | "method") {
+                2
+            } else {
+                3
+            };
+            if t < best {
+                best = t;
+            }
+        }
+    }
+    best
+}
+
+fn truncate_diff_at_line_boundary(body: &str, room: usize) -> &str {
+    if room == 0 {
+        return "";
+    }
+    let mut cut = if body.len() <= room {
+        body
+    } else {
+        let bound = body.floor_char_boundary(room);
+        match body[..bound].rfind('\n') {
+            Some(nl) => &body[..=nl],
+            None => return "",
+        }
+    };
+    while !cut.is_empty() {
+        let last_hdr = if cut.starts_with("### ") {
+            cut.rfind("\n### ").map_or(0, |i| i + 1)
+        } else {
+            cut.rfind("\n### ").map_or(cut.len(), |i| i + 1)
+        };
+        if last_hdr < cut.len() && !has_diff_change_line(&cut[last_hdr..]) {
+            cut = &cut[..last_hdr];
+        } else {
+            break;
+        }
+    }
+    cut
+}
+
+fn collect_diff_hunks(
+    view: ContextView<'_>,
+    a: &dyn ContextAdapter,
+    files: &Files,
+    changed: &[ReviewChangedSymbol],
+    changes: &[ChangedRange],
+    base_files: &BTreeMap<String, String>,
+) -> T3Result<String> {
+    let root = match view {
+        ContextView::Store(g) => &g.project_root,
+        ContextView::Resident(g) => &g.project_root,
+    };
+    let Ok(guard) = t3_core::SafePathGuard::open_existing_dir_no_follow(root) else {
+        return Ok(String::new());
+    };
+    let normalized_base: BTreeMap<String, &str> = base_files
+        .iter()
+        .filter_map(|(k, v)| checked_rel_path(k).ok().map(|p| (p, v.as_str())))
+        .collect();
+    if normalized_base.is_empty() {
+        return Ok(String::new());
+    }
+    let mut cur_cache: HashMap<String, Option<String>> = HashMap::new();
+    let mut raw_per_file: BTreeMap<String, Vec<RawDiffFragment>> = BTreeMap::new();
+    let mut dp_buf = Vec::new();
+    for c in changes {
+        if is_test_rel_path(&c.rel_path) {
+            continue;
+        }
+        let base_src = match &c.kind {
+            DiffChangeKind::Renamed { from } => normalized_base
+                .get(from.as_str())
+                .or_else(|| normalized_base.get(c.rel_path.as_str()))
+                .copied(),
+            _ => normalized_base.get(c.rel_path.as_str()).copied(),
+        };
+        let Some(base_src) = base_src else {
+            continue;
+        };
+        if !cur_cache.contains_key(&c.rel_path) {
+            let loaded = match a.file_sha(&c.rel_path)? {
+                Some(sha) => guard
+                    .read_regular_limited(Path::new(&c.rel_path), 512 * 1024)
+                    .ok()
+                    .filter(|bytes| sha256_hex(bytes) == sha)
+                    .and_then(|bytes| String::from_utf8(bytes).ok()),
+                None => None,
+            };
+            cur_cache.insert(c.rel_path.clone(), loaded);
+        }
+        let Some(cur_src) = cur_cache.get(&c.rel_path).and_then(Option::as_deref) else {
+            continue;
+        };
+        let old_lines: Vec<&str> = base_src.lines().collect();
+        let new_lines: Vec<&str> = cur_src.lines().collect();
+        let (old_lo, old_hi) = slice_bounds(old_lines.len(), c.old_line_start, c.old_line_end);
+        let (new_lo, new_hi) = slice_bounds(new_lines.len(), c.new_line_start, c.new_line_end);
+        let groups = align_range_changes(
+            &old_lines,
+            (old_lo, old_hi),
+            &new_lines,
+            (new_lo, new_hi),
+            &mut dp_buf,
+        );
+        if groups.is_empty() {
+            continue;
+        }
+        let mut entries = Vec::new();
+        let lead_lo = groups[0].new_lo.saturating_sub(2);
+        for (offset, &line) in new_lines[lead_lo..groups[0].new_lo].iter().enumerate() {
+            entries.push((DiffLineKind::Context, lead_lo + offset + 1, line.to_owned()));
+        }
+        for (gi, g) in groups.iter().enumerate() {
+            for &line in &old_lines[g.old_lo..g.old_hi] {
+                entries.push((DiffLineKind::Deleted, 0, line.to_owned()));
+            }
+            for (offset, &line) in new_lines[g.new_lo..g.new_hi].iter().enumerate() {
+                entries.push((DiffLineKind::Added, g.new_lo + offset + 1, line.to_owned()));
+            }
+            if let Some(next) = groups.get(gi + 1) {
+                for (offset, &line) in new_lines[g.new_hi..next.new_lo].iter().enumerate() {
+                    let idx = g.new_hi + offset;
+                    if idx < g.new_hi.saturating_add(2) || idx >= next.new_lo.saturating_sub(2) {
+                        entries.push((DiffLineKind::Context, idx + 1, line.to_owned()));
+                    }
+                }
+            } else {
+                let tail_hi = g.new_hi.saturating_add(2).min(new_lines.len());
+                for (offset, &line) in new_lines[g.new_hi..tail_hi].iter().enumerate() {
+                    entries.push((
+                        DiffLineKind::Context,
+                        g.new_hi + offset + 1,
+                        line.to_owned(),
+                    ));
+                }
+            }
+        }
+        let first = &groups[0];
+        let tier = fragment_tier(
+            &c.rel_path,
+            files,
+            changed,
+            (first.new_lo, first.new_hi),
+            (first.old_lo, first.old_hi),
+        );
+        let new_start = u32::try_from(first.new_lo)
+            .unwrap_or(u32::MAX)
+            .saturating_add(1);
+        let old_start = u32::try_from(first.old_lo)
+            .unwrap_or(u32::MAX)
+            .saturating_add(1);
+        raw_per_file
+            .entry(c.rel_path.clone())
+            .or_default()
+            .push(RawDiffFragment {
+                tier,
+                new_start,
+                old_start,
+                entries,
+            });
+    }
+    if raw_per_file.is_empty() {
+        return Ok(String::new());
+    }
+    let mut file_groups: Vec<(u8, String, Vec<DiffFragment>)> =
+        Vec::with_capacity(raw_per_file.len());
+    for (path, raw_frags) in raw_per_file {
+        let added_lines: HashSet<usize> = raw_frags
+            .iter()
+            .flat_map(|f| f.entries.iter())
+            .filter(|(k, _, _)| matches!(k, DiffLineKind::Added))
+            .map(|&(_, n, _)| n)
+            .collect();
+        let mut frags = Vec::with_capacity(raw_frags.len());
+        for mut rf in raw_frags {
+            rf.entries.retain(|&(k, n, _)| {
+                !(matches!(k, DiffLineKind::Context) && added_lines.contains(&n))
+            });
+            if !rf
+                .entries
+                .iter()
+                .any(|(k, _, _)| !matches!(k, DiffLineKind::Context))
+            {
+                continue;
+            }
+            let initial_max = rf
+                .entries
+                .iter()
+                .filter(|(k, _, _)| !matches!(k, DiffLineKind::Deleted))
+                .map(|&(_, n, _)| n)
+                .max()
+                .unwrap_or(1);
+            let Some(text) = build_diff_fragment_text(&path, &rf.entries, initial_max) else {
+                continue;
+            };
+            frags.push(DiffFragment {
+                tier: rf.tier,
+                new_start: rf.new_start,
+                old_start: rf.old_start,
+                text,
+            });
+        }
+        if frags.is_empty() {
+            continue;
+        }
+        frags.sort_by(|x, y| {
+            (x.tier, x.new_start, x.old_start).cmp(&(y.tier, y.new_start, y.old_start))
+        });
+        frags.dedup_by(|x, y| x.new_start == y.new_start && x.text == y.text);
+        let best_tier = frags.first().map_or(4, |f| f.tier);
+        file_groups.push((best_tier, path, frags));
+    }
+    if file_groups.is_empty() {
+        return Ok(String::new());
+    }
+    file_groups.sort_by(|x, y| (x.0, &x.1).cmp(&(y.0, &y.1)));
+
+    let body_cap = DIFF_SECTION_MAX - DIFF_HEADING.len();
+    let mut stored = String::new();
+    let max_rounds = file_groups.iter().map(|g| g.2.len()).max().unwrap_or(0);
+    for round in 0..max_rounds {
+        if body_cap.saturating_sub(stored.len()) == 0 {
+            break;
+        }
+        let mut progress = false;
+        for (_, _, frags) in &file_groups {
+            let Some(frag) = frags.get(round) else {
+                continue;
+            };
+            let rem = body_cap.saturating_sub(stored.len());
+            if rem == 0 {
+                break;
+            }
+            if frag.text.len() <= rem {
+                if has_diff_change_line(&frag.text) {
+                    stored.push_str(&frag.text);
+                    progress = true;
+                }
+            } else {
+                let cut = truncate_diff_at_line_boundary(&frag.text, rem);
+                if cut.is_empty() || !has_diff_change_line(cut) {
+                    continue;
+                }
+                stored.push_str(cut);
+                progress = true;
+            }
+        }
+        if !progress || body_cap.saturating_sub(stored.len()) == 0 {
+            break;
+        }
+    }
+    Ok(stored)
+}
+
+fn collect_extra_snippets(
+    head: ContextView<'_>,
+    brief: &ReviewBrief,
+    all_changed: &[ReviewChangedSymbol],
+) -> T3Result<Vec<(EvidenceSnippet, String)>> {
+    with_adapter(head, |a| {
+        let mut sym_cache: HashMap<String, Vec<SymbolHit>> = HashMap::new();
+        let mut caller_candidates: Vec<(bool, &ReviewCallerHit)> = Vec::new();
+        for c in &brief.unmodified_callers {
+            if c.depth != 1
+                || c.edge_kind == "rpc_dispatch"
+                || c.line == 0
+                || is_test_rel_path(&c.rel_path)
+            {
+                continue;
+            }
+            let targets: Vec<&ReviewChangedSymbol> = all_changed
+                .iter()
+                .filter(|cs| cs.qualified_name == c.target_symbol)
+                .collect();
+            if !targets.is_empty() {
+                if !targets.iter().any(|cs| cs.rel_path != c.rel_path) {
+                    continue;
+                }
+            } else if let Some((prefix, _)) = c.target_symbol.split_once("::")
+                && (prefix.contains('/') || prefix.contains('.'))
+                && prefix == c.rel_path
+            {
+                continue;
+            }
+            if !sym_cache.contains_key(&c.rel_path) {
+                sym_cache.insert(c.rel_path.clone(), a.symbols_in_file(&c.rel_path)?);
+            }
+            if sym_cache.get(&c.rel_path).is_some_and(|syms| {
+                syms.iter().any(|s| {
+                    s.line_start <= c.line
+                        && c.line <= s.line_end
+                        && crate::test_select::test_attribute(&s.signature)
+                })
+            }) {
+                continue;
+            }
+            let is_breaking = targets.iter().any(|cs| breaking(cs));
+            caller_candidates.push((is_breaking, c));
+        }
+        caller_candidates.sort_by_key(|&(brk, _)| !brk);
+
+        let mut guard_candidates: Vec<(bool, &ReviewObligationHit)> = Vec::new();
+        for o in &brief.unresolved_obligations {
+            if !guard_read(o) || o.line == 0 || is_test_rel_path(&o.target_path) {
+                continue;
+            }
+            let mut src_paths: Vec<&str> = all_changed
+                .iter()
+                .filter(|cs| cs.qualified_name == o.source_symbol)
+                .map(|cs| cs.rel_path.as_str())
+                .chain(
+                    brief
+                        .unmodified_callers
+                        .iter()
+                        .filter(|c| c.symbol == o.source_symbol)
+                        .map(|c| c.rel_path.as_str()),
+                )
+                .collect();
+            if src_paths.is_empty()
+                && let Some((prefix, _)) = o.source_symbol.split_once("::")
+                && (prefix.contains('/') || prefix.contains('.'))
+            {
+                src_paths.push(prefix);
+            }
+            if !src_paths.is_empty() && !src_paths.iter().any(|&p| p != o.target_path) {
+                continue;
+            }
+            let is_breaking = all_changed
+                .iter()
+                .any(|cs| cs.qualified_name == o.source_symbol && breaking(cs))
+                || brief.unmodified_callers.iter().any(|c| {
+                    c.symbol == o.source_symbol
+                        && all_changed
+                            .iter()
+                            .any(|cs| cs.qualified_name == c.target_symbol && breaking(cs))
+                });
+            guard_candidates.push((is_breaking, o));
+        }
+        guard_candidates.sort_by_key(|&(brk, _)| !brk);
+
+        let mut accepted: Vec<(EvidenceRef, String)> = Vec::new();
+        let try_accept = |path: &str,
+                          center: u32,
+                          label: String,
+                          accepted: &mut Vec<(EvidenceRef, String)>|
+         -> T3Result<bool> {
+            if is_test_rel_path(path) {
+                return Ok(false);
+            }
+            let lo = center.saturating_sub(6).max(1);
+            let hi = center.saturating_add(6);
+            if brief
+                .inline_snippets
+                .iter()
+                .any(|s| s.rel_path == path && !(hi < s.line_start || lo > s.line_end))
+            {
+                return Ok(false);
+            }
+            if accepted
+                .iter()
+                .any(|(r, _)| r.rel_path == path && !(hi < r.line_start || lo > r.line_end))
+            {
+                return Ok(false);
+            }
+            let Some(sha) = a.file_sha(path)? else {
+                return Ok(false);
+            };
+            let mut r = EvidenceRef::from_line_range(path, lo, hi);
+            r.id = format!("extra:{}", accepted.len());
+            r.stamp = format!("{sha}:{lo}-{hi}");
+            r.file_sha = sha;
+            accepted.push((r, label));
+            Ok(true)
+        };
+
+        let mut ci = 0usize;
+        let mut gi = 0usize;
+        let mut prefer_caller = true;
+        let mut deferred: Vec<(&str, u32, String)> = Vec::new();
+        while accepted.len() < 3 && (ci < caller_candidates.len() || gi < guard_candidates.len()) {
+            if prefer_caller {
+                let mut took = false;
+                while ci < caller_candidates.len() {
+                    let (_, c) = caller_candidates[ci];
+                    ci += 1;
+                    let label = format!("(caller of {})", c.target_symbol);
+                    if accepted.iter().any(|(r, _)| r.rel_path == c.rel_path) {
+                        deferred.push((&c.rel_path, c.line, label));
+                        continue;
+                    }
+                    if try_accept(&c.rel_path, c.line, label, &mut accepted)? {
+                        took = true;
+                        break;
+                    }
+                }
+                prefer_caller = false;
+                if took {
+                    continue;
+                }
+            }
+            if !prefer_caller {
+                let mut took = false;
+                while gi < guard_candidates.len() {
+                    let (_, o) = guard_candidates[gi];
+                    gi += 1;
+                    let label = format!("(guard of {})", o.source_symbol);
+                    if accepted.iter().any(|(r, _)| r.rel_path == o.target_path) {
+                        deferred.push((&o.target_path, o.line, label));
+                        continue;
+                    }
+                    if try_accept(&o.target_path, o.line, label, &mut accepted)? {
+                        took = true;
+                        break;
+                    }
+                }
+                prefer_caller = true;
+                if took {
+                    continue;
+                }
+            }
+        }
+        for (path, line, label) in deferred {
+            if accepted.len() >= 3 {
+                break;
+            }
+            let _ = try_accept(path, line, label, &mut accepted)?;
+        }
+        if accepted.is_empty() {
+            return Ok(Vec::new());
+        }
+        let refs: Vec<EvidenceRef> = accepted.iter().map(|(r, _)| r.clone()).collect();
+        let labels: HashMap<String, String> = accepted
+            .into_iter()
+            .map(|(r, label)| (r.id, label))
+            .collect();
+        let snippets = inline::read_shared(head, &refs, EXTRAS_BLOCK_MAX)?;
+        Ok(snippets
+            .into_iter()
+            .filter_map(|s| {
+                let label = labels.get(&s.id)?.clone();
+                Some((s, label))
+            })
+            .collect())
+    })
+}
+
 fn breaking(c: &ReviewChangedSymbol) -> bool {
     c.is_exported
         && matches!(
@@ -1536,7 +2320,7 @@ fn breaking(c: &ReviewChangedSymbol) -> bool {
 }
 
 impl ReviewBrief {
-    pub(super) fn ranges(&self) -> impl Iterator<Item = (&str, u32, u32)> {
+    fn ranges(&self) -> impl Iterator<Item = (&str, u32, u32)> {
         let mut symbols: Vec<_> = self
             .changed_symbols
             .iter()
@@ -1792,8 +2576,127 @@ fn append_section(
     true
 }
 
+fn truncate_numbered_lines(numbered: &str, room: usize) -> &str {
+    if numbered.len() <= room {
+        return numbered;
+    }
+    if room == 0 {
+        return "";
+    }
+    if numbered.as_bytes().get(room) == Some(&b'\n') {
+        return &numbered[..room];
+    }
+    let bound = numbered.floor_char_boundary(room);
+    match numbered[..bound].rfind('\n') {
+        Some(nl) => &numbered[..nl],
+        None => "",
+    }
+}
+
+fn estimate_extras_bytes(extras: &[(EvidenceSnippet, String)]) -> usize {
+    let mut total = 0usize;
+    for (s, label) in extras {
+        let Some(content) = &s.content else {
+            continue;
+        };
+        let numbered = crate::format::number_lines(content, s.line_start);
+        let longest = numbered
+            .split(|c| c != '`')
+            .map(str::len)
+            .max()
+            .unwrap_or_default();
+        let fence_len = (longest + 1).max(3);
+        let block_len = format!(
+            "\n### {}:L{}-L{} {label}\n",
+            s.rel_path, s.line_start, s.line_end
+        )
+        .len()
+            + fence_len
+            + 1
+            + numbered.len()
+            + 1
+            + fence_len
+            + 1;
+        total += block_len;
+    }
+    total.min(EXTRAS_BLOCK_MAX)
+}
+
+fn append_extra_snippets(
+    out: &mut String,
+    max: usize,
+    extras: &[(EvidenceSnippet, String)],
+    has_section_heading: &mut bool,
+) {
+    let mut block_left = EXTRAS_BLOCK_MAX;
+    for (s, label) in extras {
+        let Some(content) = &s.content else {
+            continue;
+        };
+        if content.is_empty() {
+            continue;
+        }
+        let numbered = crate::format::number_lines(content, s.line_start);
+        let longest = numbered
+            .split(|c| c != '`')
+            .map(str::len)
+            .max()
+            .unwrap_or_default();
+        let fence = "`".repeat((longest + 1).max(3));
+        let section_hdr = if *has_section_heading {
+            ""
+        } else {
+            "\n## Evidence Snippets\n"
+        };
+        let suffix = format!("\n{fence}\n");
+        let worst_prefix = format!(
+            "{section_hdr}\n### {}:L{}-L{} {label}\n{fence}\n",
+            s.rel_path, s.line_start, s.line_end
+        );
+        let block_worst_prefix_len = worst_prefix.len() - section_hdr.len();
+        let avail_total = max.saturating_sub(out.len());
+        if avail_total <= worst_prefix.len() + suffix.len() {
+            continue;
+        }
+        if block_left <= block_worst_prefix_len + suffix.len() {
+            break;
+        }
+        let room_total = avail_total - worst_prefix.len() - suffix.len();
+        let room_block = block_left - block_worst_prefix_len - suffix.len();
+        let cut = truncate_numbered_lines(&numbered, room_total.min(room_block));
+        if cut.is_empty() {
+            continue;
+        }
+        let shown_end = if cut.len() == numbered.len() {
+            s.line_end
+        } else {
+            let newlines = u32::try_from(cut.bytes().filter(|&b| b == b'\n').count()).unwrap_or(0);
+            s.line_start.saturating_add(newlines)
+        };
+        let prefix = format!(
+            "{section_hdr}\n### {}:L{}-L{} {label}\n{fence}\n",
+            s.rel_path, s.line_start, shown_end
+        );
+        let block_used = (prefix.len() - section_hdr.len()) + cut.len() + suffix.len();
+        if out.len() + prefix.len() + cut.len() + suffix.len() > max || block_used > block_left {
+            continue;
+        }
+        *has_section_heading = true;
+        out.push_str(&prefix);
+        out.push_str(cut);
+        out.push_str(&suffix);
+        block_left -= block_used;
+    }
+}
+
 /// Render evidence in review order and cut only at UTF-8 boundaries.
 pub fn format_review_brief(b: &ReviewBrief, max_bytes: usize) -> String {
+    let show_diff = max_bytes >= 4096 && !b.diff_hunks.is_empty();
+    let show_extras = max_bytes >= 8192 && !b.extra_snippets.is_empty();
+    let max_bytes = max_bytes.saturating_sub(1);
+    if max_bytes == 0 {
+        return String::new();
+    }
     let hints_reserve = if b.audit_hints.is_empty() {
         0
     } else {
@@ -1802,19 +2705,20 @@ pub fn format_review_brief(b: &ReviewBrief, max_bytes: usize) -> String {
         raw.min(max_bytes * 2 / 5)
     };
     let effective_max = max_bytes.saturating_sub(hints_reserve);
+    let has_evidence = !b.inline_snippets.is_empty() || show_extras;
     // Guarantee the title and risk metadata a bounded share first, as in
     // format_context_pack_v3. metadata_budget only reserves its 38%
     // evidence share at >= 3000 bytes, so apply the same reserve below.
-    let metadata_cap = if b.inline_snippets.is_empty() {
+    let metadata_cap = if !has_evidence {
         effective_max
     } else if effective_max >= 3000 {
         inline::metadata_budget(effective_max, true, 38)
     } else {
         effective_max - (effective_max / 100 * 38 + effective_max % 100 * 38 / 100)
     };
-    let mut s = render_metadata(b, metadata_cap);
+    let mut s = render_metadata(b, metadata_cap, show_diff);
     if !b.audit_hints.is_empty() {
-        let hint_limit = if b.inline_snippets.is_empty() {
+        let hint_limit = if !has_evidence {
             max_bytes
         } else {
             (s.len() + hints_reserve).min(max_bytes)
@@ -1826,13 +2730,48 @@ pub fn format_review_brief(b: &ReviewBrief, max_bytes: usize) -> String {
             b.audit_hints.iter().map(|h| format!("- {h}")),
         );
     }
-    inline::append(
-        &mut s,
-        max_bytes,
-        &b.inline_snippets,
-        Some(&b.snippet_changes),
-        b.ranges(),
-    );
+    if has_evidence {
+        let rem_for_ev = max_bytes.saturating_sub(s.len());
+        let verify_reserve = if rem_for_ev >= 512 {
+            VERIFY_TAIL.len() + 1
+        } else {
+            0
+        };
+        let ev_cap = max_bytes.saturating_sub(verify_reserve);
+        let extras_reserve = if show_extras {
+            let ev_avail = ev_cap.saturating_sub(s.len());
+            estimate_extras_bytes(&b.extra_snippets).min(ev_avail * 2 / 5)
+        } else {
+            0
+        };
+        let before_ev = s.len();
+        inline::append(
+            &mut s,
+            ev_cap.saturating_sub(extras_reserve),
+            &b.inline_snippets,
+            Some(&b.snippet_changes),
+            std::iter::empty(),
+        );
+        let mut evidence_shown = s.len() > before_ev;
+        if show_extras {
+            append_extra_snippets(&mut s, ev_cap, &b.extra_snippets, &mut evidence_shown);
+        }
+        if evidence_shown {
+            if s.len() + VERIFY_TAIL.len() < max_bytes {
+                s.push_str(VERIFY_TAIL);
+                s.push('\n');
+            } else if s.len() + VERIFY_TAIL.len() <= max_bytes {
+                s.push_str(VERIFY_TAIL);
+            }
+        }
+    } else if b.ranges().next().is_some() {
+        if s.len() + VERIFY_TAIL.len() < max_bytes {
+            s.push_str(VERIFY_TAIL);
+            s.push('\n');
+        } else if s.len() + VERIFY_TAIL.len() <= max_bytes {
+            s.push_str(VERIFY_TAIL);
+        }
+    }
     s
 }
 
@@ -1857,7 +2796,18 @@ fn format_caller_row(c: &ReviewCallerHit) -> String {
     )
 }
 
-fn render_metadata(b: &ReviewBrief, max_bytes: usize) -> String {
+fn append_diff_hunks(out: &mut String, diff_body: &str, room: usize) {
+    if room <= DIFF_HEADING.len() || diff_body.is_empty() {
+        return;
+    }
+    let cut = truncate_diff_at_line_boundary(diff_body, room - DIFF_HEADING.len());
+    if !cut.is_empty() && has_diff_change_line(cut) {
+        out.push_str(DIFF_HEADING);
+        out.push_str(cut);
+    }
+}
+
+fn render_metadata(b: &ReviewBrief, max_bytes: usize, show_diff: bool) -> String {
     let mut s = format!(
         "# Review · {}{}{}\n",
         b.risk_level,
@@ -2020,10 +2970,20 @@ fn render_metadata(b: &ReviewBrief, max_bytes: usize) -> String {
             "## Which callers need updates?\n".len() + prod_sum + 32
         }
     };
+    let following_prod_bytes = direct_prod_bytes + remaining_prod_bytes + guard_bytes;
+    let diff_bytes = if show_diff {
+        DIFF_HEADING.len() + b.diff_hunks.len()
+    } else {
+        0
+    };
     if !other_changes.is_empty() {
         let total_other = other_changes.len() + b.omitted_counts.changed_symbols;
         let avail = max_bytes.saturating_sub(s.len());
-        let prod_reserve = (direct_prod_bytes + remaining_prod_bytes + guard_bytes).min(avail / 2);
+        let prod_reserve = if show_diff {
+            (following_prod_bytes + diff_bytes).min(avail * 4 / 5)
+        } else {
+            following_prod_bytes.min(avail / 2)
+        };
         let wc_budget = avail.saturating_sub(prod_reserve);
         let max_show = other_changes.len().min(20);
         let formatted: Vec<String> = other_changes[..max_show]
@@ -2056,6 +3016,11 @@ fn render_metadata(b: &ReviewBrief, max_bytes: usize) -> String {
             wc_rows.push(format!("- ... +{more} more"));
         }
         preformatted_section!("What changed?", wc_rows);
+    }
+    if show_diff {
+        let avail = max_bytes.saturating_sub(s.len());
+        let reserve = following_prod_bytes.min(avail * 2 / 3);
+        append_diff_hunks(&mut s, &b.diff_hunks, avail.saturating_sub(reserve));
     }
     preformatted_section!("Which callers need updates?", direct_rows);
     preformatted_section!("Which obligations remain?", remaining_rows);
