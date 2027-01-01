@@ -503,7 +503,10 @@ pub fn context_pack_v3(view: ContextView<'_>, req: &ContextRequestV3) -> T3Resul
                 .cmp(&item_key(b, test_paths.contains(&b.rel_path)))
         });
         let budget = req.budget_bytes.clamp(600, 32000);
-        fit(&mut p, budget)?;
+        fit(
+            &mut p,
+            inline::metadata_budget(budget, req.inline_snippets, 35),
+        )?;
         if req.inline_snippets {
             // Reclaim only redundant navigation metadata and indirect
             // neighbors. Keep signatures, obligations, direct callers and tests.
@@ -518,18 +521,37 @@ pub fn context_pack_v3(view: ContextView<'_>, req: &ContextRequestV3) -> T3Resul
                 }
                 size(&mut candidate)?;
             }
-            let mut refs = candidate.evidence_refs.clone();
-            refs.sort_by_key(|r| {
-                let anchor = candidate.anchors.iter().position(|a| {
-                    a.rel_path == r.rel_path && (r.line_start..=r.line_end).contains(&a.line_start)
-                });
-                match anchor {
-                    Some(0) => 0,
-                    _ if !r.obligation_ids.is_empty() => 1,
-                    Some(i) => i + 1,
-                    None => usize::MAX,
-                }
+            let mut anchors: Vec<_> = candidate.anchors.iter().collect();
+            anchors.sort_by(|x, y| {
+                is_test_rel_path(&x.rel_path)
+                    .cmp(&is_test_rel_path(&y.rel_path))
+                    .then_with(|| y.score.total_cmp(&x.score))
             });
+            let mut refs = Vec::new();
+            for anchor in anchors.into_iter().take(inline::MAX_SNIPPETS) {
+                if let Some(r) = candidate
+                    .evidence_refs
+                    .iter()
+                    .find(|r| r.rel_path == anchor.rel_path && r.line_start == anchor.line_start)
+                {
+                    refs.push(r.clone());
+                } else if let Some(r) =
+                    inline::verified_ref(a, &anchor.rel_path, anchor.line_start, anchor.line_end)?
+                {
+                    refs.push(r);
+                }
+            }
+            for r in &candidate.evidence_refs {
+                if refs.len() == inline::MAX_SNIPPETS {
+                    break;
+                }
+                if !refs
+                    .iter()
+                    .any(|x| x.rel_path == r.rel_path && x.line_start == r.line_start)
+                {
+                    refs.push(r.clone());
+                }
+            }
             // A tight pack can carry the anchor's ID, range and stamp once,
             // on the snippet itself. Preserve obligation IDs on all other refs.
             if budget.saturating_sub(candidate.estimated_bytes) < 512
@@ -1001,6 +1023,8 @@ pub fn format_context_pack_v3(pack: &ContextPackV3, max_bytes: usize) -> String 
         ));
     }
     let mut output: [String; 6] = Default::default();
+    let total = max_bytes;
+    let max_bytes = inline::metadata_budget(total, !pack.inline_snippets.is_empty(), 38);
     let mut left = max_bytes;
     let mut stopped = [false; 6];
     for row in 0..sections.iter().map(Vec::len).max().unwrap_or_default() {
@@ -1035,7 +1059,7 @@ pub fn format_context_pack_v3(pack: &ContextPackV3, max_bytes: usize) -> String 
     {
         let cut = truncate_utf8(line, max_bytes - heading.len() - 1);
         if !cut.is_empty() {
-            return format!("{heading}{cut}\n");
+            output[0] = format!("{heading}{cut}\n");
         }
     }
     let mut out = output.concat();
@@ -1048,7 +1072,7 @@ pub fn format_context_pack_v3(pack: &ContextPackV3, max_bytes: usize) -> String 
                 .iter()
                 .map(|a| (a.rel_path.as_str(), a.line_start, a.line_end)),
         );
-    inline::append(&mut out, max_bytes, &pack.inline_snippets, refs);
+    inline::append(&mut out, total, &pack.inline_snippets, refs);
     out
 }
 #[test]

@@ -1,30 +1,38 @@
 //! Offline centrality over the visible scope. Symbol order fixes label tie breaks.
 use super::*;
 
+pub(super) struct ColdGraph<'a> {
+    pub ids: Vec<&'a str>,
+    pub edges: Vec<(&'a str, &'a str, &'a str)>,
+}
+
 pub(super) fn compute_and_store_pagerank(
     tx: &Connection,
     wt: &str,
     now: i64,
     full: bool,
     aliases: &InheritedRebindings,
+    cold: Option<ColdGraph<'_>>,
 ) -> T3Result<()> {
     let scope = VisibleScope::for_conn(tx, wt)?;
-    let mut symbols = tx
-        .prepare(&format!(
-            "SELECT id FROM cg_symbols WHERE {} ORDER BY id",
-            scope.symbol_visible("cg_symbols", 1)
-        ))
-        .map_err(sqlite_err)?;
-    let ids = symbols
-        .query_map([wt], |r| r.get::<_, String>(0))
-        .map_err(sqlite_err)?
-        .collect::<rusqlite::Result<Vec<_>>>()
-        .map_err(sqlite_err)?;
-    let mut index: HashMap<&str, u32> = ids
-        .iter()
-        .zip(0u32..)
-        .map(|(id, i)| (id.as_str(), i))
-        .collect();
+    let stored;
+    let ids = if let Some(graph) = &cold {
+        graph.ids.as_slice()
+    } else {
+        let mut symbols = tx
+            .prepare(&format!(
+                "SELECT id FROM cg_symbols WHERE {} ORDER BY id",
+                scope.symbol_visible("cg_symbols", 1)
+            ))
+            .map_err(sqlite_err)?;
+        stored = symbols
+            .query_map([wt], |r| r.get::<_, String>(0))
+            .map_err(sqlite_err)?
+            .collect::<rusqlite::Result<Vec<_>>>()
+            .map_err(sqlite_err)?;
+        &stored.iter().map(String::as_str).collect::<Vec<_>>()
+    };
+    let mut index: HashMap<&str, u32> = ids.iter().zip(0u32..).map(|(&id, i)| (id, i)).collect();
     // Inherited calls into an overridden file follow the same qualified symbol
     // and kind as the skeleton query. Tombstones have no replacement.
 
@@ -39,23 +47,7 @@ pub(super) fn compute_and_store_pagerank(
     let (mut xor, mut sum, mut count) = (0u64, 0u64, 0u64);
     let mut fan_in = vec![0u32; ids.len()];
     let mut raw_edges = Vec::new();
-    // Base edges dominate a typical database. Read them in row order to avoid
-    // random table lookups for every destination in the partial index.
-    let scan = if wt.is_empty() { "NOT INDEXED" } else { "" };
-    let mut edges = tx
-        .prepare(&format!(
-            "SELECT src_symbol_id,dst_symbol_id,edge_kind FROM cg_edges {scan}
-         WHERE dst_symbol_id IS NOT NULL AND {}",
-            scope.edge_visible("cg_edges", 1)
-        ))
-        .map_err(sqlite_err)?;
-    let mut rows = edges.query([wt]).map_err(sqlite_err)?;
-    while let Some(row) = rows.next().map_err(sqlite_err)? {
-        let (src, dst, kind) = (
-            text_field(row, 0)?,
-            text_field(row, 1)?,
-            text_field(row, 2)?,
-        );
+    let mut add = |src: &str, dst: &str, kind: &str| {
         let target = index.get(dst).copied();
         // Include overlay rebinding. Sum and count retain duplicate edges
         // even when pairs cancel in XOR, independent of SQLite scan order.
@@ -73,6 +65,31 @@ pub(super) fn compute_and_store_pagerank(
             {
                 raw_edges.push((src, dst));
             }
+        }
+    };
+    if let Some(graph) = &cold {
+        for &(src, dst, kind) in &graph.edges {
+            add(src, dst, kind);
+        }
+    } else {
+        // Base edges dominate a typical database. Read them in row order to avoid
+        // random table lookups for every destination in the partial index.
+        let scan = if wt.is_empty() { "NOT INDEXED" } else { "" };
+        let mut edges = tx
+            .prepare(&format!(
+                "SELECT src_symbol_id,dst_symbol_id,edge_kind FROM cg_edges {scan}
+         WHERE dst_symbol_id IS NOT NULL AND {}",
+                scope.edge_visible("cg_edges", 1)
+            ))
+            .map_err(sqlite_err)?;
+        let mut rows = edges.query([wt]).map_err(sqlite_err)?;
+        while let Some(row) = rows.next().map_err(sqlite_err)? {
+            let (src, dst, kind) = (
+                text_field(row, 0)?,
+                text_field(row, 1)?,
+                text_field(row, 2)?,
+            );
+            add(src, dst, kind);
         }
     }
     let key = scope_key("pagerank_graph_hash", wt);
@@ -124,7 +141,24 @@ pub(super) fn compute_and_store_pagerank(
             }
         }
     }
-    let mut insert=tx.prepare("INSERT OR REPLACE INTO cg_pagerank(worktree_id,symbol_id,rank,community_id,computed_at_ms,fan_in) VALUES (?1,?2,?3,?4,?5,?6)").map_err(sqlite_err)?;
+    const BATCH: usize = 64;
+    let sql =
+        "INTO cg_pagerank(worktree_id,symbol_id,rank,community_id,computed_at_ms,fan_in) VALUES ";
+    let mut insert = tx
+        .prepare(&format!("INSERT OR REPLACE {sql}(?1,?2,?3,?4,?5,?6)"))
+        .map_err(sqlite_err)?;
+    let bulk = if full { ids.len() / BATCH * BATCH } else { 0 };
+    let mut batch = if bulk > 0 {
+        let values = std::iter::repeat_n("(?,?,?,?,?,?)", BATCH)
+            .collect::<Vec<_>>()
+            .join(",");
+        Some(
+            tx.prepare(&format!("INSERT {sql}{values}"))
+                .map_err(sqlite_err)?,
+        )
+    } else {
+        None
+    };
     for (i, id) in ids.iter().enumerate() {
         // Persist the representative's stable identity, not its position in the
         // sorted node vector (one insertion would renumber unrelated communities).
@@ -135,6 +169,21 @@ pub(super) fn compute_and_store_pagerank(
             && count == fan_in[i]
             && label == community
         {
+            continue;
+        }
+        if i < bulk
+            && let Some(stmt) = &mut batch
+        {
+            for (j, value) in params![wt, id, ranks[i], community, now, fan_in[i]]
+                .iter()
+                .enumerate()
+            {
+                stmt.raw_bind_parameter((i % BATCH) * 6 + j + 1, *value)
+                    .map_err(sqlite_err)?;
+            }
+            if (i + 1).is_multiple_of(BATCH) {
+                stmt.raw_execute().map_err(sqlite_err)?;
+            }
             continue;
         }
         insert
@@ -152,12 +201,11 @@ pub(super) fn compute_and_store_pagerank(
 
 const FNV_OFFSET: u64 = 0xcbf29ce484222325;
 
-fn feed(hash: u64, bytes: &[u8]) -> u64 {
-    bytes
-        .iter()
-        .copied()
-        .chain([0xff])
-        .fold(hash, |h, b| (h ^ u64::from(b)).wrapping_mul(0x100000001b3))
+fn feed(mut hash: u64, bytes: &[u8]) -> u64 {
+    for &b in bytes {
+        hash = (hash ^ u64::from(b)).wrapping_mul(0x100000001b3);
+    }
+    (hash ^ 0xff).wrapping_mul(0x100000001b3)
 }
 
 fn splitmix64(mut x: u64) -> u64 {
@@ -218,12 +266,9 @@ fn pagerank(offsets: &[u32], targets: &[u32]) -> Vec<f64> {
     }
     let mut rank = vec![1.0 / n as f64; n];
     let mut next = vec![0.0; n];
+    let dangling_nodes: Vec<_> = (0..n).filter(|&i| offsets[i] == offsets[i + 1]).collect();
     for _ in 0..30 {
-        let dangling: f64 = buckets(offsets, targets)
-            .zip(&rank)
-            .filter(|(out, _)| out.is_empty())
-            .map(|(_, r)| r)
-            .sum();
+        let dangling: f64 = dangling_nodes.iter().map(|&i| rank[i]).sum();
         next.fill((0.15 + 0.85 * dangling) / n as f64);
         for (out, r) in buckets(offsets, targets).zip(&rank) {
             if !out.is_empty() {

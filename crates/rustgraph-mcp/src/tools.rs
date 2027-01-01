@@ -816,11 +816,19 @@ fn review(view: ContextView<'_>, a: Args, root: &Path, auto_diff: bool) -> Resul
     )?;
     let changes = a.changes;
     let d = graph::ReviewBriefRequest::default();
+    let inline_snippets = a.inline_snippets.unwrap_or(true);
     let req = graph::ReviewBriefRequest {
-        inline_snippets: a.inline_snippets.unwrap_or(true),
+        inline_snippets,
         base_files,
         changes,
-        budget_bytes: size(a.budget_bytes, d.budget_bytes),
+        budget_bytes: size(
+            a.budget_bytes,
+            if inline_snippets {
+                6144
+            } else {
+                d.budget_bytes
+            },
+        ),
         max_depth: a.max_depth.unwrap_or(d.max_depth),
         max_tests: size(a.max_tests, d.max_tests),
         ..d

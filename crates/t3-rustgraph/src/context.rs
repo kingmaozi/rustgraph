@@ -54,6 +54,30 @@ fn fixed_size(fixed: usize) -> usize {
     n
 }
 
+pub(crate) fn sort_file_symbols(hits: &mut [SymbolHit]) {
+    hits.sort_by(|a, b| {
+        (a.line_start, &a.qualified_name, &a.id).cmp(&(b.line_start, &b.qualified_name, &b.id))
+    });
+}
+
+// Store and Resident use the same directed endpoint and witness ordering.
+pub(crate) fn add_neighbor(
+    out: &mut bfs::Neighbors,
+    key: &str,
+    edge: EdgeHit,
+    incoming: bool,
+    limit: usize,
+) {
+    let next = if incoming {
+        edge.src_symbol_id.clone()
+    } else if let Some(id) = &edge.dst_symbol_id {
+        id.clone()
+    } else {
+        return;
+    };
+    out.add(key, &next, edge, limit);
+}
+
 const HARD_PATH_KEYWORDS: &[&str] = &["schema", "migration", "contract", "auth", "lock"];
 const MAX_SIBLING_CANDIDATES: usize = 96;
 const MAX_CONTEXT_BLAST_TARGETS: usize = 64;
@@ -1167,12 +1191,7 @@ impl ContextAdapter for StoreContextSession<'_> {
             self.rebindings()?,
         )?;
         let mut hits: Vec<SymbolHit> = ids.iter().filter_map(|id| hydrated.remove(id)).collect();
-        hits.sort_by(|a, b| {
-            a.line_start
-                .cmp(&b.line_start)
-                .then_with(|| a.qualified_name.cmp(&b.qualified_name))
-                .then_with(|| a.id.cmp(&b.id))
-        });
+        sort_file_symbols(&mut hits);
         Ok(hits)
     }
 

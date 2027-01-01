@@ -451,12 +451,7 @@ impl GraphSnapshot {
             .iter()
             .filter_map(|&node| self.csr.hit(node))
             .collect();
-        hits.sort_by(|a, b| {
-            a.line_start
-                .cmp(&b.line_start)
-                .then_with(|| a.qualified_name.cmp(&b.qualified_name))
-                .then_with(|| a.id.cmp(&b.id))
-        });
+        crate::context::sort_file_symbols(&mut hits);
         hits
     }
     pub(crate) fn file_lines(&self) -> BTreeMap<String, u32> {
@@ -1364,13 +1359,6 @@ impl GraphSnapshot {
                     return;
                 };
                 let dst = c.symbols.get(e.dst_node_or_none as usize);
-                let next = if incoming {
-                    src
-                } else if let Some(dst) = dst {
-                    dst
-                } else {
-                    return;
-                };
                 let string = |k| c.text(k).to_owned();
                 let hit = EdgeHit {
                     depth: 1,
@@ -1388,7 +1376,7 @@ impl GraphSnapshot {
                     line: e.line,
                     confidence: f64::from(e.conf_x1000) / 1000.,
                 };
-                out.add(id, c.text(next.id_str), hit, limit);
+                crate::context::add_neighbor(&mut out, id, hit, incoming, limit);
             };
             if incoming {
                 for i in c.incoming(node) {

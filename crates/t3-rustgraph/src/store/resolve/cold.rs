@@ -4,47 +4,102 @@ use crate::extract::ExtractedEdge;
 
 pub(crate) struct PendingFile {
     pub path: String,
+    symbols: Vec<Symbol>,
     pub edges: Vec<ExtractedEdge>,
     pub sites: HashMap<usize, Vec<u32>>,
+}
+
+impl PendingFile {
+    pub(crate) fn new(
+        path: String,
+        edges: Vec<ExtractedEdge>,
+        sites: HashMap<usize, Vec<u32>>,
+    ) -> Self {
+        Self {
+            path,
+            edges,
+            sites,
+            symbols: Vec::new(),
+        }
+    }
+    pub(crate) fn add(&mut self, s: &crate::extract::ExtractedSymbol, fact: Option<&TypeFact>) {
+        let sig = s.signature.as_str();
+        let kind = s.kind.as_str();
+        let prefix = |p: &str| {
+            sig.get(..p.len())
+                .is_some_and(|x| x.eq_ignore_ascii_case(p))
+        };
+        self.symbols.push(Symbol {
+            id: s.id.clone(),
+            file: self.path.clone(),
+            name: s.name.clone(),
+            qualified: s.qualified_name.clone(),
+            kind: kind.into(),
+            exported: s.is_exported,
+            default: prefix("export default "),
+            returns_self: sig.trim_end_matches(' ').ends_with(['s', 'S'])
+                && sig
+                    .replace(' ', "")
+                    .to_ascii_lowercase()
+                    .ends_with("):this"),
+            declaration: s.visibility == "declaration",
+            objc_impl: kind == "class" && prefix("@implementation "),
+            macro_export: sig.starts_with("#[macro_export] macro_rules! "),
+            result: fact.map(|f| (f.target.clone(), f.factory)),
+        });
+    }
 }
 
 pub(crate) fn insert_cold(
     tx: &Connection,
     manifest: &ManifestIndex,
-    files: &[PendingFile],
+    files: &mut [PendingFile],
     pool: Option<&rayon::ThreadPool>,
+    now: i64,
 ) -> T3Result<()> {
-    // Only imports and heritage participate in Index::load. Keep their original
-    // positions as binding IDs, including gaps for ordinary calls.
-    tx.execute_batch("CREATE TEMP TABLE cg_edges AS SELECT * FROM main.cg_edges LIMIT 0")
-        .map_err(sqlite_err)?;
-    let mut seed=tx.prepare("INSERT INTO temp.cg_edges(
-             id,worktree_id,src_symbol_id,src_rel_path,dst_name,dst_qualifier,dst_scope_rel,edge_kind)
-             VALUES(?1,'',?2,?3,?4,?5,?6,?7)").map_err(sqlite_err)?;
+    let mut index = Index {
+        rust_crates: manifest.rust_crates().clone(),
+        ..Index::default()
+    };
     let mut edges = Vec::new();
     for file in files {
+        index.files.insert(file.path.clone());
+        for sym in file.symbols.drain(..) {
+            index.add_symbol(sym);
+        }
         for (pos, e) in file.edges.iter().enumerate() {
             edges.push((file.path.as_str(), e, file.sites.get(&pos)));
-            let kind = e.edge_kind.as_str();
-            if matches!(kind, "imports" | "extends" | "implements") {
-                seed.execute(params![
-                    i64::try_from(edges.len())
-                        .map_err(|_| T3Error::Other("edge overflow".into()))?,
-                    e.src_symbol_id,
-                    file.path,
-                    e.dst_name,
-                    e.dst_qualifier,
-                    e.dst_scope_rel,
-                    kind
-                ])
-                .map_err(sqlite_err)?;
+            if e.edge_kind.as_str() == "imports" {
+                index.add_module(&file.path, &e.dst_scope_rel, &e.dst_qualifier);
             }
         }
     }
-    drop(seed);
-    let index = Index::load(tx, "", manifest, None)?;
-    tx.execute_batch("DROP TABLE temp.cg_edges")
-        .map_err(sqlite_err)?;
+    index.prepare_files(tx, "", &VisibleScope::for_conn(tx, "")?)?;
+    // Preserve physical edge positions as import IDs and the SQL heritage order.
+    for (i, &(src, e, _)) in edges.iter().enumerate() {
+        if e.edge_kind.as_str() == "imports" {
+            index.add_import(
+                manifest,
+                src.into(),
+                &e.dst_name,
+                e.dst_scope_rel.clone(),
+                Binding {
+                    id: i64::try_from(i + 1).map_err(|_| T3Error::Other("edge overflow".into()))?,
+                    local: e.dst_qualifier.clone(),
+                    owned: true,
+                    ..Binding::default()
+                },
+            );
+        }
+    }
+    for kind in ["extends", "implements"] {
+        for &(src, e, _) in &edges {
+            if e.edge_kind.as_str() == kind {
+                index.add_parent(src, kind, &e.src_symbol_id, &e.dst_name, &e.dst_qualifier);
+            }
+        }
+    }
+    index.copy_objc_parents();
     let mut bindings = HashMap::new();
     for (src, bs) in &index.imports {
         for b in bs {
@@ -105,6 +160,21 @@ pub(crate) fn insert_cold(
     } else {
         (0..edges.len()).map(resolve).collect()
     };
+    let mut ids: Vec<_> = index
+        .symbols
+        .values()
+        .flatten()
+        .map(|s| s.id.as_str())
+        .collect();
+    ids.sort_unstable();
+    ids.dedup();
+    let mut graph = rank::ColdGraph {
+        ids,
+        edges: Vec::with_capacity(edges.len()),
+    };
+    let mut sites_stmt = tx
+        .prepare("INSERT INTO cg_edge_sites(edge_id,lines) VALUES(?1,?2)")
+        .map_err(sqlite_err)?;
     let mut insert=tx.prepare("INSERT INTO cg_edges(
         worktree_id,src_symbol_id,src_rel_path,dst_name,dst_qualifier,dst_scope_rel,
         dst_symbol_id,dst_rel_path,edge_kind,line,confidence) VALUES('',?1,?2,?3,?4,?5,?6,?7,?8,?9,?10)").map_err(sqlite_err)?;
@@ -112,6 +182,9 @@ pub(crate) fn insert_cold(
         let Some((kind, (sym, path))) = target else {
             continue;
         };
+        if let Some(dst) = sym {
+            graph.edges.push((&e.src_symbol_id, &dst.id, kind));
+        }
         let mut name = std::borrow::Cow::Borrowed(e.dst_name.as_str());
         if kind == "calls"
             && e.dst_scope_rel == "@macro"
@@ -139,8 +212,20 @@ pub(crate) fn insert_cold(
             ])
             .map_err(sqlite_err)?;
         if let Some(lines) = sites {
-            insert_sites(tx, tx.last_insert_rowid(), lines)?;
+            let encoded =
+                serde_json::to_string(lines).map_err(|e| T3Error::Other(e.to_string()))?;
+            sites_stmt
+                .execute(params![tx.last_insert_rowid(), encoded])
+                .map_err(sqlite_err)?;
         }
     }
+    rank::compute_and_store_pagerank(
+        tx,
+        "",
+        now,
+        true,
+        &InheritedRebindings::default(),
+        Some(graph),
+    )?;
     rebuild_module_deps(tx, "", &index, &HashSet::new(), &HashSet::new(), true)
 }

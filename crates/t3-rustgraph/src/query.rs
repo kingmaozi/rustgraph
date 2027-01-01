@@ -2386,14 +2386,7 @@ impl RustGraph {
                     continue;
                 }
             }
-            let next = if incoming {
-                edge.src_symbol_id.clone()
-            } else if let Some(dst) = &edge.dst_symbol_id {
-                dst.clone()
-            } else {
-                continue;
-            };
-            out.add(&key, &next, edge, limit);
+            crate::context::add_neighbor(&mut out, &key, edge, incoming, limit);
         }
         Ok(out.finish())
     }

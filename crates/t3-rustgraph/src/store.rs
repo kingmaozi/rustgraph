@@ -1625,7 +1625,7 @@ fn sync_tree_scope(
                     .num_threads(
                         std::thread::available_parallelism()
                             .map_or(1, usize::from)
-                            .clamp(1, 8),
+                            .clamp(1, 16),
                     )
                     .build()
                     .map_err(|e| e.to_string())
@@ -1643,7 +1643,7 @@ fn sync_tree_scope(
     // Bound retained extraction data. Large trees and existing overlays keep
     // the streaming path, including its incremental binding semantics.
     let buffered = cold
-        && discovered.values().map(|f| f.size_bytes).sum::<u64>() <= 32 * 1024 * 1024
+        && discovered.values().map(|f| f.size_bytes).sum::<u64>() <= 128 * 1024 * 1024
         && !conn
             .query_row("SELECT EXISTS(SELECT 1 FROM cg_edges)", [], |r| {
                 r.get::<_, bool>(0)
@@ -1723,9 +1723,11 @@ fn sync_tree_scope(
         let id_scope = crate::extract::id_scope(worktree_id, &sha);
         let mut facts = Vec::new();
         let mut side = crate::extract::SideFacts::default();
+        let output = extract_with_facts(&id_scope, path, info.lang, source, &mut facts, &mut side)?;
         Ok(FileObservation::Replace {
             sha,
-            output: extract_with_facts(&id_scope, path, info.lang, source, &mut facts, &mut side)?,
+            writes: SymbolWrites::new(worktree_id, path, &output),
+            output,
             side,
             facts,
         })
@@ -1785,7 +1787,7 @@ fn sync_tree_scope(
     let mut write = |(rel_path, file_info): (&String, &DiscoveredFile),
                      result: T3Result<FileObservation>|
      -> T3Result<()> {
-        let (content_sha, mut extracted, facts, side) = match result? {
+        let (content_sha, mut extracted, facts, side, writes) = match result? {
             observation @ (FileObservation::SkippedBundle | FileObservation::Unreadable) => {
                 if matches!(observation, FileObservation::Unreadable) {
                     complete = false;
@@ -1870,7 +1872,8 @@ fn sync_tree_scope(
                 output,
                 facts,
                 side,
-            } => (sha, output, facts, side),
+                writes,
+            } => (sha, output, facts, side, writes),
         };
         begin(conn, &mut transaction)?;
         let tx = &*conn;
@@ -1941,11 +1944,17 @@ fn sync_tree_scope(
             .map_err(sqlite_err)?;
         }
         if buffered {
-            pending.push(resolve::PendingFile {
-                path: rel_path.clone(),
-                edges: std::mem::take(&mut extracted.edges),
-                sites: std::mem::take(&mut sites),
-            });
+            let mut file = resolve::PendingFile::new(
+                rel_path.clone(),
+                std::mem::take(&mut extracted.edges),
+                std::mem::take(&mut sites),
+            );
+            let by_id: HashMap<_, _> = facts.iter().map(|f| (f.symbol_id.as_str(), f)).collect();
+            for (i, _, _) in &writes.rows {
+                let sym = &extracted.symbols[*i];
+                file.add(sym, by_id.get(sym.id.as_str()).copied());
+            }
+            pending.push(file);
         }
         insert_file(
             tx,
@@ -1954,7 +1963,7 @@ fn sync_tree_scope(
             &content_sha,
             &extracted,
             now_ms,
-            (&sites, buffered),
+            (&sites, buffered, writes),
         )?;
         if reused.contains(rel_path) {
             // same_edges verified the physical rows in extraction order.
@@ -1983,28 +1992,37 @@ fn sync_tree_scope(
         Ok(())
     };
     if let Some(pool) = pool {
-        // Overlap parsing with the single SQLite writer. The rendezvous channel
-        // bounds memory to the batch being written and the next one being parsed.
+        // Overlap parsing with the single SQLite writer, bounded to one batch.
         std::thread::scope(|scope| -> T3Result<()> {
-            let (send, recv) = std::sync::mpsc::sync_channel(0);
-            // Smaller batches overlap the writer with parsing for many tiny files.
-            let chunks = candidates.chunks(if buffered && candidates.len() >= 192 {
-                64
-            } else {
-                192
-            });
-            let producer = chunks.clone();
-            scope.spawn(move || {
-                for chunk in producer {
-                    let results: Vec<_> = pool.install(|| chunk.par_iter().map(prepare).collect());
-                    if send.send(results).is_err() {
-                        break;
+            // Consume in census order even when a large file finishes last.
+            // Give long parses a head start while SQLite writes earlier files.
+            let batch = if candidates.len() >= 192 { 8 } else { 1 };
+            for chunk in candidates.chunks(384) {
+                let (mut jobs, receivers): (Vec<_>, Vec<_>) = chunk
+                    .chunks(batch)
+                    .map(|files| {
+                        let (send, recv) = std::sync::mpsc::sync_channel(1);
+                        ((files, send), recv)
+                    })
+                    .unzip();
+                jobs.sort_by_key(|(files, _)| {
+                    std::cmp::Reverse(files.iter().map(|f| f.1.size_bytes).sum::<u64>())
+                });
+                let prepare = &prepare;
+                scope.spawn(move || {
+                    pool.install(|| {
+                        jobs.into_par_iter()
+                            .with_max_len(1)
+                            .for_each(|(files, send)| {
+                                let _ = send.send(files.iter().map(prepare).collect::<Vec<_>>());
+                            })
+                    })
+                });
+                for (files, recv) in chunk.chunks(batch).zip(receivers) {
+                    let results = recv.recv().map_err(|e| T3Error::Other(e.to_string()))?;
+                    for (&file, result) in files.iter().zip(results) {
+                        write(file, result)?;
                     }
-                }
-            });
-            for (chunk, results) in chunks.zip(recv) {
-                for (&file, result) in chunk.iter().zip(results) {
-                    write(file, result)?;
                 }
             }
             Ok(())
@@ -2120,7 +2138,7 @@ fn sync_tree_scope(
         if buffered {
             tx.execute_batch("INSERT INTO cg_symbols_fts(cg_symbols_fts) VALUES('rebuild')")
                 .map_err(sqlite_err)?;
-            resolve::insert_cold(tx, &manifest, &pending, pool)?;
+            resolve::insert_cold(tx, &manifest, &mut pending, pool, now_ms)?;
         } else if resolve_needed {
             freelist_dirty |= resolve::resolve_edges(
                 tx,
@@ -2159,7 +2177,16 @@ fn sync_tree_scope(
     }
 
     if resolve_needed || nodes_added || rank_stale {
-        rank::compute_and_store_pagerank(tx, worktree_id, now_ms, full || rank_stale, &aliases)?;
+        if !buffered {
+            rank::compute_and_store_pagerank(
+                tx,
+                worktree_id,
+                now_ms,
+                full || rank_stale,
+                &aliases,
+                None,
+            )?;
+        }
         if cold {
             if !buffered {
                 // Resolution grows variable-width destination columns in place. Pack
@@ -2174,13 +2201,8 @@ fn sync_tree_scope(
                 )
                 .map_err(sqlite_err)?;
             }
-            // Compact primary keys before building the secondary indexes once.
-            tx.execute_batch(
-                "REINDEX;
-                INSERT INTO cg_symbols_fts(cg_symbols_fts) VALUES('optimize');
-                INSERT INTO cg_symbols_fts_tokens(cg_symbols_fts_tokens) VALUES('optimize');",
-            )
-            .map_err(sqlite_err)?;
+            // Repack clustered primary keys before creating secondary indexes.
+            tx.execute_batch("REINDEX;").map_err(sqlite_err)?;
             tx.execute_batch(crate::schema::SECONDARY_INDEXES_SQL)
                 .map_err(sqlite_err)?;
         }
@@ -2318,7 +2340,7 @@ fn materialize_empty_overlay_file(
         &sha,
         &output,
         stamp,
-        (&HashMap::new(), false),
+        (&HashMap::new(), false, SymbolWrites::new(wt, path, &output)),
     )?;
     side.insert(tx, wt, path)?;
     insert_type_facts(tx, wt, path, facts)?;
@@ -2408,6 +2430,43 @@ fn insert_sites(tx: &Connection, edge: i64, lines: &[u32]) -> T3Result<()> {
     Ok(())
 }
 
+// Tokenization and hashing run on the parser workers, off the SQLite writer.
+struct SymbolWrites {
+    path_tokens: String,
+    rows: Vec<(usize, String, String)>,
+}
+impl SymbolWrites {
+    fn new(worktree_id: &str, rel_path: &str, extracted: &crate::extract::FileExtraction) -> Self {
+        let mut rows = Vec::with_capacity(extracted.symbols.len());
+        let mut seen = HashSet::with_capacity(extracted.symbols.len());
+        // Keep the final declaration per ID, in extraction order.
+        for (i, sym) in extracted.symbols.iter().enumerate().rev() {
+            if seen.insert(&sym.id) {
+                let tokens = if sym.name == sym.qualified_name {
+                    IdentifierTokens::new(&[&sym.name]).joined()
+                } else {
+                    IdentifierTokens::new(&[&sym.name, &sym.qualified_name]).joined()
+                };
+                rows.push((
+                    i,
+                    tokens,
+                    crate::extract::make_stable_symbol_key(
+                        worktree_id,
+                        rel_path,
+                        &sym.qualified_name,
+                        sym.kind,
+                    ),
+                ));
+            }
+        }
+        rows.reverse();
+        Self {
+            rows,
+            path_tokens: split_identifier_tokens(rel_path),
+        }
+    }
+}
+
 fn insert_file(
     tx: &Connection,
     worktree_id: &str,
@@ -2415,7 +2474,7 @@ fn insert_file(
     content_sha: &str,
     extracted: &crate::extract::FileExtraction,
     now_ms: i64,
-    (sites, bulk): (&HashMap<usize, Vec<u32>>, bool),
+    (sites, bulk, writes): (&HashMap<usize, Vec<u32>>, bool, SymbolWrites),
 ) -> T3Result<()> {
     let rel_path = &file_info.rel_path;
     tx.prepare_cached("INSERT INTO cg_files \
@@ -2445,18 +2504,8 @@ fn insert_file(
         )
         .map_err(sqlite_err)?;
     let mut insert_original=tx.prepare_cached("INSERT INTO cg_symbols_fts(rowid,name,qualified_name,rel_path,signature) VALUES (?1,?2,?3,?4,?5)").map_err(sqlite_err)?;
-    let path_tokens = split_identifier_tokens(rel_path);
-    // Index only the last declaration for each ID so both FTS indexes share its rowid.
-    let last: HashMap<_, _> = extracted
-        .symbols
-        .iter()
-        .enumerate()
-        .map(|(i, s)| (s.id.as_str(), i))
-        .collect();
-    for (i, sym) in extracted.symbols.iter().enumerate() {
-        if last.get(sym.id.as_str()) != Some(&i) {
-            continue;
-        }
+    for (i, tokens, key) in writes.rows {
+        let sym = &extracted.symbols[i];
         insert_symbol
             .execute(params![
                 sym.id,
@@ -2477,15 +2526,7 @@ fn insert_file(
             .map_err(sqlite_err)?;
         let rowid = tx.last_insert_rowid();
         insert_tokens
-            .execute(params![
-                rowid,
-                if sym.name == sym.qualified_name {
-                    IdentifierTokens::new(&[&sym.name]).joined()
-                } else {
-                    IdentifierTokens::new(&[&sym.name, &sym.qualified_name]).joined()
-                },
-                path_tokens
-            ])
+            .execute(params![rowid, tokens, writes.path_tokens])
             .map_err(sqlite_err)?;
         if !bulk {
             insert_original
@@ -2499,17 +2540,7 @@ fn insert_file(
                 .map_err(sqlite_err)?;
         }
         insert_key
-            .execute(params![
-                sym.id,
-                worktree_id,
-                rel_path,
-                crate::extract::make_stable_symbol_key(
-                    worktree_id,
-                    rel_path,
-                    &sym.qualified_name,
-                    sym.kind
-                )
-            ])
+            .execute(params![sym.id, worktree_id, rel_path, key])
             .map_err(sqlite_err)?;
     }
 
@@ -2883,6 +2914,7 @@ enum FileObservation {
     Replace {
         sha: String,
         output: crate::extract::FileExtraction,
+        writes: SymbolWrites,
         facts: Vec<TypeFact>,
         side: crate::extract::SideFacts,
     },

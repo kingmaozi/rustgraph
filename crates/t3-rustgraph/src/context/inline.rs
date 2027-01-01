@@ -1,7 +1,31 @@
 use super::*;
 
-// Fit the graph first. Reserve JSON framing and counter growth, then share
-// the remaining wire budget across a small batch of verified slices.
+pub(super) fn metadata_budget(total: usize, enabled: bool, percent: usize) -> usize {
+    if enabled && total >= 3000 {
+        total
+            - (total / 100 * percent + total % 100 * percent / 100)
+                .max(1200)
+                .min(total - 1400)
+    } else {
+        total
+    }
+}
+
+pub(super) fn verified_ref(
+    a: &dyn ContextAdapter,
+    path: &str,
+    start: u32,
+    end: u32,
+) -> T3Result<Option<EvidenceRef>> {
+    Ok(a.file_sha(path)?.map(|sha| {
+        let end = end.min(start.saturating_add(34));
+        let mut r = EvidenceRef::from_line_range(path, start, end);
+        r.stamp = format!("{sha}:{start}-{end}");
+        r.file_sha = sha;
+        r
+    }))
+}
+
 pub(super) const MAX_SNIPPETS: usize = 3;
 
 pub(super) fn read(
@@ -18,12 +42,27 @@ pub(super) fn read(
         return Ok(vec![]);
     }
     let mut left = left.saturating_sub(r#","inlineSnippets":[]"#.len() + 2);
-    let report = read_evidence_fair(root, &refs[..n], &BTreeMap::new(), left, 1024.min(left / n))?;
+    let mut ranges = refs[..n].to_vec();
+    for r in &mut ranges {
+        if r.line_end > r.line_start.saturating_add(34) {
+            r.line_end = r.line_start + 34;
+            r.stamp = format!("{}:{}-{}", r.file_sha, r.line_start, r.line_end);
+        }
+    }
+    let report = read_evidence_fair(root, &ranges, &BTreeMap::new(), left, 1024.min(left / n))?;
     let mut out = Vec::new();
     for (i, mut snippet) in report.snippets.into_iter().enumerate() {
         let Some(mut raw) = snippet.content.take() else {
             continue;
         };
+        // A short source may end before the requested window.
+        let end = snippet
+            .line_start
+            .saturating_add(u32::try_from(raw.split('\n').count() - 1).unwrap_or(u32::MAX));
+        if end < snippet.line_end {
+            snippet.line_end = end;
+            snippet.stamp = format!("{}:{}-{end}", ranges[i].file_sha, snippet.line_start);
+        }
         let quota = left / (n - i);
         // Replace null with a quoted JSON string and charge one array separator.
         let overhead = json_len(&snippet)? - "null".len() + 1;
@@ -52,14 +91,32 @@ pub(super) fn append<'a>(
     mut refs: impl Iterator<Item = (&'a str, u32, u32)>,
 ) {
     let mut shown = Vec::new();
-    for s in snippets {
+    let mut first = true;
+    for (i, s) in snippets.iter().enumerate() {
         let Some(content) = &s.content else { continue };
-        let block = format!(
-            "\n### {}:L{}-L{}\n```\n{content}\n```\n",
+        let heading = if first {
+            "\n## Evidence Snippets\n"
+        } else {
+            ""
+        };
+        let prefix = format!(
+            "{heading}\n### {}:L{}-L{}\n```\n",
             s.rel_path, s.line_start, s.line_end
         );
-        if out.len() + block.len() <= max {
-            out.push_str(&block);
+        let suffix = "\n```\n";
+        let left = max.saturating_sub(out.len());
+        let quota = left / (snippets.len() - i);
+        let framing = prefix.len() + suffix.len();
+        let room = if quota > framing { quota } else { left }.saturating_sub(framing);
+        let cut = truncate_utf8(content, room);
+        if cut.is_empty() {
+            continue;
+        }
+        first = false;
+        out.push_str(&prefix);
+        out.push_str(cut);
+        out.push_str(suffix);
+        if cut.len() == content.len() {
             shown.push(s);
         }
     }
