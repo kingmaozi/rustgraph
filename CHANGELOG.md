@@ -63,6 +63,7 @@ Same-host serial alternating CLI multi-loop A/B (formal `v0.7.0` vs the `v0.8.0`
 - **Snippet quota and guard filtering defects (R23)**: inline snippet quotas no longer starve the highest-ranked bodies, and 1-hop guard filtering stops test-only guards from crowding out production callers in review evidence.
 - **False Serde breaking-change risks (R27)**: types whose only change is `#[serde(skip)]`-style skipped fields no longer escalate review risk, because field comparison now runs against the base syntax tree.
 - **Search fanout drowning (R25/R29)**: high-fanout literal hits no longer get automatic context windows, and batch search windows share one bounded charge budget across queries so one term cannot consume the whole response.
+- **Guard non-directory parent (platform stability)**: `SafePathGuard` now returns `PathOutsideRoot` for a non-directory intermediate component on all platforms instead of a platform-dependent IO error; the unanchored fast open keeps its existing `NotADirectory` semantics. No schema or API change.
 
 ### SQLite Storage & Schema Notes (schema_version = 3)
 

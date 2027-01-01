@@ -39,6 +39,9 @@ fn parent_chain<'a>(path: &'a Path, anchor: Option<&Path>) -> T3Result<Vec<(&'a 
     for p in parents.into_iter().rev() {
         let m = metadata(p)?;
         if !m.is_dir() {
+            if anchor.is_some() {
+                return Err(outside(p));
+            }
             return Err(io::Error::from(io::ErrorKind::NotADirectory).into());
         }
         chain.push((p, m));
@@ -563,6 +566,33 @@ mod tests {
             Ok(())
         })
     }
+    #[cfg(unix)]
+    #[test]
+    fn non_dir_parent_is_outside_only_when_anchored() -> T3Result<()> {
+        with_guard("parent-chain-nondir", |g| {
+            let sub = g.anchor().join("sub");
+            fs::create_dir(&sub)?;
+            fs::write(sub.join("data"), b"abc")?;
+            let path = sub.join("data").join("child");
+            // Anchored (SafePathGuard): stable PathOutsideRoot on every platform.
+            assert!(matches!(
+                parent_chain(&path, Some(g.anchor())),
+                Err(T3Error::PathOutsideRoot { .. })
+            ));
+            // Unanchored (open_regular_file_nofollow_fast): keep NotADirectory.
+            assert!(matches!(
+                parent_chain(&path, None),
+                Err(T3Error::Io(e)) if e.kind() == io::ErrorKind::NotADirectory
+            ));
+            std::os::unix::fs::symlink("sub", g.anchor().join("link"))?;
+            assert!(matches!(
+                parent_chain(&g.anchor().join("link").join("child"), Some(g.anchor())),
+                Err(T3Error::SymlinkEscape { .. })
+            ));
+            Ok(())
+        })
+    }
+
     #[test]
     fn drop_unlocks_even_with_cloned_descriptor() -> T3Result<()> {
         with_guard("cloned-fd", |g| {
