@@ -276,11 +276,12 @@ fn urgent(o: &ReviewObligationHit) -> bool {
 }
 fn order_for_budget(rows: &mut [ReviewObligationHit]) {
     rows.sort_by_key(|o| {
+        let test = is_test_rel_path(&o.target_path);
         if guard_read(o) {
-            (1, 0)
+            (test, 1, 0)
         } else {
             let p = priority(&o.priority);
-            (if p <= 1 { 0 } else { 2 }, p)
+            (test, if p <= 1 { 0 } else { 2 }, p)
         }
     });
 }
@@ -599,9 +600,9 @@ fn review_brief_with_metadata_limit(
             alerts,
             siblings(a, &files, &modified_ids)?,
             cross_callees(a, &files, &modified_ids, &mut obs)?,
-            signals::collect(head, a, &files, &changed_symbols, &changes)?,
+            signals::collect(head, a, &files, &changed_symbols, &changes, &req.base_files)?,
             if req.inline_snippets {
-                inline::review_refs(a, &files, &modified_ids, &changes)?
+                review_refs(a, &files, &modified_ids, &changed_symbols, &changes)?
             } else {
                 Vec::new()
             },
@@ -682,7 +683,9 @@ fn review_brief_with_metadata_limit(
         signals.attach(&mut brief, budget)?;
         brief.fit(budget)?;
     } else {
-        let metadata = inline::metadata_budget(budget, req.inline_snippets, 38).min(metadata_limit);
+        let hint_reserve = signals.reserve_bytes().min(budget / 4);
+        let target = budget.saturating_sub(hint_reserve).max(budget.min(512));
+        let metadata = inline::metadata_budget(target, req.inline_snippets, 38).min(metadata_limit);
         brief.fit(metadata)?;
         signals.attach(&mut brief, budget)?;
         if !refs.is_empty() {
@@ -1418,6 +1421,110 @@ fn siblings(
     Ok(hits.into_iter().map(|(_, h)| h).collect())
 }
 
+fn review_refs(
+    a: &dyn ContextAdapter,
+    files: &Files,
+    modified: &HashSet<&str>,
+    changed_symbols: &[ReviewChangedSymbol],
+    changes: &[ChangedRange],
+) -> T3Result<Vec<(EvidenceRef, u32)>> {
+    let is_breaking = |s: &SymbolHit| {
+        changed_symbols.iter().any(|c| {
+            c.rel_path == s.rel_path
+                && c.line == s.line_start
+                && c.qualified_name == s.qualified_name
+                && breaking(c)
+        })
+    };
+    let symbol_tier = |s: &SymbolHit| -> u8 {
+        let lines = s.line_end.saturating_sub(s.line_start) + 1;
+        if is_breaking(s) {
+            0
+        } else if s.kind == "struct" && lines > 3 {
+            1
+        } else if matches!(s.kind.as_str(), "function" | "method") && lines > 3 {
+            2
+        } else if !matches!(s.kind.as_str(), "struct" | "function" | "method") && lines > 3 {
+            3
+        } else {
+            4
+        }
+    };
+    let mut candidates = Vec::new();
+    for (path, symbols) in files {
+        let mut changed = symbols
+            .iter()
+            .filter(|s| modified.contains(s.id.as_str()) && !is_test_symbol(s))
+            .collect::<Vec<_>>();
+        let snapshot = changed.clone();
+        changed.retain(|s| {
+            !snapshot.iter().any(|outer| {
+                !std::ptr::eq(*outer, *s)
+                    && outer.line_start <= s.line_start
+                    && s.line_end <= outer.line_end
+                    && ((outer.line_start, outer.line_end) != (s.line_start, s.line_end)
+                        || (s.kind == "field" && outer.kind != "field")
+                        || (s.kind == outer.kind && outer.id < s.id))
+            })
+        });
+        changed.sort_by(|x, y| {
+            (symbol_tier(x), x.line_start, &x.qualified_name).cmp(&(
+                symbol_tier(y),
+                y.line_start,
+                &y.qualified_name,
+            ))
+        });
+        for (slot, s) in changed.into_iter().take(2).enumerate() {
+            let line = changes
+                .iter()
+                .filter(|c| {
+                    c.rel_path == *path
+                        && c.new_line_start <= s.line_end
+                        && c.new_line_end >= s.line_start
+                })
+                .map(|c| c.new_line_start.max(s.line_start))
+                .min()
+                .unwrap_or(s.line_start);
+            candidates.push((symbol_tier(s), slot, s, line));
+        }
+    }
+    if candidates.iter().any(|&(tier, _, _, _)| tier <= 2) {
+        candidates.retain(|&(tier, _, _, _)| tier < 4);
+    }
+    candidates.sort_by(|x, y| {
+        (x.0 > 2, x.1, x.0, &x.2.rel_path, x.2.line_start).cmp(&(
+            y.0 > 2,
+            y.1,
+            y.0,
+            &y.2.rel_path,
+            y.2.line_start,
+        ))
+    });
+    let mut out: Vec<(EvidenceRef, u32)> = Vec::new();
+    for (_, _, s, line) in candidates {
+        let Some(r) = inline::body(a, s, line, 100)? else {
+            continue;
+        };
+        if out.iter().any(|(prev, _)| {
+            prev.rel_path == r.rel_path
+                && prev.line_start <= r.line_start
+                && r.line_end <= prev.line_end
+        }) {
+            continue;
+        }
+        out.retain(|(prev, _)| {
+            !(prev.rel_path == r.rel_path
+                && r.line_start <= prev.line_start
+                && prev.line_end <= r.line_end)
+        });
+        out.push((r, line));
+        if out.len() == 4 {
+            break;
+        }
+    }
+    Ok(out)
+}
+
 fn breaking(c: &ReviewChangedSymbol) -> bool {
     c.is_exported
         && matches!(
@@ -1520,22 +1627,44 @@ impl ReviewBrief {
                 }
             }};
         }
-        trim!(
-            changed_symbols,
-            self.changed_symbols.partition_point(breaking)
-        );
-        let urgent_normal = self.unresolved_obligations.partition_point(urgent);
-        let urgent_and_guards = self
+        let breaking_end = self.changed_symbols.partition_point(breaking);
+        let changed_floor = if budget >= 768 {
+            (breaking_end + 1).min(self.changed_symbols.len())
+        } else {
+            breaking_end
+        };
+        trim!(changed_symbols, changed_floor);
+        let prod_end = self
             .unresolved_obligations
-            .partition_point(|o| urgent(o) || guard_read(o));
-        // Keep a normal witness ahead of guards even when all ordinary work is low priority.
-        let (normal_floor, stage1_floor) =
-            if urgent_normal == 0 && urgent_and_guards < self.unresolved_obligations.len() {
+            .partition_point(|o| !is_test_rel_path(&o.target_path));
+        let test_ug = prod_end
+            + self.unresolved_obligations[prod_end..]
+                .partition_point(|o| urgent(o) || guard_read(o));
+        let (normal_floor, prod_ug_floor, stage1_floor) = if prod_end > 0 {
+            let urgent_normal = self.unresolved_obligations[..prod_end].partition_point(urgent);
+            let urgent_and_guards = self.unresolved_obligations[..prod_end]
+                .partition_point(|o| urgent(o) || guard_read(o));
+            // Keep a normal witness ahead of guards even when all ordinary work is low priority.
+            let (nf, ugf) = if urgent_normal == 0 && urgent_and_guards < prod_end {
                 self.unresolved_obligations[..=urgent_and_guards].rotate_right(1);
                 (1, urgent_and_guards + 1)
             } else {
                 (urgent_normal, urgent_and_guards)
             };
+            let s1 = if test_ug > prod_end { test_ug } else { ugf };
+            (nf, ugf, s1)
+        } else {
+            let urgent_normal = self.unresolved_obligations.partition_point(urgent);
+            let urgent_and_guards = self
+                .unresolved_obligations
+                .partition_point(|o| urgent(o) || guard_read(o));
+            if urgent_normal == 0 && urgent_and_guards < self.unresolved_obligations.len() {
+                self.unresolved_obligations[..=urgent_and_guards].rotate_right(1);
+                (1, urgent_and_guards + 1, urgent_and_guards + 1)
+            } else {
+                (urgent_normal, urgent_and_guards, urgent_and_guards)
+            }
+        };
         trim!(unresolved_obligations, stage1_floor);
         trim!(blast_siblings, 0);
         // Both the array and its omission counter disappear at zero. Recompute
@@ -1569,6 +1698,10 @@ impl ReviewBrief {
             .unmodified_callers
             .partition_point(|c| c.depth == 1 && c.edge_kind != "rpc_dispatch");
         trim!(unmodified_callers, direct);
+        if prod_end > 0 {
+            trim!(unresolved_obligations, prod_end);
+            trim!(unresolved_obligations, prod_ug_floor);
+        }
         trim!(unresolved_obligations, normal_floor);
         if !self.inline_snippets.is_empty() {
             // Preserve a direct caller and an obligation even under a large API diff.
@@ -1661,17 +1794,38 @@ fn append_section(
 
 /// Render evidence in review order and cut only at UTF-8 boundaries.
 pub fn format_review_brief(b: &ReviewBrief, max_bytes: usize) -> String {
+    let hints_reserve = if b.audit_hints.is_empty() {
+        0
+    } else {
+        let raw =
+            "## Audit hints\n".len() + b.audit_hints.iter().map(|h| h.len() + 3).sum::<usize>();
+        raw.min(max_bytes * 2 / 5)
+    };
+    let effective_max = max_bytes.saturating_sub(hints_reserve);
     // Guarantee the title and risk metadata a bounded share first, as in
     // format_context_pack_v3. metadata_budget only reserves its 38%
     // evidence share at >= 3000 bytes, so apply the same reserve below.
     let metadata_cap = if b.inline_snippets.is_empty() {
-        max_bytes
-    } else if max_bytes >= 3000 {
-        inline::metadata_budget(max_bytes, true, 38)
+        effective_max
+    } else if effective_max >= 3000 {
+        inline::metadata_budget(effective_max, true, 38)
     } else {
-        max_bytes - (max_bytes / 100 * 38 + max_bytes % 100 * 38 / 100)
+        effective_max - (effective_max / 100 * 38 + effective_max % 100 * 38 / 100)
     };
     let mut s = render_metadata(b, metadata_cap);
+    if !b.audit_hints.is_empty() {
+        let hint_limit = if b.inline_snippets.is_empty() {
+            max_bytes
+        } else {
+            (s.len() + hints_reserve).min(max_bytes)
+        };
+        let _ = append_section(
+            &mut s,
+            hint_limit,
+            "Audit hints",
+            b.audit_hints.iter().map(|h| format!("- {h}")),
+        );
+    }
     inline::append(
         &mut s,
         max_bytes,
@@ -1679,12 +1833,28 @@ pub fn format_review_brief(b: &ReviewBrief, max_bytes: usize) -> String {
         Some(&b.snippet_changes),
         b.ranges(),
     );
-    for hint in &b.audit_hints {
-        if s.len() + hint.len() + 4 <= max_bytes {
-            s.push_str(&format!("\n- {hint}\n"));
-        }
-    }
     s
+}
+
+fn format_obligation_row(o: &ReviewObligationHit) -> String {
+    format!(
+        "- {} {:?} {}:{} {} ← {} {} {}",
+        o.priority,
+        o.kind,
+        o.target_path,
+        o.line,
+        o.target_symbol.as_deref().unwrap_or(""),
+        o.source_symbol,
+        o.contract_key.as_deref().unwrap_or(""),
+        o.reason
+    )
+}
+
+fn format_caller_row(c: &ReviewCallerHit) -> String {
+    format!(
+        "- {}:{} {} → {} ({}, depth {})",
+        c.rel_path, c.line, c.symbol, c.target_symbol, c.edge_kind, c.depth
+    )
 }
 
 fn render_metadata(b: &ReviewBrief, max_bytes: usize) -> String {
@@ -1708,9 +1878,30 @@ fn render_metadata(b: &ReviewBrief, max_bytes: usize) -> String {
             }
         };
     }
+    macro_rules! preformatted_section {
+        ($title:expr, $rows:expr) => {
+            if !append_section(&mut s, max_bytes, $title, ($rows).into_iter()) {
+                return s;
+            }
+        };
+    }
     // Public DTOs may also be supplied by callers in arbitrary order.
-    let (api, other_changes): (Vec<_>, Vec<_>) =
+    let (api, mut other_changes): (Vec<_>, Vec<_>) =
         b.changed_symbols.iter().partition(|c| breaking(c));
+    other_changes.sort_by(|x, y| {
+        (
+            is_test_rel_path(&x.rel_path),
+            &x.rel_path,
+            x.line,
+            &x.qualified_name,
+        )
+            .cmp(&(
+                is_test_rel_path(&y.rel_path),
+                &y.rel_path,
+                y.line,
+                &y.qualified_name,
+            ))
+    });
     let mut alerts: Vec<_> = b.incremental_arch_alerts.iter().collect();
     alerts.sort_by_key(|v| v.rule != "public_api_guard");
     section!(
@@ -1739,56 +1930,143 @@ fn render_metadata(b: &ReviewBrief, max_bytes: usize) -> String {
     let mut obs = b.unresolved_obligations.clone();
     compact_consumers(&mut obs);
     order_for_budget(&mut obs);
-    let (urgent_normal, rest) = obs.split_at(obs.partition_point(urgent));
-    let (guards, low_normal) = rest.split_at(rest.partition_point(guard_read));
-    let (remaining, other) = if !urgent_normal.is_empty() {
-        (urgent_normal, low_normal)
+    let (prod_obs, test_obs) =
+        obs.split_at(obs.partition_point(|o| !is_test_rel_path(&o.target_path)));
+    let (prod_urgent, prod_rest) = prod_obs.split_at(prod_obs.partition_point(urgent));
+    let (prod_guards, prod_low) = prod_rest.split_at(prod_rest.partition_point(guard_read));
+    let (test_urgent, test_rest) = test_obs.split_at(test_obs.partition_point(urgent));
+    let (test_guards, test_low) = test_rest.split_at(test_rest.partition_point(guard_read));
+    let has_urgent = !prod_urgent.is_empty() || !test_urgent.is_empty();
+    let (rem_prod, oth_prod, rem_test, oth_test) = if has_urgent {
+        (prod_urgent, prod_low, test_urgent, test_low)
+    } else if !prod_low.is_empty() {
+        let (first, tail) = prod_low.split_at(1);
+        (first, tail, &[][..], test_low)
     } else {
-        low_normal.split_at(low_normal.len().min(1))
+        let (first, tail) = test_low.split_at(test_low.len().min(1));
+        (&[][..], &[][..], first, tail)
+    };
+    let total_test_obs = rem_test.len() + test_guards.len() + oth_test.len();
+    let omitted_test_obs = total_test_obs.saturating_sub(2);
+    let mut test_shown = 0usize;
+    let mut last_test_section = 0u8;
+    let mut remaining_rows = Vec::new();
+    let mut remaining_prod_bytes = 0usize;
+    for o in rem_prod {
+        let row = format_obligation_row(o);
+        remaining_prod_bytes += row.len().min(260) + 1;
+        remaining_rows.push(row);
+    }
+    for o in rem_test {
+        if test_shown < 2 {
+            test_shown += 1;
+            last_test_section = 0;
+            remaining_rows.push(format_obligation_row(o));
+        }
+    }
+    let mut guard_rows = Vec::new();
+    let mut guard_prod_bytes = 0usize;
+    for o in prod_guards {
+        let row = format_obligation_row(o);
+        guard_prod_bytes += row.len().min(260) + 1;
+        guard_rows.push(row);
+    }
+    for o in test_guards {
+        if test_shown < 2 {
+            test_shown += 1;
+            last_test_section = 1;
+            guard_rows.push(format_obligation_row(o));
+        }
+    }
+    let mut other_rows: Vec<String> = oth_prod.iter().map(format_obligation_row).collect();
+    for o in oth_test {
+        if test_shown < 2 {
+            test_shown += 1;
+            last_test_section = 2;
+            other_rows.push(format_obligation_row(o));
+        }
+    }
+    if omitted_test_obs > 0 {
+        let notice = format!("- ... +{omitted_test_obs} more test obligations omitted");
+        match last_test_section {
+            2 => other_rows.push(notice),
+            1 => guard_rows.push(notice),
+            _ => remaining_rows.push(notice),
+        }
+    }
+    if remaining_prod_bytes > 0 {
+        remaining_prod_bytes += "## Which obligations remain?\n".len() + 32;
+    }
+    let guard_bytes = if guard_prod_bytes == 0 {
+        0
+    } else {
+        "## Guard field reads\n".len() + guard_prod_bytes
     };
     let mut callers: Vec<_> = b.unmodified_callers.iter().collect();
     callers.sort_by(|x, y| caller_key(x).cmp(&caller_key(y)));
-    macro_rules! obligations {
-        ($title:expr,$items:expr) => {
-            section!(
-                $title,
-                $items,
-                o,
-                "- {} {:?} {}:{} {} ← {} {} {}",
-                o.priority,
-                o.kind,
-                o.target_path,
-                o.line,
-                o.target_symbol.as_deref().unwrap_or(""),
-                o.source_symbol,
-                o.contract_key.as_deref().unwrap_or(""),
-                o.reason
-            );
-        };
-    }
-
     let (direct, indirect) = callers
         .split_at(callers.partition_point(|c| c.depth == 1 && c.edge_kind != "rpc_dispatch"));
-    macro_rules! caller_section {
-        ($title:expr,$items:expr) => {
-            section!(
-                $title,
-                $items,
-                c,
-                "- {}:{} {} → {} ({}, depth {})",
-                c.rel_path,
-                c.line,
-                c.symbol,
-                c.target_symbol,
-                c.edge_kind,
-                c.depth
-            );
-        };
+    let direct_rows: Vec<String> = direct.iter().map(|c| format_caller_row(c)).collect();
+    let direct_prod_bytes = {
+        let prod_sum: usize = direct
+            .iter()
+            .filter(|c| !is_test_rel_path(&c.rel_path))
+            .zip(direct_rows.iter())
+            .map(|(_, r)| r.len().min(260) + 1)
+            .sum();
+        if prod_sum == 0 {
+            0
+        } else {
+            "## Which callers need updates?\n".len() + prod_sum + 32
+        }
+    };
+    if !other_changes.is_empty() {
+        let total_other = other_changes.len() + b.omitted_counts.changed_symbols;
+        let avail = max_bytes.saturating_sub(s.len());
+        let prod_reserve = (direct_prod_bytes + remaining_prod_bytes + guard_bytes).min(avail / 2);
+        let wc_budget = avail.saturating_sub(prod_reserve);
+        let max_show = other_changes.len().min(20);
+        let formatted: Vec<String> = other_changes[..max_show]
+            .iter()
+            .map(|c| {
+                format!(
+                    "- {}:{} {} {:?}",
+                    c.rel_path, c.line, c.qualified_name, c.change_type
+                )
+            })
+            .collect();
+        let heading_len = "## What changed?\n".len();
+        let mut keep = max_show;
+        while keep > 1 {
+            let more = total_other - keep;
+            let tail_len = if more > 0 {
+                format!("- ... +{more} more\n").len()
+            } else {
+                0
+            };
+            let body_len: usize = formatted[..keep].iter().map(|r| r.len() + 1).sum();
+            if heading_len + body_len + tail_len <= wc_budget {
+                break;
+            }
+            keep -= 1;
+        }
+        let mut wc_rows: Vec<String> = formatted.into_iter().take(keep).collect();
+        let more = total_other - keep;
+        if more > 0 {
+            wc_rows.push(format!("- ... +{more} more"));
+        }
+        preformatted_section!("What changed?", wc_rows);
     }
-    caller_section!("Which callers need updates?", direct);
-    obligations!("Which obligations remain?", remaining);
-    obligations!("Guard field reads", guards);
-    caller_section!("Indirect and RPC callers", indirect);
+    preformatted_section!("Which callers need updates?", direct_rows);
+    preformatted_section!("Which obligations remain?", remaining_rows);
+    preformatted_section!("Guard field reads", guard_rows);
+    section!(
+        "Indirect and RPC callers",
+        indirect,
+        c,
+        "{}",
+        format_caller_row(c)
+    );
     section!(
         "What usually changes together?",
         &b.missed_cochange_peers,
@@ -1822,17 +2100,7 @@ fn render_metadata(b: &ReviewBrief, max_bytes: usize) -> String {
         h.peer_of,
         h.reason
     );
-    obligations!("What else needs review?", other);
-    section!(
-        "What changed?",
-        other_changes,
-        c,
-        "- {}:{} {} {:?}",
-        c.rel_path,
-        c.line,
-        c.qualified_name,
-        c.change_type
-    );
+    preformatted_section!("What else needs review?", other_rows);
     s
 }
 #[test]

@@ -176,51 +176,6 @@ fn search_refs(
     })
 }
 
-pub(super) fn review_refs(
-    a: &dyn ContextAdapter,
-    files: &BTreeMap<String, Vec<SymbolHit>>,
-    modified: &HashSet<&str>,
-    changes: &[ChangedRange],
-) -> T3Result<Vec<(EvidenceRef, u32)>> {
-    let mut candidates = Vec::new();
-    for (path, symbols) in files {
-        let mut changed = symbols
-            .iter()
-            .filter(|s| modified.contains(s.id.as_str()) && !review_brief::is_test_symbol(s))
-            .collect::<Vec<_>>();
-        changed.sort_by_key(|s| !matches!(s.kind.as_str(), "function" | "method"));
-        for (slot, s) in changed.into_iter().take(2).enumerate() {
-            let line = changes
-                .iter()
-                .filter(|c| {
-                    c.rel_path == *path
-                        && c.new_line_start <= s.line_end
-                        && c.new_line_end >= s.line_start
-                })
-                .map(|c| c.new_line_start.max(s.line_start))
-                .min()
-                .unwrap_or(s.line_start);
-            candidates.push((
-                !matches!(s.kind.as_str(), "function" | "method"),
-                slot,
-                s,
-                line,
-            ));
-        }
-    }
-    candidates.sort_by_key(|&(other, slot, _, _)| (other, slot));
-    let mut out = Vec::new();
-    for (_, _, s, line) in candidates {
-        if let Some(r) = body(a, s, line, 100)? {
-            out.push((r, line));
-        }
-        if out.len() == 4 {
-            break;
-        }
-    }
-    Ok(out)
-}
-
 pub(super) fn read(
     view: ContextView<'_>,
     refs: &[EvidenceRef],
@@ -323,6 +278,15 @@ pub(super) fn append<'a>(
     let mut first = true;
     for s in snippets {
         let Some(content) = &s.content else { continue };
+        let (reason, body) = crate::format::split_reason_header(content);
+        let Some(body) = body else { continue };
+        let numbered = crate::format::number_lines(body, s.line_start);
+        let longest = numbered
+            .split(|c| c != '`')
+            .map(str::len)
+            .max()
+            .unwrap_or_default();
+        let fence = "`".repeat((longest + 1).max(3));
         let heading = if first {
             "\n## Evidence Snippets\n"
         } else {
@@ -332,24 +296,25 @@ pub(super) fn append<'a>(
             .and_then(|lines| lines.get(&s.id))
             .map(|line| format!(" · changed L{line}"))
             .unwrap_or_default();
+        let reason_line = reason.map_or_else(String::new, |h| format!("{h}\n"));
         let prefix = format!(
-            "{heading}\n### {}:L{}-L{}{label}\n```\n",
+            "{heading}\n### {}:L{}-L{}{label}\n{reason_line}{fence}\n",
             s.rel_path, s.line_start, s.line_end
         );
-        let suffix = "\n```\n";
+        let suffix = format!("\n{fence}\n");
         let left = max.saturating_sub(out.len());
 
         let framing = prefix.len() + suffix.len();
         let room = left.saturating_sub(framing);
-        let cut = truncate_utf8(content, room);
+        let cut = truncate_prefixed_lines(&numbered, room);
         if cut.is_empty() {
             continue;
         }
         first = false;
         out.push_str(&prefix);
         out.push_str(cut);
-        out.push_str(suffix);
-        if cut.len() == content.len() && s.status == "ok" {
+        out.push_str(&suffix);
+        if cut.len() == numbered.len() && s.status == "ok" {
             shown.push(s);
         }
     }
@@ -363,4 +328,32 @@ pub(super) fn append<'a>(
     {
         out.push_str(NEXT);
     }
+}
+
+fn truncate_prefixed_lines(numbered: &str, room: usize) -> &str {
+    if numbered.len() <= room {
+        return numbered;
+    }
+    if room == 0 {
+        return "";
+    }
+    if numbered.as_bytes().get(room) == Some(&b'\n') {
+        return &numbered[..room];
+    }
+    let bound = numbered.floor_char_boundary(room);
+    if let Some(nl) = numbered[..bound].rfind('\n') {
+        return &numbered[..nl];
+    }
+    let Some(bar) = numbered.find('|') else {
+        return "";
+    };
+    let prefix_end = if numbered.as_bytes().get(bar + 1) == Some(&b' ') {
+        bar + 2
+    } else {
+        bar + 1
+    };
+    if room < prefix_end {
+        return "";
+    }
+    truncate_utf8(numbered, room)
 }

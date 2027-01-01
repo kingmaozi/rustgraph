@@ -77,7 +77,11 @@ fn evidence_ranges_and_overrides() -> Result {
     r.write("long.rs", &src)?;
     let range = "long.rs:1-300";
     let md = r.cli(&["read-evidence", range])?;
-    assert!(md.contains(src.trim_end()));
+    let numbered = (1..=300)
+        .map(|i| format!("{i}| // source line {i:03} with enough bytes to need paging"))
+        .collect::<Vec<_>>()
+        .join("\n");
+    assert!(md.contains(&numbered));
     let short: Value = serde_json::from_str(&r.cli(&[
         "read-evidence",
         range,
@@ -110,33 +114,77 @@ fn review_reserves_changed_functions_and_alerts() -> Result {
         4096
     );
     let r = Repo::new("review")?;
-    let mut changes = vec![];
-    let mut users = String::new();
-    for file in ["alpha", "beta", "gamma"] {
+    let gen_src = |file: &str, before: bool| -> String {
         let mut src = String::new();
         for i in 0..12 {
             src += &format!(
                 "pub fn save_{file}_{i}() {{\n{}{}    finish_{file}_{i}();\n}}\n",
-                if i == 0 { "    validate();\n" } else { "" },
-                "    step_with_some_context();\n".repeat(28)
+                if !before && i == 0 {
+                    "    validate();\n"
+                } else {
+                    ""
+                },
+                "    step_with_some_context();\n".repeat(if before { 27 } else { 28 })
             );
+        }
+        if before {
+            src += "#[derive(Deserialize)]\npub struct Config {\n pub old: usize,\n}\n";
+        } else {
+            src += "#[derive(Deserialize)]\npub struct Config {\n pub required: usize,\n}\n";
+        }
+        src
+    };
+    let mut users = String::new();
+    for file in ["alpha", "beta", "gamma"] {
+        for i in 0..12 {
             users += &format!("fn user_{file}_{i}(){{save_{file}_{i}();}}\n");
         }
-        src += "#[derive(Deserialize)]\npub struct Config {\n pub required: usize,\n}\n";
-        r.write(&format!("{file}.rs"), &src)?;
-        changes.push(
-            json!({"path":format!("{file}.rs"),"start":1,"end":src.lines().count(),"kind":"added"}),
-        );
+        r.write(&format!("{file}.rs"), &gen_src(file, true))?;
     }
     r.write("users.rs", &users)?;
+    let git = |args: &[&str]| -> Result {
+        let out = Command::new("git")
+            .current_dir(r.0.join("src"))
+            .args(args)
+            .output()?;
+        assert!(
+            out.status.success(),
+            "git {args:?}: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        Ok(())
+    };
+    git(&["init", "-q"])?;
+    git(&["add", "."])?;
+    git(&[
+        "-c",
+        "user.name=Fixture",
+        "-c",
+        "user.email=fixture@example.invalid",
+        "-c",
+        "commit.gpgsign=false",
+        "commit",
+        "-qm",
+        "base",
+    ])?;
+    let mut changes = vec![];
+    for file in ["alpha", "beta", "gamma"] {
+        let src = gen_src(file, false);
+        r.write(&format!("{file}.rs"), &src)?;
+        changes.push(
+            json!({"path":format!("{file}.rs"),"start":1,"end":src.lines().count(),"kind":"modified"}),
+        );
+    }
     let md = r.cli(&[
         "review-brief",
+        "--base",
+        "HEAD",
         "--changes-json",
         &serde_json::to_string(&changes)?,
     ])?;
     let via = r.mcp(
         "review_brief",
-        json!({"changes":changes,"format":"markdown"}),
+        json!({"changes":changes,"format":"markdown","baseRef":"HEAD"}),
     )?;
     for text in [md, via] {
         assert!(text.len() <= 12289);
@@ -159,8 +207,27 @@ fn review_reserves_changed_functions_and_alerts() -> Result {
             assert!(text.contains(label), "{label}: {text}");
         }
     }
-    let raw = r.mcp("review_brief", json!({"changes":changes,"format":"json"}))?;
+    let raw = r.mcp(
+        "review_brief",
+        json!({"changes":changes,"format":"json","baseRef":"HEAD"}),
+    )?;
     assert!((6145..=12288).contains(&raw.len()), "{}", raw.len());
+    // Missing baseline (new file, no git base): the schema hint must not fire,
+    // while changed-function evidence still renders.
+    let nobase = Repo::new("review-nobase")?;
+    let src = format!(
+        "pub fn save_alpha_0() {{\n{}    finish_alpha_0();\n}}\n#[derive(Deserialize)]\npub struct Config {{\n pub required: usize,\n}}\n",
+        "    step_with_some_context();\n".repeat(28)
+    );
+    nobase.write("alpha.rs", &src)?;
+    let added = json!([{"path":"alpha.rs","start":1,"end":src.lines().count(),"kind":"added"}]);
+    let md = nobase.cli(&[
+        "review-brief",
+        "--changes-json",
+        &serde_json::to_string(&added)?,
+    ])?;
+    assert!(md.contains("pub fn save_alpha_0"), "{md}");
+    assert!(!md.contains("Schema compatibility"), "{md}");
     Ok(())
 }
 #[test]

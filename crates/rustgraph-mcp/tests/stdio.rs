@@ -647,7 +647,7 @@ fn compact_evidence() -> Result {
     assert_eq!(
         md,
         format!(
-            "### sample.rs:L1-L1 [ok]\n````\n{src}\n````\n### sample.rs:L1-L1 [unchanged]\n### sample.rs:L1-L1 [stale]\n### absent.rs:L1-L1 [missing]\n### sample.rs:L1-L1 [truncated]\n[truncated]"
+            "### sample.rs:L1-L1 [ok]\n````\n1| {src}\n````\n### sample.rs:L1-L1 [unchanged]\n### sample.rs:L1-L1 [stale]\n### absent.rs:L1-L1 [missing]\n### sample.rs:L1-L1 [truncated]\n[truncated]"
         )
     );
     println!("evidence JSON {}B Markdown {}B", raw.len(), md.len());

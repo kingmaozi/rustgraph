@@ -78,7 +78,7 @@ fn default_and_explicit_review_budgets() -> Result<(), Box<dyn std::error::Error
         );
         let md = String::from_utf8(out.stdout)?;
         assert!(
-            md.contains("## Evidence Snippets") && md.contains("```\npub fn apply_policy_"),
+            md.contains("## Evidence Snippets") && md.contains("```\n1| pub fn apply_policy_"),
             "{md}"
         );
     }

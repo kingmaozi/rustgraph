@@ -587,7 +587,17 @@ fn pack_with_limit(
                 }
                 size(&mut candidate)?;
             }
+            let trigger_ids: HashSet<&str> = seeds
+                .iter()
+                .take(2)
+                .filter(|s| is_field_like_anchor(s))
+                .map(|s| s.id.as_str())
+                .collect();
             let mut refs = Vec::new();
+            // Only seeds slots actually chose count as selected, so a
+            // reader that is itself an unselected seed stays promotable.
+            let mut chosen_ids: HashSet<String> = HashSet::new();
+            let mut core_pos: Option<usize> = None;
             let candidates = seeds
                 .iter()
                 .map(|s| (s, lines.get(&s.id).copied()))
@@ -595,9 +605,10 @@ fn pack_with_limit(
             for (s, line) in inline::slots(
                 candidates,
                 req.query.as_deref().unwrap_or_default(),
-                test_intent(req),
+                explicit,
                 limit,
             ) {
+                chosen_ids.insert(s.id.clone());
                 let focus = req
                     .changes
                     .iter()
@@ -607,8 +618,48 @@ fn pack_with_limit(
                     .or(line)
                     .unwrap_or(s.line_start);
                 if let Some(r) = inline::body(a, s, focus, 100)? {
+                    if core_pos.is_none() && trigger_ids.contains(s.id.as_str()) {
+                        core_pos = Some(refs.len());
+                    }
                     refs.push(r);
                 }
+            }
+            let promoted =
+                promote_field_anchor_readers(a, &mut cache, &seeds, req, &mut chosen_ids)?;
+            if !promoted.is_empty() {
+                // Promoted readers rank ahead of unrelated slotted seeds
+                // inside the original slots limit, never past it. The
+                // first core anchor (a slotted field anchor if any, else
+                // the top slotted seed) stays first, so promotion cannot
+                // sacrifice every core anchor; the caller body below
+                // remains the one extra beyond the limit.
+                let mut ordered: Vec<EvidenceRef> = Vec::with_capacity(limit);
+                if !refs.is_empty() {
+                    let core_idx = core_pos.unwrap_or(0).min(refs.len() - 1);
+                    ordered.push(refs.remove(core_idx));
+                }
+                ordered.extend(promoted);
+                ordered.extend(refs);
+                let multi_file = ordered
+                    .iter()
+                    .map(|r| r.rel_path.as_str())
+                    .collect::<HashSet<_>>()
+                    .len()
+                    > 1;
+                if multi_file {
+                    let mut per_file: HashMap<String, usize> = HashMap::new();
+                    let mut kept: Vec<EvidenceRef> = Vec::with_capacity(ordered.len());
+                    for r in ordered {
+                        let count = per_file.entry(r.rel_path.clone()).or_insert(0);
+                        if *count < 2 {
+                            *count += 1;
+                            kept.push(r);
+                        }
+                    }
+                    ordered = kept;
+                }
+                ordered.truncate(limit);
+                refs = ordered;
             }
             if caller {
                 let mut best = None;
@@ -621,6 +672,7 @@ fn pack_with_limit(
                             s.line_start == item.line_start
                                 && s.qualified_name == item.qualified_name
                                 && !review_brief::is_test_symbol(s)
+                                && !chosen_ids.contains(&s.id)
                         })
                         && best
                             .as_ref()
@@ -632,6 +684,7 @@ fn pack_with_limit(
                 if let Some(s) = best
                     && let Some(r) = inline::body(a, &s, s.line_start, 100)?
                 {
+                    chosen_ids.insert(s.id);
                     refs.push(r);
                 }
             }
@@ -658,6 +711,149 @@ fn pack_with_limit(
         Ok(p)
     })
 }
+fn is_field_like_anchor(s: &SymbolHit) -> bool {
+    matches!(
+        s.kind.as_str(),
+        "field" | "property" | "struct" | "interface" | "type"
+    ) || (!matches!(s.kind.as_str(), "function" | "method" | "line")
+        && s.line_end.saturating_sub(s.line_start) <= 3)
+}
+
+fn split_ident_tokens(text: &str) -> HashSet<String> {
+    let mut tokens = HashSet::new();
+    let mut cur = String::new();
+    let mut prev_lower = false;
+    for ch in text.chars() {
+        if ch.is_ascii_alphanumeric() {
+            if ch.is_ascii_uppercase() && prev_lower && !cur.is_empty() {
+                tokens.insert(std::mem::take(&mut cur));
+            }
+            prev_lower = ch.is_ascii_lowercase() || ch.is_ascii_digit();
+            cur.push(ch.to_ascii_lowercase());
+        } else if !cur.is_empty() {
+            tokens.insert(std::mem::take(&mut cur));
+            prev_lower = false;
+        } else {
+            prev_lower = false;
+        }
+    }
+    if !cur.is_empty() {
+        tokens.insert(cur);
+    }
+    tokens
+}
+
+fn promote_field_anchor_readers(
+    a: &dyn ContextAdapter,
+    cache: &mut HashMap<String, Vec<SymbolHit>>,
+    seeds: &[SymbolHit],
+    req: &ContextRequestV3,
+    chosen_ids: &mut HashSet<String>,
+) -> T3Result<Vec<EvidenceRef>> {
+    let trigger_anchors: Vec<&SymbolHit> = seeds
+        .iter()
+        .take(2)
+        .filter(|s| is_field_like_anchor(s))
+        .collect();
+    if trigger_anchors.is_empty() {
+        return Ok(Vec::new());
+    }
+    let trigger_ids: Vec<String> = trigger_anchors.iter().map(|s| s.id.clone()).collect();
+    let trigger_files: HashSet<&str> = trigger_anchors
+        .iter()
+        .map(|s| s.rel_path.as_str())
+        .collect();
+    let incoming = a.batch_neighbors(&trigger_ids, true, 256)?;
+
+    let mut query_tokens = HashSet::new();
+    for text in req.query.iter().chain(&req.symbols) {
+        query_tokens.extend(split_ident_tokens(text));
+    }
+
+    let mut pool: HashMap<String, (SymbolHit, u8, usize)> = HashMap::new();
+    for anchor in &trigger_anchors {
+        let Some(edges) = incoming.get(&anchor.id) else {
+            continue;
+        };
+        for edge in edges {
+            let edge_rank = match edge.edge_kind.as_str() {
+                "references" | "reads_field" | "writes_field" => 0u8,
+                "calls" => 1u8,
+                "type_ref" => 2u8,
+                _ => continue,
+            };
+            if chosen_ids.contains(&edge.src_symbol_id) {
+                continue;
+            }
+            if let Some(existing) = pool.get_mut(&edge.src_symbol_id) {
+                existing.1 = existing.1.min(edge_rank);
+                continue;
+            }
+            let resolved = if !edge.src_rel_path.is_empty() {
+                file_symbols(a, cache, &edge.src_rel_path)?
+                    .iter()
+                    .find(|s| s.id == edge.src_symbol_id)
+                    .cloned()
+            } else {
+                None
+            };
+            let sym = match resolved {
+                Some(s) => Some(s),
+                None => a
+                    .resolve(&edge.src_symbol_id)?
+                    .into_iter()
+                    .find(|s| s.id == edge.src_symbol_id),
+            };
+            let Some(sym) = sym else {
+                continue;
+            };
+            if !matches!(sym.kind.as_str(), "function" | "method") {
+                continue;
+            }
+            // Promotion never admits test functions, even on test intent.
+            if review_brief::is_test_symbol(&sym) || is_test_rel_path(&sym.rel_path) {
+                continue;
+            }
+            let mut cand_tokens = split_ident_tokens(&sym.qualified_name);
+            cand_tokens.extend(split_ident_tokens(&sym.name));
+            cand_tokens.extend(split_ident_tokens(&sym.signature));
+            let overlap = query_tokens.intersection(&cand_tokens).count();
+            pool.insert(sym.id.clone(), (sym, edge_rank, overlap));
+        }
+    }
+
+    let mut remaining: Vec<(SymbolHit, u8, usize)> = pool.into_values().collect();
+    let mut picked_files: HashSet<String> = HashSet::new();
+    let mut promoted: Vec<EvidenceRef> = Vec::new();
+    while promoted.len() < 2 {
+        let best_idx = remaining
+            .iter()
+            .enumerate()
+            .min_by_key(|(_, (s, edge_rank, overlap))| {
+                (
+                    *edge_rank,
+                    std::cmp::Reverse(*overlap),
+                    trigger_files.contains(s.rel_path.as_str()),
+                    picked_files.contains(&s.rel_path),
+                    std::cmp::Reverse(s.caller_count),
+                    s.rel_path.as_str(),
+                    s.line_start,
+                )
+            })
+            .map(|(idx, _)| idx);
+        let Some(idx) = best_idx else {
+            break;
+        };
+        let (sym, _, _) = remaining.swap_remove(idx);
+        if let Some(r) = inline::body(a, &sym, sym.line_start, 100)? {
+            chosen_ids.insert(sym.id.clone());
+            picked_files.insert(sym.rel_path.clone());
+            promoted.push(r);
+        }
+    }
+    Ok(promoted)
+}
+
 fn item_is_test(s: &TieredSummaryItem) -> bool {
     crate::query::priority::test_parts(&s.rel_path, &s.qualified_name, &s.signature)
 }

@@ -331,6 +331,70 @@ pub fn format_obligations_markdown(p: &ObligationTestPlan, max_bytes: usize) -> 
     bounded(lines.join("\n"), max_bytes)
 }
 
+pub(crate) fn split_reason_header(content: &str) -> (Option<&str>, Option<&str>) {
+    let (first, rest) = match content.split_once('\n') {
+        Some((head, tail)) => (head, Some(tail)),
+        None => (content, None),
+    };
+    if is_reason_header(first, rest.is_none()) {
+        (Some(first), rest)
+    } else {
+        (None, Some(content))
+    }
+}
+
+/// Only a real `[L<digits>..L<digits>]` summary counts as a header; real
+/// source lines such as `[List]` or `[LIMIT 10]` stay body lines so their
+/// numbers never shift. A summary truncated mid-bracket leaves no body
+/// after it (`whole`), while a complete bracket may precede body lines.
+fn is_reason_header(first: &str, whole: bool) -> bool {
+    let bytes = first.as_bytes();
+    if !bytes.starts_with(b"[L") {
+        return false;
+    }
+    let mut pos = 2;
+    while pos < bytes.len() && bytes[pos].is_ascii_digit() {
+        pos += 1;
+    }
+    if pos == 2 {
+        return false;
+    }
+    let rest = &bytes[pos..];
+    if whole && rest == b".." {
+        return true;
+    }
+    let Some(after) = rest.strip_prefix(b"..L") else {
+        return false;
+    };
+    let mut end = 0;
+    while end < after.len() && after[end].is_ascii_digit() {
+        end += 1;
+    }
+    if end == after.len() {
+        return whole;
+    }
+    end > 0
+        && after[end] == b']'
+        && (end + 1 == after.len() || after[end + 1].is_ascii_whitespace())
+}
+
+pub(crate) fn number_lines(body: &str, line_start: u32) -> String {
+    let start = line_start.max(1);
+    let mut out = String::with_capacity(body.len() + body.matches('\n').count() * 6 + 6);
+    for (idx, line) in body.split('\n').enumerate() {
+        if idx > 0 {
+            out.push('\n');
+        }
+        let line_no = start.saturating_add(u32::try_from(idx).unwrap_or(u32::MAX));
+        let _ = std::fmt::Write::write_fmt(&mut out, format_args!("{line_no}|"));
+        if !line.is_empty() {
+            out.push(' ');
+            out.push_str(line);
+        }
+    }
+    out
+}
+
 pub fn format_read_evidence_markdown(r: &crate::ReadEvidenceReport, max_bytes: usize) -> String {
     if r.snippets.is_empty() {
         return bounded("No evidence snippets.".into(), max_bytes);
@@ -344,13 +408,21 @@ pub fn format_read_evidence_markdown(r: &crate::ReadEvidenceReport, max_bytes: u
         if matches!(s.status.as_str(), "ok" | "truncated")
             && let Some(content) = &s.content
         {
-            let longest = content
-                .split(|c| c != '`')
-                .map(str::len)
-                .max()
-                .unwrap_or_default();
-            let fence = "`".repeat((longest + 1).max(3));
-            block.push_str(&format!("\n{fence}\n{content}\n{fence}"));
+            let (reason, body) = split_reason_header(content);
+            if let Some(header) = reason {
+                block.push('\n');
+                block.push_str(header);
+            }
+            if let Some(body) = body {
+                let numbered = number_lines(body, s.line_start);
+                let longest = numbered
+                    .split(|c| c != '`')
+                    .map(str::len)
+                    .max()
+                    .unwrap_or_default();
+                let fence = "`".repeat((longest + 1).max(3));
+                block.push_str(&format!("\n{fence}\n{numbered}\n{fence}"));
+            }
         }
         lines.push(block);
     }

@@ -151,7 +151,7 @@ fn noisy_review(saturated: bool) -> Result {
         assert!(
             (1..=3).contains(&b.inline_snippets.len())
                 && md.contains("## Evidence Snippets")
-                && md.contains("```\npub fn"),
+                && md.contains("```\n2| pub fn"),
             "{md}"
         );
         assert!(
