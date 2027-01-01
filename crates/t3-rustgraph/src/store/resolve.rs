@@ -3275,3 +3275,6 @@ fn rebuild_module_deps(
     }
     Ok(())
 }
+
+mod cold;
+pub(super) use cold::{PendingFile, insert_cold};

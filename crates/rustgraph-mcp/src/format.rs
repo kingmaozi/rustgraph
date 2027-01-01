@@ -30,6 +30,18 @@ pub fn peers(items: &[CoChangeHit]) -> String {
 pub fn tests(p: &ObligationTestPlan) -> String {
     md::format_obligations_markdown(p, md::DEFAULT_TOOL_MARKDOWN_BUDGET_BYTES)
 }
-pub fn evidence(r: &graph::ReadEvidenceReport) -> String {
-    md::format_read_evidence_markdown(r, 0)
+pub fn evidence(r: &graph::ReadEvidenceReport, budget: usize) -> String {
+    // Multi-ref callers historically budget source bytes, excluding framing.
+    if r.snippets.len() != 1 {
+        return md::format_read_evidence_markdown(r, 0);
+    }
+    if budget == 0 {
+        return String::new();
+    }
+    const TIP: &str = "\n_Tip: batch multiple refs in ONE call (path1:L1-L40 path2:L50-L90) to avoid serial turn overhead._";
+    let mut text = md::format_read_evidence_markdown(r, budget);
+    if text.len() + TIP.len() <= budget {
+        text.push_str(TIP);
+    }
+    text
 }

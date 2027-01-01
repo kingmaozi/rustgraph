@@ -54,7 +54,7 @@ const TOOLS: [(&str, &str, &[&str], &[&str]); 12] = [
     ),
     (
         "context_pack",
-        "Build a bounded evidence pack from symbols, files or changes. Use include_diff=true for the working tree.",
+        "Build a bounded evidence pack. Top-3 source snippets are on by default. Set inline_snippets: false to disable. Batch additional refs in one read_evidence call. Use include_diff=true for the working tree.",
         &[],
         &[
             "query",
@@ -64,6 +64,7 @@ const TOOLS: [(&str, &str, &[&str], &[&str]); 12] = [
             "base_ref",
             "include_diff",
             "lang",
+            "inline_snippets",
             "budget_bytes",
             "max_anchors",
             "max_evidence",
@@ -73,7 +74,7 @@ const TOOLS: [(&str, &str, &[&str], &[&str]); 12] = [
     ),
     (
         "read_evidence",
-        "Read live ranges (path:42 or path:L10-L40) or verified context pack references",
+        "Batch multiple refs in one call, avoid one call per range. Read live ranges (path:42 or path:L10-L40) or verified context pack references",
         &["refs"],
         &[
             "prev_stamps",
@@ -84,11 +85,12 @@ const TOOLS: [(&str, &str, &[&str], &[&str]); 12] = [
     ),
     (
         "review_brief",
-        "Review supplied ranges or the working tree diff",
+        "Review ranges or a working tree diff. Top-3 source snippets are on by default. Set inline_snippets: false to disable. Batch additional refs in one read_evidence call",
         &[],
         &[
             "changes",
             "base_ref",
+            "inline_snippets",
             "budget_bytes",
             "max_depth",
             "max_tests",
@@ -117,6 +119,7 @@ const TOOLS: [(&str, &str, &[&str], &[&str]); 12] = [
 ];
 fn schema(key: &str) -> Value {
     match key {
+        "inline_snippets" => json!({"type":"boolean","default":true}),
         "sync" | "include_diff" => json!({"type":"boolean"}),
         "format" => {
             json!({"type":"string","enum":["markdown","json"],"description":"Compact Markdown saves tokens. JSON returns structured data."})
@@ -179,6 +182,7 @@ pub struct Args {
     project_root: Option<PathBuf>,
     sync: bool,
     include_diff: bool,
+    inline_snippets: Option<bool>,
     query: String,
     symbol: String,
     lang: Option<String>,
@@ -230,6 +234,7 @@ fn aliases(key: &str) -> &'static [&'static str] {
     match key {
         "project_root" => &["projectRoot"],
         "budget_bytes" => &["budgetBytes"],
+        "inline_snippets" => &["inlineSnippets"],
         "include_diff" => &["includeDiff"],
         "base_ref" => &["baseRef"],
         "max_tests" => &["maxTests"],
@@ -633,17 +638,21 @@ impl Session {
                 )?,
             ),
             "context_pack" => pack(view, a, root, auto_diff),
-            "read_evidence" => render(
-                markdown,
-                format::evidence,
-                &graph::read_evidence_fair(
+            "read_evidence" => {
+                let budget = size(a.max_total_bytes, 32768);
+                let report = graph::read_evidence_fair(
                     id.canonical_root(),
                     &a.refs,
                     &a.prev_stamps,
-                    size(a.max_total_bytes, 32768),
+                    budget,
                     size(a.max_bytes_per_snippet, 4096),
-                )?,
-            ),
+                )?;
+                if markdown {
+                    Ok(format::evidence(&report, budget))
+                } else {
+                    encode(report)
+                }
+            }
             "review_brief" => review(view, a, root, auto_diff),
             "cochange_peers" => render(
                 markdown,
@@ -734,6 +743,7 @@ fn pack(view: ContextView<'_>, a: Args, root: &Path, auto_diff: bool) -> Result<
     )?;
     let d = graph::ContextRequestV3::default();
     let req = graph::ContextRequestV3 {
+        inline_snippets: a.inline_snippets.unwrap_or(true),
         changes: a.changes,
         base_files,
         query: (!a.query.is_empty()).then_some(a.query),
@@ -762,6 +772,7 @@ fn review(view: ContextView<'_>, a: Args, root: &Path, auto_diff: bool) -> Resul
     let changes = a.changes;
     let d = graph::ReviewBriefRequest::default();
     let req = graph::ReviewBriefRequest {
+        inline_snippets: a.inline_snippets.unwrap_or(true),
         base_files,
         changes,
         budget_bytes: size(a.budget_bytes, d.budget_bytes),

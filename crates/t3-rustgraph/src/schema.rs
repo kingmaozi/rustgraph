@@ -277,6 +277,15 @@ fn backfill_tokens(conn: &Connection) -> rusqlite::Result<()> {
 /// use real SQLite `SHARED` locks via `t3_strict_ro` with zero `-wal`/`-shm` sidecars and
 /// without `immutable=1`) and applies schema DDL.
 pub fn open_rw(db_path: &Path) -> T3Result<Connection> {
+    open_writer(db_path, false)
+}
+
+/// The unpublished staging file needs no on-disk rollback journal. A failed
+/// build discards the entire file. Publication still follows a normal commit.
+pub(crate) fn open_staging(db_path: &Path) -> T3Result<Connection> {
+    open_writer(db_path, true)
+}
+fn open_writer(db_path: &Path, staging: bool) -> T3Result<Connection> {
     let flags = OpenFlags::SQLITE_OPEN_READ_WRITE
         | OpenFlags::SQLITE_OPEN_CREATE
         | OpenFlags::SQLITE_OPEN_NO_MUTEX;
@@ -311,6 +320,18 @@ pub fn open_rw(db_path: &Path) -> T3Result<Connection> {
     {
         conn.execute_batch("PRAGMA auto_vacuum = INCREMENTAL;")
             .map_err(sqlite_err)?;
+    }
+    if staging && previous.is_none() {
+        conn.execute_batch("PRAGMA journal_mode=MEMORY; BEGIN IMMEDIATE;")
+            .map_err(sqlite_err)?;
+        conn.execute_batch(SCHEMA_SQL).map_err(sqlite_err)?;
+        conn.execute(
+            "INSERT INTO cg_meta(key,value) VALUES('schema_version',?1)",
+            [SCHEMA_VERSION.to_string()],
+        )
+        .map_err(sqlite_err)?;
+        conn.execute_batch("COMMIT").map_err(sqlite_err)?;
+        return Ok(conn);
     }
     let objects = conn
         .prepare(

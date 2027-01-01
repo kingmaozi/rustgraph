@@ -13,11 +13,12 @@ const HELP: &str = "rustgraph [--root DIR] [--data-dir DIR] COMMAND
   impact SYMBOL [--depth N] [--format markdown|json]
   blast-siblings --target T... [--depth N] [--max-siblings N] [--max-tests N] [--format markdown|json]
   cochange-peers --path P... [--limit N] [--format markdown|json]
-  context-pack [--diff] [--base REF] [--changes-json JSON] [--query Q] [--symbol S]... [--file F]... [--budget N] [--format markdown|json]
-  review-brief [--base REF] [--changes-json JSON] [--budget N] [--format markdown|json]
+  context-pack [--snippets | --no-snippets] [--diff] [--base REF] [--changes-json JSON] [--query Q] [--symbol S]... [--file F]... [--budget N] [--format markdown|json]
+  review-brief [--snippets | --no-snippets] [--base REF] [--changes-json JSON] [--budget N] [--format markdown|json]
   select-tests [--diff] [--base REF] [--changes-json JSON] [--file F]... [--max-tests N] [--format markdown|json]
   read-evidence <REF>... [--ref REF]... [--max-bytes N] [--max-per-snippet N] [--format markdown|json]
-    REF: path:42 or path:L10-L40
+    REF: path:42 or path:L10-L40. Please batch multiple refs in one call.
+    Top-3 source snippets are on by default. Disable with --no-snippets or enable with --snippets (alias --with-evidence).
   --version, -V | --help, -h";
 
 fn default_dir() -> PathBuf {
@@ -68,6 +69,8 @@ pub fn run() -> Result<()> {
             "--path" => paths.push(next()?),
             "--ref" => refs.push(next()?),
             "--file" => files.push(next()?),
+            "--no-snippets" => params["inline_snippets"] = false.into(),
+            "--snippets" | "--with-evidence" => params["inline_snippets"] = true.into(),
             "--diff" => params["include_diff"] = true.into(),
             "--base" => params["base_ref"] = next()?.into(),
             "--changes-json" => params["changes"] = serde_json::from_str(&next()?)?,

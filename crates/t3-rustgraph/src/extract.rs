@@ -482,11 +482,11 @@ impl<'a> WalkCtx<'a> {
         if !matches!(self.lang, L::Rust | L::TypeScript | L::Tsx) {
             return false;
         }
-        let query = n.parent().is_some_and(|p| p.kind() == "type_query");
         match n.kind() {
             "scoped_type_identifier" if self.txt(n).contains('<') => return false,
             "type_identifier" | "scoped_type_identifier" | "nested_type_identifier" => {}
-            "identifier" | "member_expression" if query => {}
+            "identifier" | "member_expression"
+                if n.parent().is_some_and(|p| p.kind() == "type_query") => {}
             _ => return false,
         }
         let ty = self.txt(n);

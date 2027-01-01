@@ -4,6 +4,8 @@ use crate::{ContractSiteHit, MultiSeedRequest};
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ContextRequestV3 {
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub inline_snippets: bool,
     #[serde(default)]
     pub query: Option<String>,
     #[serde(default)]
@@ -62,6 +64,8 @@ pub struct TieredSummaryItem {
 #[serde(rename_all = "camelCase")]
 pub struct ContextPackV3 {
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub inline_snippets: Vec<EvidenceSnippet>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub cochange_related: Vec<crate::CoChangeHit>,
     pub freshness: String,
     pub coverage: String,
@@ -76,7 +80,7 @@ pub struct ContextPackV3 {
     pub truncated: bool,
     pub unknowns: Vec<String>,
 }
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct EvidenceSnippet {
     pub id: String,
@@ -111,6 +115,7 @@ fn default_v3_tests() -> usize {
 impl Default for ContextRequestV3 {
     fn default() -> Self {
         Self {
+            inline_snippets: false,
             query: None,
             symbols: vec![],
             files: vec![],
@@ -456,6 +461,7 @@ pub fn context_pack_v3(view: ContextView<'_>, req: &ContextRequestV3) -> T3Resul
             .cloned()
             .collect();
         let mut p = ContextPackV3 {
+            inline_snippets: vec![],
             cochange_related: cochange_peers(view, &paths, 12)?,
             freshness: if a.snapshot_stale()? {
                 "stale"
@@ -496,7 +502,55 @@ pub fn context_pack_v3(view: ContextView<'_>, req: &ContextRequestV3) -> T3Resul
             item_key(a, test_paths.contains(&a.rel_path))
                 .cmp(&item_key(b, test_paths.contains(&b.rel_path)))
         });
-        fit(&mut p, req.budget_bytes.clamp(600, 32000))?;
+        let budget = req.budget_bytes.clamp(600, 32000);
+        fit(&mut p, budget)?;
+        if req.inline_snippets {
+            // Reclaim only redundant navigation metadata and indirect
+            // neighbors. Keep signatures, obligations, direct callers and tests.
+            let mut candidate = p.clone();
+            if budget.saturating_sub(candidate.estimated_bytes) < 512 {
+                candidate.affected_files.clear();
+                candidate.cochange_related.clear();
+                candidate.tiered_items.retain(|s| s.tier < 2);
+                candidate.truncated = true;
+                if candidate.coverage == "full" {
+                    candidate.coverage = "partial".into();
+                }
+                size(&mut candidate)?;
+            }
+            let mut refs = candidate.evidence_refs.clone();
+            refs.sort_by_key(|r| {
+                let anchor = candidate.anchors.iter().position(|a| {
+                    a.rel_path == r.rel_path && (r.line_start..=r.line_end).contains(&a.line_start)
+                });
+                match anchor {
+                    Some(0) => 0,
+                    _ if !r.obligation_ids.is_empty() => 1,
+                    Some(i) => i + 1,
+                    None => usize::MAX,
+                }
+            });
+            // A tight pack can carry the anchor's ID, range and stamp once,
+            // on the snippet itself. Preserve obligation IDs on all other refs.
+            if budget.saturating_sub(candidate.estimated_bytes) < 512
+                && let Some(anchor) = refs
+                    .first()
+                    .filter(|r| r.reason == "anchor" && r.obligation_ids.is_empty())
+            {
+                candidate.evidence_refs.retain(|r| r.id != anchor.id);
+                refs.truncate(1);
+                size(&mut candidate)?;
+            }
+            candidate.inline_snippets = inline::read(
+                view,
+                &refs,
+                budget.saturating_sub(candidate.estimated_bytes),
+            )?;
+            if !candidate.inline_snippets.is_empty() {
+                p = candidate;
+            }
+            size(&mut p)?;
+        }
         Ok(p)
     })
 }
@@ -965,5 +1019,16 @@ pub fn format_context_pack_v3(pack: &ContextPackV3, max_bytes: usize) -> String 
             return format!("{heading}{cut}\n");
         }
     }
-    output.concat()
+    let mut out = output.concat();
+    let refs = pack
+        .evidence_refs
+        .iter()
+        .map(|r| (r.rel_path.as_str(), r.line_start, r.line_end))
+        .chain(
+            pack.anchors
+                .iter()
+                .map(|a| (a.rel_path.as_str(), a.line_start, a.line_end)),
+        );
+    inline::append(&mut out, max_bytes, &pack.inline_snippets, refs);
+    out
 }

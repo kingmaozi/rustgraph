@@ -2133,14 +2133,13 @@ impl WalkCtx<'_> {
 
     pub(super) fn reference(&mut self, n: Node<'_>, owner: Option<&str>, src: &str) {
         let js = matches!(self.lang, L::TypeScript | L::Tsx | L::JavaScript);
-        let Some(p) = n.parent() else { return };
-        let line = Self::line(n);
         let (recv, key) = match n.kind() {
             "field_expression" => ("value", "field"),
             "member_expression" => ("object", "property"),
             "selector_expression" => ("operand", "field"),
             "attribute" => ("object", "attribute"),
             "identifier" | "scoped_identifier" if js || self.lang == L::Rust => {
+                let Some(p) = n.parent() else { return };
                 let value = match p.kind() {
                     "arguments" | "array" | "array_expression" => true,
                     "variable_declarator"
@@ -2180,7 +2179,7 @@ impl WalkCtx<'_> {
                     E::References,
                     (name, "@value", scope),
                     name,
-                    (line, 0.9),
+                    (Self::line(n), 0.9),
                 );
                 return;
             }
@@ -2229,7 +2228,7 @@ impl WalkCtx<'_> {
             E::References,
             (name, &qual, ""),
             &format!("{qual}.{name}"),
-            (line, 0.85),
+            (Self::line(n), 0.85),
         );
     }
 }

@@ -77,6 +77,7 @@ impl ResidentStamp {
 
 /// A read handle owns immutable graph data and generation-local query caches.
 pub struct GraphSnapshot {
+    pub(crate) project_root: std::path::PathBuf,
     pub(super) csr: Csr,
     modules: Box<[ModuleSummary]>,
     hub_symbols: Box<[String]>,
@@ -394,6 +395,7 @@ pub(crate) fn build(
             .iter()
             .map(|(s, d, _)| s.capacity() + d.capacity())
             .sum::<usize>()
+        + g.project_root.as_os_str().len()
         + size_of_val(&*file_sizes)
         + size_of_val(&*dup_groups)
         + dup_groups
@@ -404,6 +406,7 @@ pub(crate) fn build(
         return Ok(None);
     };
     Ok(Some(Arc::new(GraphSnapshot {
+        project_root: g.project_root.clone(),
         csr,
         modules,
         hub_symbols,

@@ -182,6 +182,7 @@ pub(crate) struct HealthCache {
 
 /// Handle to a project-bound SQLite RustGraph (`graph.sqlite`).
 pub struct RustGraph {
+    pub(crate) project_root: PathBuf,
     read_state: std::cell::RefCell<ReadState>,
     health: std::cell::RefCell<HealthCache>,
     pub(crate) lock_busy: bool,
@@ -303,7 +304,12 @@ impl Drop for StagingFileGuard {
     }
 }
 
-/// Caller holds the scope writer lock through both sync and publication.
+fn sync_directory(dir: &Path) {
+    let _ = fs::File::open(dir).and_then(|file| file.sync_all());
+}
+
+/// Caller holds the scope writer lock through both sync and publication,
+/// and syncs the directory when publishing metadata on a changed graph.
 pub(crate) fn sync_database<T>(
     dir: &Path,
     sync: impl FnOnce(&mut Connection) -> T3Result<T>,
@@ -319,11 +325,12 @@ pub(crate) fn sync_database<T>(
 
     // Drop SQLite before the guard on every error, including an uncommitted write.
     let mut staging_guard = StagingFileGuard::create(dir)?;
-    let mut staging_conn = open_rw(&staging_guard.path)?;
+    let mut staging_conn = crate::schema::open_staging(&staging_guard.path)?;
     let value = sync(&mut staging_conn)?;
-    // Pack split index pages after all scopes and bindings are populated.
-    // Only the unpublished first build pays this cost.
-    staging_conn.execute_batch("REINDEX").map_err(sqlite_err)?;
+    // Empty projects can skip the cold indexing branch entirely.
+    staging_conn
+        .execute_batch(crate::schema::SECONDARY_INDEXES_SQL)
+        .map_err(sqlite_err)?;
     crate::schema::reclaim_freelist(&staging_conn, 1024)?;
     drop(staging_conn);
     if !regular_db_exists(&staging_guard.path)? || regular_db_exists(&db_path)? {
@@ -333,8 +340,10 @@ pub(crate) fn sync_database<T>(
     }
     fs::rename(&staging_guard.path, &db_path)?;
     staging_guard.disarm();
-    let _ = fs::File::open(dir).and_then(|file| file.sync_all());
-    Ok((open_rw(&db_path)?, value, true))
+    // On success the caller publishes _meta.json in this same directory.
+    // Its directory sync covers both renames, including the database.
+    let conn = open_rw(&db_path).inspect_err(|_| sync_directory(dir))?;
+    Ok((conn, value, true))
 }
 
 fn acquire_first_build_lock(
@@ -523,6 +532,7 @@ impl RustGraph {
             )
         };
         Ok(Self {
+            project_root: identity.canonical_root().to_owned(),
             public_worktree_id,
             read_state: std::cell::RefCell::new(state),
             health: Default::default(),
@@ -623,8 +633,11 @@ impl RustGraph {
             "indexedHead": head,
             "updatedAtMs": now_epoch_ms(),
         });
-        if changed && let Ok(bytes) = serde_json::to_vec_pretty(&meta_doc) {
-            let _ = dir_guard.atomic_write_0600("_meta.json", &bytes);
+        if changed
+            && !serde_json::to_vec_pretty(&meta_doc)
+                .is_ok_and(|bytes| dir_guard.atomic_write_0600("_meta.json", &bytes).is_ok())
+        {
+            sync_directory(&dir);
         }
 
         let mut graph = Self::finish_open(conn, db_path, identity, false)?;
@@ -1626,6 +1639,16 @@ fn sync_tree_scope(
     // A complete scope containing only bundles also has no stored files.
     // Do not drop and recreate its indexes on every unchanged sync.
     let cold = full && worktree_id.is_empty() && existing.is_empty() && !discovered.is_empty();
+    // Bound retained extraction data. Large trees and existing overlays keep
+    // the streaming path, including its incremental binding semantics.
+    let buffered = cold
+        && discovered.values().map(|f| f.size_bytes).sum::<u64>() <= 32 * 1024 * 1024
+        && !conn
+            .query_row("SELECT EXISTS(SELECT 1 FROM cg_edges)", [], |r| {
+                r.get::<_, bool>(0)
+            })
+            .map_err(sqlite_err)?;
+    let mut pending = Vec::new();
     if cold {
         conn.execute_batch("PRAGMA cache_size=-64000")
             .map_err(sqlite_err)?;
@@ -1832,7 +1855,7 @@ fn sync_tree_scope(
                 }
             }
         }
-        let sites = compact_sites(&mut extracted);
+        let mut sites = compact_sites(&mut extracted);
         let receivers: HashSet<_> = extracted
             .edges
             .iter()
@@ -1886,6 +1909,13 @@ fn sync_tree_scope(
             )
             .map_err(sqlite_err)?;
         }
+        if buffered {
+            pending.push(resolve::PendingFile {
+                path: rel_path.clone(),
+                edges: std::mem::take(&mut extracted.edges),
+                sites: std::mem::take(&mut sites),
+            });
+        }
         insert_file(
             tx,
             worktree_id,
@@ -1893,7 +1923,7 @@ fn sync_tree_scope(
             &content_sha,
             &extracted,
             now_ms,
-            &sites,
+            (&sites, buffered),
         )?;
         if reused.contains(rel_path) {
             // same_edges verified the physical rows in extraction order.
@@ -1926,7 +1956,12 @@ fn sync_tree_scope(
         // bounds memory to the batch being written and the next one being parsed.
         std::thread::scope(|scope| -> T3Result<()> {
             let (send, recv) = std::sync::mpsc::sync_channel(0);
-            let chunks = candidates.chunks(192);
+            // Smaller batches overlap the writer with parsing for many tiny files.
+            let chunks = candidates.chunks(if buffered && candidates.len() >= 192 {
+                64
+            } else {
+                192
+            });
             let producer = chunks.clone();
             scope.spawn(move || {
                 for chunk in producer {
@@ -2044,7 +2079,11 @@ fn sync_tree_scope(
         InheritedRebindings::default()
     };
     if full || !dirty.is_empty() {
-        if resolve_needed {
+        if buffered {
+            tx.execute_batch("INSERT INTO cg_symbols_fts(cg_symbols_fts) VALUES('rebuild')")
+                .map_err(sqlite_err)?;
+            resolve::insert_cold(tx, &manifest, &pending, pool)?;
+        } else if resolve_needed {
             freelist_dirty |= resolve::resolve_edges(
                 tx,
                 (&manifest, &guard, &mut aliases),
@@ -2084,15 +2123,22 @@ fn sync_tree_scope(
     if resolve_needed || nodes_added || rank_stale {
         rank::compute_and_store_pagerank(tx, worktree_id, now_ms, full || rank_stale, &aliases)?;
         if cold {
-            // Resolution grows variable-width destination columns in place. Pack
-            // rows in ID order before building secondary indexes on a cold sync.
-            tx.execute_batch(
-                "CREATE TEMP TABLE packed_edges AS SELECT * FROM cg_edges ORDER BY id;
+            if !buffered {
+                // Resolution grows variable-width destination columns in place. Pack
+                // rows in ID order before building secondary indexes on a cold sync.
+                tx.execute_batch(
+                    "CREATE TEMP TABLE packed_edges AS SELECT * FROM cg_edges ORDER BY id;
                 CREATE TEMP TABLE packed_sites AS SELECT * FROM cg_edge_sites;
                 DELETE FROM cg_edges;
                 INSERT INTO cg_edges SELECT * FROM packed_edges ORDER BY id;
                 DROP TABLE packed_edges;
-                INSERT INTO cg_edge_sites SELECT * FROM packed_sites; DROP TABLE packed_sites;
+                INSERT INTO cg_edge_sites SELECT * FROM packed_sites; DROP TABLE packed_sites;",
+                )
+                .map_err(sqlite_err)?;
+            }
+            // Compact primary keys before building the secondary indexes once.
+            tx.execute_batch(
+                "REINDEX;
                 INSERT INTO cg_symbols_fts(cg_symbols_fts) VALUES('optimize');
                 INSERT INTO cg_symbols_fts_tokens(cg_symbols_fts_tokens) VALUES('optimize');",
             )
@@ -2227,7 +2273,15 @@ fn materialize_empty_overlay_file(
         [wt, path],
     )
     .map_err(sqlite_err)?;
-    insert_file(tx, wt, &info, &sha, &output, stamp, &HashMap::new())?;
+    insert_file(
+        tx,
+        wt,
+        &info,
+        &sha,
+        &output,
+        stamp,
+        (&HashMap::new(), false),
+    )?;
     side.insert(tx, wt, path)?;
     insert_type_facts(tx, wt, path, facts)?;
     tx.execute("UPDATE cg_edges AS e SET dst_symbol_id=new.id FROM cg_symbols old JOIN cg_symbols new
@@ -2321,7 +2375,7 @@ fn insert_file(
     content_sha: &str,
     extracted: &crate::extract::FileExtraction,
     now_ms: i64,
-    sites: &HashMap<usize, Vec<u32>>,
+    (sites, bulk): (&HashMap<usize, Vec<u32>>, bool),
 ) -> T3Result<()> {
     let rel_path = &file_info.rel_path;
     tx.prepare_cached("INSERT INTO cg_files \
@@ -2385,19 +2439,25 @@ fn insert_file(
         insert_tokens
             .execute(params![
                 rowid,
-                IdentifierTokens::new(&[&sym.name, &sym.qualified_name]).joined(),
+                if sym.name == sym.qualified_name {
+                    IdentifierTokens::new(&[&sym.name]).joined()
+                } else {
+                    IdentifierTokens::new(&[&sym.name, &sym.qualified_name]).joined()
+                },
                 path_tokens
             ])
             .map_err(sqlite_err)?;
-        insert_original
-            .execute(params![
-                rowid,
-                sym.name,
-                sym.qualified_name,
-                rel_path,
-                sym.signature
-            ])
-            .map_err(sqlite_err)?;
+        if !bulk {
+            insert_original
+                .execute(params![
+                    rowid,
+                    sym.name,
+                    sym.qualified_name,
+                    rel_path,
+                    sym.signature
+                ])
+                .map_err(sqlite_err)?;
+        }
         insert_key
             .execute(params![
                 sym.id,
@@ -2413,6 +2473,9 @@ fn insert_file(
             .map_err(sqlite_err)?;
     }
 
+    if extracted.edges.is_empty() {
+        return Ok(());
+    }
     let mut insert_edge=tx.prepare_cached("INSERT INTO cg_edges \
                  (worktree_id, src_symbol_id, src_rel_path, dst_name, dst_symbol_id, dst_rel_path, edge_kind, line, confidence,dst_qualifier,dst_scope_rel) \
                  VALUES (?1, ?2, ?3, ?4, NULL, NULL, ?5, ?6, ?7, ?8, ?9)").map_err(sqlite_err)?;

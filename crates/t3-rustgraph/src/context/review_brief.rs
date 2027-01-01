@@ -24,6 +24,8 @@ fn default_review_max_tests() -> usize {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ReviewBriefRequest {
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub inline_snippets: bool,
     pub changes: Vec<ChangedRange>,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub base_files: BTreeMap<String, String>,
@@ -45,6 +47,7 @@ pub struct ReviewBriefRequest {
 impl Default for ReviewBriefRequest {
     fn default() -> Self {
         Self {
+            inline_snippets: false,
             changes: vec![],
             base_files: BTreeMap::new(),
             memory_anchors: vec![],
@@ -115,6 +118,8 @@ pub struct ReviewObligationHit {
 #[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ReviewBriefOmitted {
+    #[serde(skip)]
+    pub extras: ReviewExtras,
     #[serde(default, skip_serializing_if = "is_zero")]
     pub cross_crate_callees: usize,
     pub changed_symbols: usize,
@@ -141,9 +146,59 @@ pub struct ReviewBrief {
     pub suggested_tests: Vec<String>,
     pub estimated_bytes: usize,
     pub truncated: bool,
+    #[serde(flatten, with = "brief_tail")]
     pub omitted_counts: ReviewBriefOmitted,
 }
 
+// Keep exhaustive ReviewBrief literals source-compatible. The defaulted
+// tail owns extensions, but their wire fields live beside omittedCounts.
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ReviewExtras {
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub inline_snippets: Vec<EvidenceSnippet>,
+}
+impl std::ops::DerefMut for ReviewBrief {
+    fn deref_mut(&mut self) -> &mut Self::Target {
+        &mut self.omitted_counts.extras
+    }
+}
+impl std::ops::Deref for ReviewBrief {
+    type Target = ReviewExtras;
+    fn deref(&self) -> &Self::Target {
+        &self.omitted_counts.extras
+    }
+}
+mod brief_tail {
+    use super::*;
+    #[derive(Serialize, Deserialize)]
+    #[serde(rename_all = "camelCase")]
+    struct Tail<C, E> {
+        omitted_counts: C,
+        #[serde(flatten)]
+        extras: E,
+    }
+    pub(super) fn serialize<S: serde::Serializer>(
+        counts: &ReviewBriefOmitted,
+        s: S,
+    ) -> Result<S::Ok, S::Error> {
+        Tail {
+            omitted_counts: counts,
+            extras: &counts.extras,
+        }
+        .serialize(s)
+    }
+    pub(super) fn deserialize<'de, D: serde::Deserializer<'de>>(
+        d: D,
+    ) -> Result<ReviewBriefOmitted, D::Error> {
+        let Tail {
+            mut omitted_counts,
+            extras,
+        } = Tail::<ReviewBriefOmitted, ReviewExtras>::deserialize(d)?;
+        omitted_counts.extras = extras;
+        Ok(omitted_counts)
+    }
+}
 type Files = BTreeMap<String, Vec<SymbolHit>>;
 // Hunk context can include unchanged declarations. Reuse the comparison's
 // live identities for both sibling exclusion and function-level limits.
@@ -211,10 +266,17 @@ fn priority(s: &str) -> u8 {
         _ => 3,
     }
 }
+fn guard_read(o: &ReviewObligationHit) -> bool {
+    o.kind == ObligationKind::CallerUpdate && o.reason.starts_with("guard field ")
+}
 fn obligation_key(o: &ReviewObligationHit) -> (u8, u8, bool, &str, u32, &Option<String>, &str) {
     use ObligationKind::*;
     (
-        priority(&o.priority),
+        if guard_read(o) {
+            0
+        } else {
+            priority(&o.priority) + 1
+        },
         match o.kind {
             ContractConsumerUpdate => 0,
             ImplementorUpdate => 1,
@@ -230,8 +292,52 @@ fn obligation_key(o: &ReviewObligationHit) -> (u8, u8, bool, &str, u32, &Option<
 }
 // Keep the highest-priority witness for each consumer. A generated owner
 // can span several lines, and a single line can mention many contract keys.
-fn compact_consumers(rows: &mut Vec<ReviewObligationHit>) {
+fn compact_consumers(rows: &mut Vec<ReviewObligationHit>) -> ReviewBriefOmitted {
+    let mut omitted = ReviewBriefOmitted::default();
+    // Keep the first contract witness critical. Repeated client files for
+    // the same live RPC must not exhaust the budget ahead of local callers.
+    let mut rpc_contracts = HashSet::new();
     rows.sort_by(|a, b| obligation_key(a).cmp(&obligation_key(b)));
+    for o in rows.iter_mut() {
+        let repeated = o.kind == ObligationKind::ContractConsumerUpdate
+            && o.contract_key.as_deref().is_some_and(|key| {
+                key.starts_with("rpc:") && !rpc_contracts.insert((&o.source_symbol, key))
+            });
+        if o.reason.starts_with("rpc_dispatch at depth ") || repeated {
+            o.priority = "medium".into();
+        }
+    }
+    rows.sort_by(|a, b| {
+        obligation_key(a)
+            .cmp(&obligation_key(b))
+            .then_with(|| a.reason.cmp(&b.reason))
+    });
+    // A breaking change needs each distinct caller identity. Ordinary
+    // fan-out needs one witness per source, file, edge kind and depth.
+    let mut first = HashMap::new();
+    let mut counts = vec![1usize; rows.len()];
+    for (i, o) in rows.iter().enumerate() {
+        if o.kind != ObligationKind::CallerUpdate {
+            continue;
+        }
+        let critical_target = (o.priority == "critical").then_some(&o.target_symbol);
+        let key = (&o.target_path, &o.source_symbol, &o.reason, critical_target);
+        let pos = *first.entry(key).or_insert(i);
+        if pos != i {
+            counts[pos] += 1;
+            counts[i] = 0;
+            omitted.unresolved_obligations += 1;
+            omitted.unmodified_callers += usize::from(o.reason.contains(" at depth "));
+        }
+    }
+    let mut counts = counts.into_iter();
+    rows.retain_mut(|o| {
+        let n = counts.next().unwrap_or(1);
+        if n > 1 {
+            o.reason.push_str(&format!(" (×{n} refs)"));
+        }
+        n > 0
+    });
     let mut owners = HashMap::new();
     let mut locations = HashMap::new();
     let mut groups = BTreeMap::new();
@@ -240,11 +346,18 @@ fn compact_consumers(rows: &mut Vec<ReviewObligationHit>) {
             continue;
         }
         let path = o.target_path.as_str();
-        let owner = o
-            .target_symbol
+        let owner = if o
+            .contract_key
             .as_deref()
-            .filter(|s| !s.is_empty())
-            .or(o.contract_key.as_deref());
+            .is_some_and(|k| k.starts_with("rpc:"))
+        {
+            Some(o.source_symbol.as_str())
+        } else {
+            o.target_symbol
+                .as_deref()
+                .filter(|s| !s.is_empty())
+                .or(o.contract_key.as_deref())
+        };
         let index = owner
             .and_then(|name| owners.get(&(path, name)).copied())
             .or_else(|| locations.get(&(path, o.line)).copied())
@@ -288,10 +401,15 @@ fn compact_consumers(rows: &mut Vec<ReviewObligationHit>) {
         }
         true
     });
+    omitted
 }
 fn caller_key(c: &ReviewCallerHit) -> (u32, bool, u8, &str, u32, &str, &str, &str) {
     (
-        c.depth,
+        if c.edge_kind == "rpc_dispatch" {
+            u32::MAX
+        } else {
+            c.depth
+        },
         is_test_rel_path(&c.rel_path),
         match c.edge_kind.as_str() {
             "calls" | "call" => 0,
@@ -315,7 +433,7 @@ fn callers(obs: &[ReviewObligationHit]) -> Vec<ReviewCallerHit> {
     }) {
         // impact_between encodes the BFS witness as "<edge_kind> at depth <n>".
         if let Some((edge, depth)) = o.reason.split_once(" at depth ")
-            && let Ok(depth) = depth.parse()
+            && let Some(depth) = depth.split_whitespace().next().and_then(|v| v.parse().ok())
         {
             hits.push(ReviewCallerHit {
                 rel_path: o.target_path.clone(),
@@ -402,7 +520,6 @@ pub fn review_brief(
             reason: o.reason,
         })
         .collect();
-    compact_consumers(&mut obs);
     let changed_symbols: Vec<_> = report
         .changed_symbols
         .into_iter()
@@ -442,9 +559,10 @@ pub fn review_brief(
         Ok((
             alerts,
             siblings(a, &files, &modified_ids)?,
-            cross_callees(a, &files, &modified_ids)?,
+            cross_callees(a, &files, &modified_ids, &mut obs)?,
         ))
     })?;
+    let omitted_counts = compact_consumers(&mut obs);
     let risk_level = if !alerts.is_empty() || report.risk_level == "high" {
         "high"
     } else if !siblings.is_empty() || !peers.is_empty() || !obs.is_empty() {
@@ -487,9 +605,32 @@ pub fn review_brief(
         suggested_tests: tests,
         estimated_bytes: 0,
         truncated: false,
-        omitted_counts: ReviewBriefOmitted::default(),
+        omitted_counts,
     };
-    brief.fit(req.budget_bytes.clamp(512, 8192))?;
+    let budget = req.budget_bytes.clamp(512, 8192);
+    brief.fit(budget)?;
+    if req.inline_snippets {
+        let refs = with_adapter(head, |a| {
+            let mut refs = Vec::new();
+            let mut seen = HashSet::new();
+            for (p, l, end) in brief
+                .ranges()
+                .filter(|&(p, l, _)| seen.insert((p, l)))
+                .take(inline::MAX_SNIPPETS)
+            {
+                if let Some(sha) = a.file_sha(p)? {
+                    let mut r = EvidenceRef::from_line_range(p, l, end);
+                    r.stamp = format!("{sha}:{l}-{end}");
+                    r.file_sha = sha;
+                    refs.push(r);
+                }
+            }
+            Ok(refs)
+        })?;
+        brief.inline_snippets =
+            inline::read(head, &refs, budget.saturating_sub(brief.estimated_bytes))?;
+        brief.sync_bytes()?;
+    }
     Ok(brief)
 }
 
@@ -614,11 +755,22 @@ fn exports(
         })
         .collect())
 }
+fn semantic_field(name: &str) -> bool {
+    let name = name.trim_matches('_');
+    name.len() >= 8
+        && (name.contains('_')
+            || name
+                .as_bytes()
+                .windows(2)
+                .any(|p| p[0].is_ascii_lowercase() && p[1].is_ascii_uppercase()))
+}
 fn cross_callees(
     a: &dyn ContextAdapter,
     files: &Files,
     modified: &HashSet<&str>,
+    obs: &mut Vec<ReviewObligationHit>,
 ) -> T3Result<Vec<ReviewCrossCrateCallee>> {
+    let mut fields = BTreeMap::new();
     let sources: Vec<_> = files
         .values()
         .flatten()
@@ -631,6 +783,18 @@ fn cross_callees(
         for src in seeds {
             let origin = crate_bucket_for_path(&src.rel_path);
             for edge in edges.remove(&src.id).unwrap_or_default() {
+                if edge.edge_kind == "references"
+                    && matches!(src.kind.as_str(), "function" | "method")
+                    && semantic_field(&edge.dst_name)
+                    && let (Some(id), Some(path)) = (&edge.dst_symbol_id, &edge.dst_rel_path)
+                {
+                    fields
+                        .entry(path.clone())
+                        .or_insert_with(BTreeMap::new)
+                        .entry(id.clone())
+                        .or_insert_with(Vec::new)
+                        .push(*src);
+                }
                 if let (Some(id), Some(path)) = (edge.dst_symbol_id, edge.dst_rel_path)
                     && origin != crate_bucket_for_path(&path)
                 {
@@ -642,6 +806,39 @@ fn cross_callees(
                         .and_modify(|old| *old = caller.min(*old))
                         .or_insert(caller);
                 }
+            }
+        }
+    }
+    for (path, ids) in fields {
+        for field in a.symbols_in_file(&path)? {
+            let Some(origins) = ids.get(&field.id) else {
+                continue;
+            };
+            if field.kind != "field" || !semantic_field(&field.name) {
+                continue;
+            }
+            let mut incoming = a.batch_neighbors(std::slice::from_ref(&field.id), true, 2049)?;
+            for e in incoming.remove(&field.id).unwrap_or_default() {
+                if e.edge_kind != "references"
+                    || e.dst_symbol_id.as_ref() != Some(&field.id)
+                    || is_test_rel_path(&e.src_rel_path)
+                    || modified.contains(e.src_symbol_id.as_str())
+                {
+                    continue;
+                }
+                let Some(origin) = origins.iter().find(|s| s.rel_path != e.src_rel_path) else {
+                    continue;
+                };
+                obs.push(ReviewObligationHit {
+                    kind: ObligationKind::CallerUpdate,
+                    priority: "high".into(),
+                    target_path: e.src_rel_path,
+                    target_symbol: Some(e.src_name),
+                    line: e.line,
+                    source_symbol: origin.qualified_name.clone(),
+                    contract_key: None,
+                    reason: format!("guard field {} cross-file read", field.name),
+                });
             }
         }
     }
@@ -1015,6 +1212,39 @@ fn breaking(c: &ReviewChangedSymbol) -> bool {
 }
 
 impl ReviewBrief {
+    fn ranges(&self) -> impl Iterator<Item = (&str, u32, u32)> {
+        let symbols = self
+            .changed_symbols
+            .iter()
+            .filter(|c| c.change_type != SymbolChangeKind::Deleted);
+        symbols
+            .clone()
+            .filter(|c| breaking(c))
+            .map(|c| (c.rel_path.as_str(), c.line, c.line.saturating_add(6)))
+            .chain(
+                self.unresolved_obligations
+                    .iter()
+                    .filter(|o| guard_read(o) && o.line > 0)
+                    .map(|o| (o.target_path.as_str(), o.line, o.line.saturating_add(2))),
+            )
+            .chain(
+                self.unmodified_callers
+                    .iter()
+                    .filter(|c| c.depth == 1 && c.edge_kind != "rpc_dispatch" && c.line > 0)
+                    .map(|c| (c.rel_path.as_str(), c.line, c.line.saturating_add(2))),
+            )
+            .chain(
+                self.unresolved_obligations
+                    .iter()
+                    .filter(|o| !guard_read(o) && priority(&o.priority) <= 1 && o.line > 0)
+                    .map(|o| (o.target_path.as_str(), o.line, o.line.saturating_add(2))),
+            )
+            .chain(
+                symbols
+                    .filter(|c| !breaking(c))
+                    .map(|c| (c.rel_path.as_str(), c.line, c.line.saturating_add(6))),
+            )
+    }
     fn sync_bytes(&mut self) -> T3Result<usize> {
         self.estimated_bytes = fixed_size(json_len(self)? - digits(self.estimated_bytes));
         Ok(self.estimated_bytes)
@@ -1088,12 +1318,18 @@ impl ReviewBrief {
         }
         trim!(suggested_tests, 0);
         trim!(missed_cochange_peers, 0);
-        trim!(unmodified_callers, 0);
         trim!(
-            unresolved_obligations,
-            self.unresolved_obligations
-                .partition_point(|o| o.priority == "critical")
+            unmodified_callers,
+            self.unmodified_callers
+                .partition_point(|c| c.edge_kind != "rpc_dispatch")
         );
+        let guards = self.unresolved_obligations.partition_point(guard_read);
+        let direct = self
+            .unmodified_callers
+            .partition_point(|c| c.depth == 1 && c.edge_kind != "rpc_dispatch");
+        trim!(unmodified_callers, direct);
+        trim!(unresolved_obligations, guards);
+        trim!(unmodified_callers, 0);
         trim!(unresolved_obligations, 0);
         trim!(changed_symbols, 0);
         trim!(incremental_arch_alerts, 0);
@@ -1221,7 +1457,7 @@ pub fn format_review_brief(b: &ReviewBrief, max_bytes: usize) -> String {
     compact_consumers(&mut obs);
     let (urgent, other) = obs.split_at(obs.partition_point(|o| priority(&o.priority) <= 1));
     let mut callers: Vec<_> = b.unmodified_callers.iter().collect();
-    callers.sort_by_key(|c| c.depth);
+    callers.sort_by_key(|c| (c.edge_kind == "rpc_dispatch", c.depth));
     macro_rules! obligations {
         ($title:expr,$items:expr) => {
             section!(
@@ -1240,19 +1476,29 @@ pub fn format_review_brief(b: &ReviewBrief, max_bytes: usize) -> String {
             );
         };
     }
-    obligations!("Which obligations remain?", urgent);
-    section!(
-        "Which callers need updates?",
-        callers,
-        c,
-        "- {}:{} {} → {} ({}, depth {})",
-        c.rel_path,
-        c.line,
-        c.symbol,
-        c.target_symbol,
-        c.edge_kind,
-        c.depth
-    );
+    let (guards, remaining) = urgent.split_at(urgent.partition_point(guard_read));
+    obligations!("Guard field reads", guards);
+    let (direct, indirect) = callers
+        .split_at(callers.partition_point(|c| c.depth == 1 && c.edge_kind != "rpc_dispatch"));
+    macro_rules! caller_section {
+        ($title:expr,$items:expr) => {
+            section!(
+                $title,
+                $items,
+                c,
+                "- {}:{} {} → {} ({}, depth {})",
+                c.rel_path,
+                c.line,
+                c.symbol,
+                c.target_symbol,
+                c.edge_kind,
+                c.depth
+            );
+        };
+    }
+    caller_section!("Which callers need updates?", direct);
+    obligations!("Which obligations remain?", remaining);
+    caller_section!("Indirect and RPC callers", indirect);
     section!(
         "What usually changes together?",
         &b.missed_cochange_peers,
@@ -1297,5 +1543,6 @@ pub fn format_review_brief(b: &ReviewBrief, max_bytes: usize) -> String {
         c.qualified_name,
         c.change_type
     );
+    inline::append(&mut s, max_bytes, &b.inline_snippets, b.ranges());
     s
 }
