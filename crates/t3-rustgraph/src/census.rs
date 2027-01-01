@@ -345,6 +345,7 @@ pub(crate) struct Census {
     ignore: IgnoreRules,
     pub(crate) files: BTreeMap<String, DiscoveredFile>,
     pub(crate) truncated: bool,
+    pub(crate) unreadable: std::collections::BTreeSet<String>,
 }
 impl Census {
     pub(crate) fn new(ignore: IgnoreRules) -> Self {
@@ -363,12 +364,17 @@ impl Census {
             // A Git link or replacement directory can have a source suffix.
             Err(t3_core::T3Error::PathOutsideRoot { .. })
                 if guard.verify_dir_nofollow(Path::new(rel)).is_ok() => {}
-            Err(_) => self.truncated = true,
+            Err(_) => {
+                self.truncated = true;
+                self.unreadable.insert(rel.into());
+            }
         }
     }
     fn record(&mut self, rel: &str, meta: &fs::Metadata) {
         if let Some(item) = from_regular_metadata(rel, meta) {
             self.files.insert(rel.to_owned(), item);
+        } else if meta.len() > MAX_SOURCE_FILE_BYTES && classify_source_path(rel).is_some() {
+            self.unreadable.insert(rel.into());
         }
     }
 }

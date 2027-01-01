@@ -964,7 +964,8 @@ impl RustGraph {
     }
 }
 
-const FILTER_VERSION: &str = "1";
+// Revisit existing scopes once for unreadable sources and test-only edge filtering.
+const FILTER_VERSION: &str = "2";
 const MIN_BUNDLE_BYTES: usize = 16 * 1024;
 
 fn manifest_and_rules(guard: &SafePathGuard) -> (ManifestIndex, String, IgnoreRules) {
@@ -1766,24 +1767,54 @@ fn sync_tree_scope(
             }
             Ok(())
         };
-    let mut bundles = Vec::new();
+    let mut invalidated = Vec::new();
+    for rel in &census.unreadable {
+        let inherited = base_shas
+            .and_then(|base| base.get(rel))
+            .is_some_and(|m| !m.deleted);
+        if (inherited || existing.contains_key(rel))
+            && !existing.get(rel).is_some_and(|m| m.deleted)
+        {
+            complete = false;
+            eprintln!(
+                "rustgraph: unreadable or oversized source {rel:?}; invalidating stale index"
+            );
+            invalidated.push((rel.clone(), inherited));
+        }
+    }
     let mut write = |(rel_path, file_info): (&String, &DiscoveredFile),
                      result: T3Result<FileObservation>|
      -> T3Result<()> {
         let (content_sha, mut extracted, facts, side) = match result? {
-            FileObservation::SkippedBundle => {
+            observation @ (FileObservation::SkippedBundle | FileObservation::Unreadable) => {
+                if matches!(observation, FileObservation::Unreadable) {
+                    complete = false;
+                    // An interrupted overlay migration must keep the last private
+                    // revision recoverable. Invalidate its freshness until a full rebuild.
+                    if reextract
+                        && !worktree_id.is_empty()
+                        && existing
+                            .get(rel_path)
+                            .is_some_and(|m| !m.deleted && m.shared.is_none())
+                        && meta_or(conn, &extractor_key, "")?.is_empty()
+                    {
+                        eprintln!(
+                            "rustgraph: incomplete overlay rebuild for {rel_path:?}; last private revision is stale"
+                        );
+                        return Ok(());
+                    }
+                    eprintln!(
+                        "rustgraph: unreadable, oversized or non-UTF-8 source {rel_path:?}; invalidating stale index"
+                    );
+                }
                 let inherited = base_shas
                     .and_then(|base| base.get(rel_path))
                     .is_some_and(|m| !m.deleted);
                 if inherited && existing.get(rel_path).is_some_and(|m| m.deleted) {
                     unchanged_files += 1;
                 } else if inherited || existing.contains_key(rel_path) {
-                    bundles.push((rel_path.clone(), inherited));
+                    invalidated.push((rel_path.clone(), inherited));
                 }
-                return Ok(());
-            }
-            FileObservation::Unreadable => {
-                complete = false;
                 return Ok(());
             }
             FileObservation::Unchanged {
@@ -2009,8 +2040,8 @@ fn sync_tree_scope(
             dirty.insert(path.clone());
             Ok(())
         };
-        // A positively identified bundle is safe to remove even on a partial walk.
-        for (path, inherited) in bundles {
+        // Explicit observations are actionable even on a partial walk.
+        for (path, inherited) in invalidated {
             delete_paths(&path, inherited)?;
         }
         if !census.truncated {
@@ -2021,6 +2052,7 @@ fn sync_tree_scope(
                     if !meta.deleted
                         && delta.as_ref().is_none_or(|paths| paths.contains(path))
                         && !discovered.contains_key(path)
+                        && !census.unreadable.contains(path)
                         && !existing.get(path).is_some_and(|m| m.deleted)
                     {
                         delete_paths(path, true)?;
@@ -2029,6 +2061,7 @@ fn sync_tree_scope(
             }
             for path in existing.keys() {
                 if !discovered.contains_key(path)
+                    && !census.unreadable.contains(path)
                     && base_shas.is_none_or(|base| !base.contains_key(path))
                     && delta.as_ref().is_none_or(|paths| paths.contains(path))
                 {
@@ -2036,6 +2069,11 @@ fn sync_tree_scope(
                 }
             }
         }
+    }
+    if !complete && !worktree_id.is_empty() {
+        begin(conn, &mut transaction)?;
+        tx.execute("DELETE FROM cg_meta WHERE key=?1", [&seen_key])
+            .map_err(sqlite_err)?;
     }
     if !complete && !reextract {
         begin(conn, &mut transaction)?;
@@ -2332,12 +2370,14 @@ fn compact_sites(output: &mut crate::extract::FileExtraction) -> HashMap<usize, 
 // Overlay copies retain physical source IDs and lexical binding, even when
 // the destination is rebound in another worktree.
 fn copy_sites(tx: &Connection, wt: &str, source: &str, path: &str) -> T3Result<()> {
-    tx.prepare_cached("INSERT INTO cg_edge_sites(edge_id,lines)
-        SELECT dst.id,s.lines FROM cg_edges src JOIN cg_edge_sites s ON s.edge_id=src.id
-        JOIN cg_edges dst ON dst.worktree_id=?1 AND dst.src_symbol_id=src.src_symbol_id
-        AND dst.src_rel_path=src.src_rel_path AND dst.line=src.line AND dst.edge_kind=src.edge_kind
-        AND dst.dst_name=src.dst_name AND dst.dst_qualifier=src.dst_qualifier AND dst.dst_scope_rel=src.dst_scope_rel
-        WHERE src.worktree_id=?2 AND src.src_rel_path=?3")
+    // preserve_borrowed_calls inserts in source id order. Pair by ordinal,
+    // since rebinding can remap or clear even the destination identity.
+    tx.prepare_cached("WITH src AS (
+      SELECT id,row_number() OVER (ORDER BY id) AS pos FROM cg_edges WHERE worktree_id=?2 AND src_rel_path=?3
+    ), dst AS (
+      SELECT id,row_number() OVER (ORDER BY id) AS pos FROM cg_edges WHERE worktree_id=?1 AND src_rel_path=?3
+    ) INSERT INTO cg_edge_sites(edge_id,lines)
+      SELECT dst.id,s.lines FROM src JOIN dst USING(pos) JOIN cg_edge_sites s ON s.edge_id=src.id")
         .and_then(|mut q|q.execute([wt,source,path])).map_err(sqlite_err)?;
     Ok(())
 }
@@ -2891,4 +2931,37 @@ impl RustGraph {
     ) -> T3Result<Option<std::sync::Arc<crate::resident::GraphSnapshot>>> {
         crate::resident::build(self, budget, |bytes| budget.try_acquire(bytes))
     }
+}
+
+#[test]
+fn r22_distinct_sites() -> T3Result<()> {
+    let db = Connection::open_in_memory().map_err(sqlite_err)?;
+    db.execute_batch("CREATE TABLE cg_edges(id INTEGER PRIMARY KEY,worktree_id TEXT,src_symbol_id TEXT,src_rel_path TEXT,line INTEGER,edge_kind TEXT,dst_name TEXT,dst_qualifier TEXT,dst_scope_rel TEXT,dst_symbol_id TEXT,dst_rel_path TEXT) STRICT;
+ CREATE TABLE cg_edge_sites(edge_id INTEGER PRIMARY KEY,lines TEXT) STRICT;
+ INSERT INTO cg_edges VALUES(1,'','s','p',1,'calls','f','','','a','a'),(2,'','s','p',1,'calls','f','','','b','b');
+ INSERT INTO cg_edges SELECT id+2,'wt','s','p',1,'calls','f','','',dst_symbol_id,dst_rel_path FROM cg_edges ORDER BY id;
+ INSERT INTO cg_edge_sites VALUES(1,'[2]'),(2,'[3]');").map_err(sqlite_err)?;
+    copy_sites(&db, "wt", "", "p")?;
+    let lines: String = db
+        .query_row(
+            "SELECT group_concat(lines ORDER BY edge_id) FROM cg_edge_sites WHERE edge_id>2",
+            [],
+            |r| r.get(0),
+        )
+        .map_err(sqlite_err)?;
+    assert_eq!(lines, "[2],[3]");
+    Ok(())
+}
+#[test]
+fn r22_overload_rebindings() -> T3Result<()> {
+    let db = Connection::open_in_memory().map_err(sqlite_err)?;
+    db.execute_batch("CREATE TABLE cg_files(worktree_id TEXT,rel_path TEXT,deleted INTEGER) STRICT;
+ CREATE TABLE cg_edges(worktree_id TEXT,src_rel_path TEXT) STRICT;
+ CREATE TABLE cg_symbols(id TEXT,worktree_id TEXT,rel_path TEXT,qualified_name TEXT,kind TEXT,line_start INTEGER,signature TEXT) STRICT;
+ INSERT INTO cg_files VALUES ('wt','p',0);
+ INSERT INTO cg_symbols VALUES ('a','','p','f','function',1,'str'),('b','','p','f','function',2,'int'),('x','wt','p','f','function',1,'int'),('y','wt','p','f','function',2,'str');").map_err(sqlite_err)?;
+    let map = InheritedRebindings::load(&db, "wt")?;
+    assert_eq!(map.base_to_overlay["a"], "y");
+    assert_eq!(map.base_to_overlay["b"], "x");
+    Ok(())
 }

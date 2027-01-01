@@ -266,6 +266,12 @@ fn priority(s: &str) -> u8 {
         _ => 3,
     }
 }
+fn urgent(o: &ReviewObligationHit) -> bool {
+    guard_read(o) || priority(&o.priority) <= 1
+}
+fn order_for_budget(rows: &mut [ReviewObligationHit]) {
+    rows.sort_by_key(|o| (!guard_read(o), priority(&o.priority)));
+}
 fn guard_read(o: &ReviewObligationHit) -> bool {
     o.kind == ObligationKind::CallerUpdate && o.reason.starts_with("guard field ")
 }
@@ -460,10 +466,10 @@ pub fn review_brief(
     let mut changes = req.changes.clone();
     let mut paths = BTreeSet::new();
     for c in &mut changes {
-        c.rel_path = normalize_rel_path(&c.rel_path);
+        c.rel_path = checked_rel_path(&c.rel_path)?;
         paths.insert(c.rel_path.clone());
         if let DiffChangeKind::Renamed { from } = &mut c.kind {
-            *from = normalize_rel_path(from);
+            *from = checked_rel_path(from)?;
             paths.insert(from.clone());
         }
     }
@@ -1250,6 +1256,7 @@ impl ReviewBrief {
         Ok(self.estimated_bytes)
     }
     fn fit(&mut self, budget: usize) -> T3Result<()> {
+        order_for_budget(&mut self.unresolved_obligations);
         self.changed_symbols.sort_by_key(|c| !breaking(c));
         self.incremental_arch_alerts
             .sort_by_key(|v| v.rule != "public_api_guard");
@@ -1293,8 +1300,7 @@ impl ReviewBrief {
         );
         trim!(
             unresolved_obligations,
-            self.unresolved_obligations
-                .partition_point(|o| priority(&o.priority) <= 1)
+            self.unresolved_obligations.partition_point(urgent)
         );
         trim!(blast_siblings, 0);
         // Both the array and its omission counter disappear at zero. Recompute
@@ -1455,7 +1461,8 @@ pub fn format_review_brief(b: &ReviewBrief, max_bytes: usize) -> String {
     );
     let mut obs = b.unresolved_obligations.clone();
     compact_consumers(&mut obs);
-    let (urgent, other) = obs.split_at(obs.partition_point(|o| priority(&o.priority) <= 1));
+    order_for_budget(&mut obs);
+    let (urgent, other) = obs.split_at(obs.partition_point(urgent));
     let mut callers: Vec<_> = b.unmodified_callers.iter().collect();
     callers.sort_by_key(|c| (c.edge_kind == "rpc_dispatch", c.depth));
     macro_rules! obligations {
@@ -1545,4 +1552,37 @@ pub fn format_review_brief(b: &ReviewBrief, max_bytes: usize) -> String {
     );
     inline::append(&mut s, max_bytes, &b.inline_snippets, b.ranges());
     s
+}
+#[test]
+fn r22_unsorted_urgent() -> T3Result<()> {
+    let ob = |priority: &str| ReviewObligationHit {
+        priority: priority.into(),
+        kind: ObligationKind::CallerUpdate,
+        target_path: "t".into(),
+        target_symbol: None,
+        line: 1,
+        source_symbol: "s".into(),
+        contract_key: None,
+        reason: "check".into(),
+    };
+    let mut b = ReviewBrief {
+        cross_crate_callees: vec![],
+        risk_level: String::new(),
+        baseline_degraded: false,
+        changed_symbols: vec![],
+        unmodified_callers: vec![],
+        blast_siblings: vec![],
+        missed_cochange_peers: vec![],
+        unresolved_obligations: vec![ob("critical")],
+        incremental_arch_alerts: vec![],
+        suggested_tests: vec![],
+        estimated_bytes: 0,
+        truncated: true,
+        omitted_counts: ReviewBriefOmitted::default(),
+    };
+    let budget = b.sync_bytes()? + 8;
+    b.unresolved_obligations.insert(0, ob("medium"));
+    b.fit(budget)?;
+    assert_eq!(b.unresolved_obligations, [ob("critical")]);
+    Ok(())
 }

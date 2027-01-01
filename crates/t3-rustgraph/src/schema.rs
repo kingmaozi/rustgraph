@@ -691,6 +691,19 @@ fn inspect_sidecar(path: &Path, label: &str) -> T3Result<Option<std::fs::Metadat
     }
 }
 
+fn verify_sidecars(db_path: &Path) -> T3Result<()> {
+    let wal = inspect_sidecar(&sidecar_path(db_path, "-wal"), "-wal")?;
+    let shm = inspect_sidecar(&sidecar_path(db_path, "-shm"), "-shm")?;
+    inspect_sidecar(&sidecar_path(db_path, "-journal"), "-journal")?;
+    if wal.is_some_and(|m| m.len() > 0) && shm.is_none() {
+        return Err(T3Error::Sqlite(format!(
+            "refusing read-only open with non-empty -wal and missing -shm sidecar: {}",
+            db_path.display()
+        )));
+    }
+    Ok(())
+}
+
 /// Opens an existing `graph.sqlite` strictly read-only via `t3_strict_ro` with zero
 /// writes, zero DDL, zero sidecar creation, and full SQLite `SHARED` locking (never
 /// `immutable=1`, so concurrent writer commits remain ACID-consistent).
@@ -711,21 +724,9 @@ pub(crate) fn open_readonly_offline_raw(db_path: &Path) -> T3Result<Connection> 
         Err(T3Error::Io(e)) if e.kind() == ErrorKind::NotFound => None,
         Err(e) => return Err(e),
     };
-    let wal_meta = inspect_sidecar(&sidecar_path(db_path, "-wal"), "-wal")?;
-    let shm_meta = inspect_sidecar(&sidecar_path(db_path, "-shm"), "-shm")?;
-    let _journal_meta = inspect_sidecar(&sidecar_path(db_path, "-journal"), "-journal")?;
-    let has_nonempty_wal = wal_meta.is_some_and(|m| m.len() > 0);
-    let has_shm = shm_meta.is_some();
-
-    if has_nonempty_wal && !has_shm {
-        return Err(T3Error::Sqlite(format!(
-            "refusing read-only open with non-empty -wal and missing -shm sidecar: {}",
-            db_path.display()
-        )));
-    }
-
+    verify_sidecars(db_path)?;
     // A cleanly closed WAL database can have no sidecars at all.
-    let valid_header = if let Some(mut file) = file {
+    let valid_header = if let Some(mut file) = file.as_ref() {
         let mut header = [0; 20];
         let mut n = 0;
         while n < header.len() {
@@ -736,7 +737,6 @@ pub(crate) fn open_readonly_offline_raw(db_path: &Path) -> T3Result<Connection> 
                 Err(e) => return Err(e.into()),
             }
         }
-        drop(file);
         let sqlite = n == header.len() && header.starts_with(b"SQLite format 3\0");
         if sqlite && header[18..20].contains(&2) {
             return Err(T3Error::Sqlite(
@@ -747,6 +747,7 @@ pub(crate) fn open_readonly_offline_raw(db_path: &Path) -> T3Result<Connection> 
     } else {
         false
     };
+    let before = file.as_ref().map(std::fs::File::metadata).transpose()?;
     ensure_strict_ro_vfs_registered()?;
     let uri = encode_sqlite_uri_with_query(db_path, "mode=ro&readonly_shm=1");
     let flags = OpenFlags::SQLITE_OPEN_READ_ONLY
@@ -754,6 +755,22 @@ pub(crate) fn open_readonly_offline_raw(db_path: &Path) -> T3Result<Connection> 
         | OpenFlags::SQLITE_OPEN_NO_MUTEX;
     let conn =
         Connection::open_with_flags_and_vfs(&uri, flags, STRICT_RO_VFS_NAME).map_err(sqlite_err)?;
+    let before = before.ok_or_else(|| T3Error::Sqlite("database appeared during open".into()))?;
+    let after = std::fs::symlink_metadata(db_path)?;
+    #[cfg(unix)]
+    let unchanged = {
+        use std::os::unix::fs::MetadataExt;
+        (before.dev(), before.ino()) == (after.dev(), after.ino())
+    };
+    #[cfg(not(unix))]
+    let unchanged = before.created().ok() == after.created().ok()
+        && before.len() == after.len()
+        && before.modified().ok() == after.modified().ok();
+    if !after.is_file() || !unchanged {
+        return Err(T3Error::Sqlite("database replaced during open".into()));
+    }
+    verify_sidecars(db_path)?;
+    drop(file);
     conn.execute_batch(
         "PRAGMA query_only = ON;
          PRAGMA temp_store = MEMORY;

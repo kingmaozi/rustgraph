@@ -209,13 +209,13 @@ impl InheritedRebindings {
         }
         // Keep indexed, two-pass probes for ordinary overlays, including
         // legacy databases where the sharing table does not exist.
-        let owned = "SELECT s.id,s.rel_path,s.qualified_name,s.kind,0
+        let owned = "SELECT s.id,s.rel_path,s.qualified_name,s.kind,0,s.signature,s.line_start,s.worktree_id
              FROM cg_files f JOIN cg_symbols s
                ON s.worktree_id=f.worktree_id AND s.rel_path=f.rel_path
              WHERE f.worktree_id=?1 AND f.deleted=0 ORDER BY s.line_start,s.id";
-        let base = "SELECT b.id,b.rel_path,b.qualified_name,b.kind,1
+        let base = "SELECT b.id,b.rel_path,b.qualified_name,b.kind,1,b.signature,b.line_start,b.worktree_id
              FROM cg_files f JOIN cg_symbols b ON b.worktree_id='' AND b.rel_path=f.rel_path
-             WHERE f.worktree_id=?1 ORDER BY b.id";
+             WHERE f.worktree_id=?1 ORDER BY b.line_start,b.id";
         // Only load base replacements for paths missing from a borrowed slot.
         let shared="WITH files AS (
             SELECT rel_path,worktree_id,deleted FROM cg_files WHERE worktree_id=?1
@@ -230,7 +230,7 @@ impl InheritedRebindings {
             UNION SELECT rel_path,'',0 FROM missing WHERE rel_path NOT IN (SELECT rel_path FROM files)
             UNION SELECT rel_path,'',1 FROM files
             UNION SELECT rel_path,worktree_id,1 FROM missing)
-        SELECT s.id,s.rel_path,s.qualified_name,s.kind,c.original
+        SELECT s.id,s.rel_path,s.qualified_name,s.kind,c.original,s.signature,s.line_start,s.worktree_id
         FROM candidates c JOIN cg_symbols s ON s.worktree_id=c.wt AND s.rel_path=c.rel_path
         ORDER BY c.original,s.line_start,s.id";
         let queries: &[&str] = if out.shared_sources.is_empty() {
@@ -238,7 +238,12 @@ impl InheritedRebindings {
         } else {
             &[shared]
         };
-        let mut live = HashMap::<_, String>::new();
+        #[derive(Default)]
+        struct Group {
+            live: Vec<(String, String, i64)>,
+            old: HashMap<String, Vec<(String, String, i64)>>,
+        }
+        let mut groups = HashMap::<_, Group>::new();
         for &sql in queries {
             let mut q = conn.prepare_cached(sql).map_err(sqlite_err)?;
             let mut rows = q.query([wt]).map_err(sqlite_err)?;
@@ -250,16 +255,64 @@ impl InheritedRebindings {
                     text_field(row, 2)?.to_owned(),
                     text_field(row, 3)?.to_owned(),
                 );
-                if !row.get::<_, bool>(4).map_err(sqlite_err)? {
-                    live.entry(key).or_insert(id);
-                } else if let Some(target) = live.get(&key) {
-                    out.base_to_overlay.insert(id.clone(), target.clone());
-                    out.overlay_to_bases
-                        .entry(target.clone())
+                let group = groups.entry(key).or_default();
+                let symbol = (
+                    id,
+                    text_field(row, 5)?.to_owned(),
+                    row.get(6).map_err(sqlite_err)?,
+                );
+                if row.get::<_, bool>(4).map_err(sqlite_err)? {
+                    group
+                        .old
+                        .entry(text_field(row, 7)?.to_owned())
                         .or_default()
-                        .push(id);
+                        .push(symbol);
                 } else {
-                    out.hidden.insert(id);
+                    group.live.push(symbol);
+                }
+            }
+        }
+        for group in groups.into_values() {
+            for originals in group.old.into_values() {
+                // Reserve exact matches before allowing a changed signature to take a slot.
+                let mut available = vec![true; group.live.len()];
+                let mut matches = vec![None; originals.len()];
+                for pass in 0..3 {
+                    let key = |signature: &str, line: i64| match pass {
+                        0 => (signature.to_owned(), 0),
+                        1 => (String::new(), line),
+                        _ => (String::new(), 0),
+                    };
+                    let mut slots = HashMap::<_, Vec<usize>>::new();
+                    for (i, (_, signature, line)) in group.live.iter().enumerate().rev() {
+                        if available[i] {
+                            slots.entry(key(signature, *line)).or_default().push(i);
+                        }
+                    }
+                    for (slot, (_, signature, line)) in matches.iter_mut().zip(&originals) {
+                        if slot.is_none()
+                            && let Some(i) =
+                                slots.get_mut(&key(signature, *line)).and_then(Vec::pop)
+                        {
+                            available[i] = false;
+                            *slot = Some(i);
+                        }
+                    }
+                    if !available.contains(&true) {
+                        break;
+                    }
+                }
+                for ((id, _, _), slot) in originals.into_iter().zip(matches) {
+                    if let Some(i) = slot {
+                        let target = &group.live[i].0;
+                        out.base_to_overlay.insert(id.clone(), target.clone());
+                        out.overlay_to_bases
+                            .entry(target.clone())
+                            .or_default()
+                            .push(id);
+                    } else {
+                        out.hidden.insert(id);
+                    }
                 }
             }
         }

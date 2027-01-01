@@ -1899,7 +1899,7 @@ impl Index {
             name
         };
         // Unqualified production references and missing JVM wildcards exclude test-only symbols.
-        let exclude_tests = (jvm_wildcard || !qualified) && !is_test_rel_path(src);
+        let exclude_tests = !is_test_rel_path(src);
         let mut candidates: Vec<_> = self
             .named(tail)
             .filter(|s| {
@@ -1916,7 +1916,11 @@ impl Index {
                         && self.crate_root_for(src) != self.crate_root_for(&s.file))
                     && accepts(kind, &s.kind)
                     && lang_family(&s.file) == lang
-                    && (!exclude_tests || !is_test_rel_path(&s.file))
+                    && (!exclude_tests
+                        || !is_test_rel_path(&s.file)
+                        || (qualified
+                            && !jvm_wildcard
+                            && bindings.iter().any(|b| b.files.contains(&s.file))))
             })
             .collect();
         if matches!(lang, LangFamily::CCpp | LangFamily::Swift) {

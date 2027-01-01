@@ -25,6 +25,49 @@ fn resolve_system_alias(abs: PathBuf) -> PathBuf {
     resolved
 }
 
+// Record each prefix in lookup order, including components before "..".
+fn parent_chain<'a>(path: &'a Path, anchor: Option<&Path>) -> T3Result<Vec<(&'a Path, Metadata)>> {
+    let mut parents = Vec::new();
+    let ancestors = path
+        .ancestors()
+        .skip(1)
+        .take_while(|p| Some(*p) != anchor && !p.as_os_str().is_empty());
+    for p in ancestors {
+        parents.push(p);
+    }
+    let mut chain = Vec::with_capacity(parents.len());
+    for p in parents.into_iter().rev() {
+        let m = metadata(p)?;
+        if !m.is_dir() {
+            return Err(io::Error::from(io::ErrorKind::NotADirectory).into());
+        }
+        chain.push((p, m));
+    }
+    Ok(chain)
+}
+fn verify_open(
+    path: &Path,
+    before: &Metadata,
+    file: &File,
+    parents: &[(&Path, Metadata)],
+) -> T3Result<Metadata> {
+    let meta = file.metadata()?;
+    if !meta.is_file() || !same(before, &meta) {
+        return Err(outside(path));
+    }
+    for (p, original) in parents {
+        let current = metadata(p)?;
+        if !current.is_dir() || !same(original, &current) {
+            return Err(outside(p));
+        }
+    }
+    let after = metadata(path)?;
+    if !after.is_file() || !same(&after, &meta) {
+        return Err(outside(path));
+    }
+    Ok(meta)
+}
+
 /// Reject symlinks in every component, except verified macOS system
 /// aliases for /var, /tmp and /etc. Preserve parent traversals so that
 /// a symlink followed by ".." cannot disappear before validation.
@@ -36,18 +79,10 @@ pub fn open_regular_file_nofollow_fast(path: &Path) -> T3Result<File> {
     };
     #[cfg(target_os = "macos")]
     let full = resolve_system_alias(full);
-    #[cfg(not(target_os = "macos"))]
-    if let Some(parent) = full.parent() {
-        let mut cur = PathBuf::new();
-        for part in parent.components() {
-            cur.push(part);
-            if matches!(part, Component::Prefix(_) | Component::RootDir) {
-                continue;
-            }
-            if !metadata(&cur)?.is_dir() {
-                return Err(io::Error::from(io::ErrorKind::NotADirectory).into());
-            }
-        }
+    let parents = parent_chain(&full, None)?;
+    let before = metadata(&full)?;
+    if !before.is_file() {
+        return Err(outside(path));
     }
     #[cfg(target_os = "macos")]
     let nofollow = libc::O_NOFOLLOW_ANY;
@@ -66,15 +101,8 @@ pub fn open_regular_file_nofollow_fast(path: &Path) -> T3Result<File> {
             }
         })?;
     #[cfg(not(unix))]
-    let file = {
-        if !metadata(&full)?.is_file() {
-            return Err(outside(path));
-        }
-        File::open(&full)?
-    };
-    if !file.metadata()?.is_file() {
-        return Err(outside(path));
-    }
+    let file = File::open(&full)?;
+    verify_open(&full, &before, &file, &parents)?;
     Ok(file)
 }
 fn outside(path: &Path) -> T3Error {
@@ -258,15 +286,19 @@ impl SafePathGuard {
         Ok(m)
     }
     fn open_regular_nofollow_with_meta(&self, rel: &Path) -> T3Result<(File, Metadata)> {
+        self.open_checked(rel, || Ok(()))
+    }
+    fn open_checked(
+        &self,
+        rel: &Path,
+        after_open: impl FnOnce() -> T3Result<()>,
+    ) -> T3Result<(File, Metadata)> {
         let open = || {
-            #[cfg(target_os = "macos")]
             Self::check_relative_syntax(rel)?;
             #[cfg(not(target_os = "macos"))]
-            {
-                self.verify()?;
-                self.check_relative(rel)?;
-            }
+            self.verify()?;
             let path = self.anchor.join(rel);
+            let parents = parent_chain(&path, Some(&self.anchor))?;
             // Even a nonblocking read-open can wake a FIFO writer.
             let before = metadata(&path)?;
             if !before.is_file() {
@@ -290,10 +322,8 @@ impl SafePathGuard {
             };
             #[cfg(not(unix))]
             let file = File::open(&path)?;
-            let meta = file.metadata()?;
-            if !meta.is_file() || !same(&before, &meta) {
-                return Err(outside(&path));
-            }
+            after_open()?;
+            let meta = verify_open(&path, &before, &file, &parents)?;
             self.verify()?;
             Ok((file, meta))
         };
@@ -504,6 +534,24 @@ mod tests {
         })
     }
 
+    #[cfg(unix)]
+    #[test]
+    fn r22_parent_swap_same_inode() -> T3Result<()> {
+        with_guard("r22-parent", |g| {
+            let dir = g.anchor().join("dir");
+            let old = g.anchor().join("old");
+            fs::create_dir(&dir)?;
+            fs::write(dir.join("data"), b"same")?;
+            let result = g.open_checked(Path::new("dir/data"), || {
+                fs::rename(&dir, &old)?;
+                fs::create_dir(&dir)?;
+                fs::hard_link(old.join("data"), dir.join("data"))?;
+                Ok(())
+            });
+            assert!(result.is_err());
+            Ok(())
+        })
+    }
     #[test]
     fn drop_unlocks_even_with_cloned_descriptor() -> T3Result<()> {
         with_guard("cloned-fd", |g| {

@@ -7,7 +7,7 @@ use crate::{
     ProjectSkeleton, RustGraph, RustGraphStatus, SymbolHit,
     census::module_bucket_for_path,
     query::LangFamily,
-    schema::{has_table, sqlite_err},
+    schema::sqlite_err,
     store::{scope_key, split_identifier_tokens},
 };
 use std::{
@@ -24,6 +24,7 @@ pub(super) struct ResidentStamp {
     fts_external: bool,
     db_path: PathBuf,
     meta: String,
+    tables: u32,
     base_generation: i64,
     stale: bool,
 }
@@ -36,7 +37,18 @@ impl ResidentStamp {
         let _snap = g.read_snapshot()?;
         let wt = g.storage_wt();
         // A single SQLite statement sees one committed generation, even outside a build.
-        let (meta, base_generation) = if has_table(&g.conn, "cg_meta")? {
+        let tables: u32 = g
+            .conn
+            .prepare_cached(
+                "SELECT coalesce(sum(CASE name
+ WHEN 'cg_meta' THEN 1 WHEN 'cg_module_deps' THEN 2 WHEN 'cg_edge_sites' THEN 4
+ WHEN 'cg_wt_shares' THEN 8 WHEN 'cg_cochange' THEN 16 WHEN 'cg_symbols_fts_tokens' THEN 32
+ WHEN 'cg_pagerank' THEN 64 WHEN 'cg_type_facts' THEN 128 WHEN 'cg_contract_sites' THEN 256 WHEN 'cg_symbols_fts' THEN 512 WHEN 'cg_decl_facts' THEN 1024
+ ELSE 0 END),0) FROM sqlite_master WHERE type='table'",
+            )
+            .and_then(|mut q| q.query_row([], |r| r.get(0)))
+            .map_err(sqlite_err)?;
+        let (meta, base_generation) = if tables & 1 != 0 {
             g.conn
                 .prepare_cached(
                     "SELECT json_group_object(key,value),
@@ -66,6 +78,7 @@ impl ResidentStamp {
         };
         Ok(Self {
             base_generation,
+            tables,
             db_path: g.db_path.clone(),
             active_worktree_id: wt,
             fts_external: g.fts_external(),
@@ -128,85 +141,6 @@ fn summaries(csr: &Csr, deps: &[(String, String, u32)]) -> Box<[ModuleSummary]> 
     modules.into_boxed_slice()
 }
 
-// Keep the same SCC and output ordering as query::cycles. Dependency
-// rows already arrive in unique (source, destination) order.
-fn tarjan_scc(adj: &BTreeMap<&str, Vec<&str>>) -> Vec<ModuleCycle> {
-    struct State<'a> {
-        adj: &'a BTreeMap<&'a str, Vec<&'a str>>,
-        index: usize,
-        indices: HashMap<&'a str, usize>,
-        lowlink: HashMap<&'a str, usize>,
-        stack: Vec<&'a str>,
-        on_stack: HashSet<&'a str>,
-        cycles: Vec<ModuleCycle>,
-    }
-
-    fn strongconnect<'a>(v: &'a str, st: &mut State<'a>) {
-        let idx = st.index;
-        st.index += 1;
-        st.indices.insert(v, idx);
-        st.lowlink.insert(v, idx);
-        st.stack.push(v);
-        st.on_stack.insert(v);
-
-        if let Some(neighbors) = st.adj.get(v) {
-            for &w in neighbors {
-                if !st.indices.contains_key(w) {
-                    strongconnect(w, st);
-                    let low_w = st.lowlink.get(w).copied().unwrap_or(usize::MAX);
-                    let low_v = st.lowlink.get(v).copied().unwrap_or(usize::MAX);
-                    if low_w < low_v {
-                        st.lowlink.insert(v, low_w);
-                    }
-                } else if st.on_stack.contains(w) {
-                    let idx_w = st.indices.get(w).copied().unwrap_or(usize::MAX);
-                    let low_v = st.lowlink.get(v).copied().unwrap_or(usize::MAX);
-                    if idx_w < low_v {
-                        st.lowlink.insert(v, idx_w);
-                    }
-                }
-            }
-        }
-
-        if st.lowlink.get(v) == st.indices.get(v) {
-            let mut scc = Vec::new();
-            while let Some(w) = st.stack.pop() {
-                st.on_stack.remove(w);
-                let done = w == v;
-                scc.push(w.to_owned());
-                if done {
-                    break;
-                }
-            }
-            if scc.len() >= 2 {
-                scc.sort();
-                let size = scc.len();
-                st.cycles.push(ModuleCycle { modules: scc, size });
-            }
-        }
-    }
-
-    let mut state = State {
-        adj,
-        index: 0,
-        indices: HashMap::new(),
-        lowlink: HashMap::new(),
-        stack: Vec::new(),
-        on_stack: HashSet::new(),
-        cycles: Vec::new(),
-    };
-
-    for node in adj.keys() {
-        if !state.indices.contains_key(node) {
-            strongconnect(node, &mut state);
-        }
-    }
-    state
-        .cycles
-        .sort_by(|a, b| b.size.cmp(&a.size).then_with(|| a.modules.cmp(&b.modules)));
-    state.cycles
-}
-
 fn oversized(
     csr: &Csr,
     metric: impl Fn(&csr::SymbolRecord) -> u32,
@@ -260,7 +194,7 @@ pub(crate) fn build(
     let wt = stamp.active_worktree_id.as_str();
     let scope = crate::store::scope::VisibleScope::for_conn(&g.conn, wt)?;
     let capabilities = crate::store::side_table_capabilities(&g.conn, wt)?;
-    let has_module_deps = has_table(&g.conn, "cg_module_deps")?;
+    let has_module_deps = stamp.tables & 2 != 0;
     let cached_edges: Option<u32> = if wt.is_empty() && capabilities.2 && has_module_deps {
         g.conn
             .query_row(
@@ -319,7 +253,7 @@ pub(crate) fn build(
     if !grow(csr_bytes) {
         return Ok(None);
     }
-    let has_fts = has_table(&g.conn, "cg_symbols_fts")?;
+    let has_fts = stamp.tables & 512 != 0;
 
     let module_deps: Box<[(String, String, u32)]> = if has_module_deps {
         let mut stmt = g
@@ -450,7 +384,7 @@ impl GraphSnapshot {
                 adj.entry(src).or_default().push(dst);
                 adj.entry(dst).or_default();
             }
-            tarjan_scc(&adj)
+            crate::query::tarjan_scc(&adj)
         })
     }
     fn compute_bloat(&self, t: BloatThresholds) -> BloatReport {

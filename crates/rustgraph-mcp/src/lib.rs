@@ -65,13 +65,31 @@ fn reply(session: &mut Session, line: &[u8]) -> Option<Value> {
 }
 
 fn serve(mut session: Session) -> Result<()> {
-    let mut out = io::stdout().lock();
-    for line in io::stdin().lock().split(b'\n') {
-        let line = line?;
-        if line.iter().all(u8::is_ascii_whitespace) {
-            continue;
+    serve_io(&mut session, io::stdin().lock(), io::stdout().lock())
+}
+fn serve_io(session: &mut Session, mut input: impl BufRead, mut out: impl Write) -> Result<()> {
+    use std::io::Read;
+    const LIMIT: usize = 4 * 1024 * 1024;
+    let mut line = Vec::new();
+    loop {
+        line.clear();
+        if input
+            .by_ref()
+            .take((LIMIT + 1) as u64)
+            .read_until(b'\n', &mut line)?
+            == 0
+        {
+            break;
         }
-        if let Some(response) = reply(&mut session, &line) {
+        let reply = if line.last() != Some(&b'\n') && line.len() > LIMIT {
+            input.skip_until(b'\n')?;
+            Some(error(&Value::Null, -32600, "Request exceeds 4 MiB"))
+        } else if line.iter().all(u8::is_ascii_whitespace) {
+            continue;
+        } else {
+            reply(session, &line)
+        };
+        if let Some(response) = reply {
             let text = serde_json::to_string(&response)
                 .unwrap_or_else(|_| error(&response["id"], -32603, "Internal error").to_string());
             writeln!(out, "{text}")?;

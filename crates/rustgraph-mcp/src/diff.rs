@@ -71,7 +71,7 @@ fn read_batch(mut stream: impl BufRead, paths: &[&str]) -> Result<BTreeMap<Strin
     let mut files = BTreeMap::new();
     for &path in paths {
         let mut header = String::new();
-        stream.read_line(&mut header)?;
+        stream.by_ref().take(65537).read_line(&mut header)?;
         let header = header.strip_suffix('\n').ok_or("short batch header")?;
         if header.ends_with(" missing") {
             continue;
@@ -128,13 +128,70 @@ pub(crate) fn git(root: &Path) -> Command {
     .arg(root);
     cmd
 }
+fn drain(pipe: impl Read, limit: u64) -> io::Result<Vec<u8>> {
+    let mut bytes = Vec::new();
+    pipe.take(limit + 1).read_to_end(&mut bytes)?;
+    if bytes.len() as u64 > limit {
+        return Err(io::Error::other(format!(
+            "git output exceeds {limit} bytes"
+        )));
+    }
+    Ok(bytes)
+}
+pub(crate) fn bounded(cmd: &mut Command, limit: u64) -> io::Result<std::process::Output> {
+    let mut child = cmd
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()?;
+    let result = std::thread::scope(|scope| {
+        let (send, recv) = std::sync::mpsc::channel();
+        let stdout = child
+            .stdout
+            .take()
+            .ok_or_else(|| io::Error::other("git stdout"))?;
+        let stderr = child
+            .stderr
+            .take()
+            .ok_or_else(|| io::Error::other("git stderr"))?;
+        let sender = send.clone();
+        scope.spawn(move || {
+            let _ = sender.send((0, drain(stdout, limit)));
+        });
+        scope.spawn(move || {
+            let _ = send.send((1, drain(stderr, 65536)));
+        });
+        let mut streams = [vec![], vec![]];
+        for _ in 0..2 {
+            let (idx, result) = recv.recv().map_err(io::Error::other)?;
+            match result {
+                Ok(bytes) => streams[idx] = bytes,
+                Err(e) => {
+                    let _ = child.kill();
+                    return Err(e);
+                }
+            }
+        }
+        Ok(streams)
+    });
+    if result.is_err() {
+        let _ = child.kill();
+    }
+    let status = child.wait()?;
+    let [stdout, stderr] = result?;
+    Ok(std::process::Output {
+        stdout,
+        stderr,
+        status,
+    })
+}
 pub(crate) fn changes(root: &Path, base: Option<&str>) -> Result<Vec<ChangedRange>> {
     if base.is_some_and(|b| !validate_base(b)) {
         return Err("invalid base_ref".into());
     }
     let diff = |revision: &str| {
-        git(root)
-            .args([
+        bounded(
+            git(root).args([
                 "diff",
                 "--unified=0",
                 "--no-color",
@@ -146,22 +203,23 @@ pub(crate) fn changes(root: &Path, base: Option<&str>) -> Result<Vec<ChangedRang
                 "-M",
                 revision,
                 "--",
-            ])
-            .output()
+            ]),
+            16 * 1024 * 1024,
+        )
     };
     let mut output = diff(base.unwrap_or("HEAD"))?;
     if base.is_none()
         && !output.status.success()
-        && !git(root)
-            .args(["rev-parse", "--verify", "HEAD"])
-            .output()?
+        && !bounded(git(root).args(["rev-parse", "--verify", "HEAD"]), 65536)?
             .status
             .success()
     {
-        let tree = git(root)
-            .args(["hash-object", "-t", "tree", "--stdin"])
-            .stdin(std::process::Stdio::null())
-            .output()?;
+        let tree = bounded(
+            git(root)
+                .args(["hash-object", "-t", "tree", "--stdin"])
+                .stdin(Stdio::null()),
+            65536,
+        )?;
         if !tree.status.success() {
             return Err("cannot compute empty Git tree".into());
         }
@@ -171,7 +229,7 @@ pub(crate) fn changes(root: &Path, base: Option<&str>) -> Result<Vec<ChangedRang
     if !output.status.success() {
         return Err(String::from_utf8_lossy(&output.stderr).into_owned().into());
     }
-    parse(&String::from_utf8_lossy(&output.stdout))
+    parse(output.stdout)
 }
 
 fn span(word: &str, sign: char) -> Result<(u32, u32)> {
@@ -230,6 +288,7 @@ fn destination(header: &str) -> Result<String> {
             if c == '\\' {
                 chars.next();
             } else if c == '"' {
+                unquote_git_path(&header[..i + 2])?;
                 let second = first[i + 1..]
                     .strip_prefix(' ')
                     .ok_or("missing destination")?;
@@ -256,38 +315,50 @@ fn destination(header: &str) -> Result<String> {
         .1
         .into())
 }
-fn parse(diff: &str) -> Result<Vec<ChangedRange>> {
+fn parse(diff: impl AsRef<[u8]>) -> Result<Vec<ChangedRange>> {
     let mut out = vec![];
     let mut current: Option<ChangedRange> = None;
     let mut hunks = false;
-    for line in diff.lines().chain(["diff --git "]) {
+    let mut mode = false;
+    let mut binary = false;
+    for bytes in diff
+        .as_ref()
+        .split(|b| *b == b'\n')
+        .chain([b"diff --git ".as_slice()])
+    {
+        if hunks && !bytes.starts_with(b"diff --git ") && !bytes.starts_with(b"@@ ") {
+            continue;
+        }
+        let header = if bytes.starts_with(b"@@ ") {
+            bytes
+                .windows(3)
+                .position(|s| s == b" @@")
+                .map_or(bytes, |i| &bytes[..i])
+        } else {
+            bytes
+        };
+        let line = std::str::from_utf8(header)?;
         if let Some(header) = line.strip_prefix("diff --git ") {
-            if let Some(mut range) = current.take()
+            if let Some(range) = current.take()
                 && !hunks
+                && (!mode || binary || !matches!(range.kind, Kind::Modified))
             {
-                if matches!(range.kind, Kind::Renamed { .. }) {
-                    (
-                        range.old_line_start,
-                        range.old_line_end,
-                        range.new_line_start,
-                        range.new_line_end,
-                    ) = (0, 0, 0, 0);
-                }
-                out.push(range)
+                out.push(range);
             }
+            mode = false;
+            binary = false;
             hunks = false;
             if header.is_empty() {
                 continue;
             }
             let rel_path = destination(header)?;
-            // Anchor mode changes at line one. Pure renames span both files.
             current = Some(ChangedRange {
                 rel_path,
                 kind: Kind::Modified,
-                old_line_start: 1,
-                old_line_end: 1,
-                new_line_start: 1,
-                new_line_end: 1,
+                old_line_start: 0,
+                old_line_end: 0,
+                new_line_start: 0,
+                new_line_end: 0,
             });
             continue;
         }
@@ -301,6 +372,8 @@ fn parse(diff: &str) -> Result<Vec<ChangedRange>> {
             out.push(r.clone());
             hunks = true;
         } else if !hunks {
+            mode |= line.starts_with("old mode ") || line.starts_with("new mode ");
+            binary |= line.starts_with("Binary files ") || line == "GIT binary patch";
             if line.starts_with("new file mode ") {
                 r.kind = Kind::Added;
                 r.old_line_start = 1;
@@ -319,9 +392,9 @@ fn parse(diff: &str) -> Result<Vec<ChangedRange>> {
                 && let Some(name) = unquote_git_path(p)?.strip_prefix("b/")
             {
                 r.rel_path = name.into();
-            } else if matches!(r.kind, Kind::Deleted)
-                && let Some(p) = line.strip_prefix("--- ")
+            } else if let Some(p) = line.strip_prefix("--- ")
                 && let Some(name) = unquote_git_path(p)?.strip_prefix("a/")
+                && matches!(r.kind, Kind::Deleted)
             {
                 r.rel_path = name.into();
             }
@@ -426,7 +499,7 @@ rename to e",
 #[test]
 fn symmetric_mode_change() -> Result<()> {
     assert_eq!(
-        parse("diff --git a/dir b/run.sh b/dir b/run.sh\nold mode 100644\nnew mode 100755")?[0]
+        parse("diff --git a/dir b/run.sh b/dir b/run.sh\nold mode 100644\nnew mode 100755\n@@ -1 +1 @@")?[0]
             .rel_path,
         "dir b/run.sh"
     );
@@ -512,4 +585,30 @@ mod batch_tests {
         assert!(read_batch(&b"id blob 1\na!"[..], &["a.rs"]).is_err());
         Ok(())
     }
+}
+
+#[test]
+fn r22_metadata_only() -> Result<()> {
+    assert!(parse("diff --git a/a b/a\nold mode 100644\nnew mode 100755")?.is_empty());
+    for header in [
+        "Binary files a/a and b/a differ",
+        "GIT binary patch",
+        "deleted file mode 100644",
+        "new file mode 100644",
+    ] {
+        let r = &parse(format!("diff --git a/a b/a\n{header}"))?[0];
+        assert_eq!((r.old_line_end, r.new_line_end), (0, 0));
+    }
+    Ok(())
+}
+#[test]
+fn r22_git_bounds_and_encoding() -> Result<()> {
+    let root = Path::new(".");
+    assert!(bounded(git(root).arg("--version"), 2).is_err());
+    assert!(parse(b"diff --git a/a b/\xff\n").is_err());
+    assert_eq!(
+        parse(b"diff --git a/a b/a\n@@ -1 +1 @@ \xff\n-\xff\n+\xff\n")?.len(),
+        1
+    );
+    Ok(())
 }

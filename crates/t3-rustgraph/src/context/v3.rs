@@ -194,7 +194,7 @@ fn seeds(
         }
     }
     for p in &r.files {
-        let found = file_symbols(a, cache, &normalize_rel_path(p))?;
+        let found = file_symbols(a, cache, &checked_rel_path(p)?)?;
         if found.is_empty() {
             unknowns.push(format!("unmatched_file:{p}"));
         }
@@ -203,9 +203,9 @@ fn seeds(
         }
     }
     for c in &r.changes {
-        let new_path = normalize_rel_path(&c.rel_path);
+        let new_path = checked_rel_path(&c.rel_path)?;
         let moved =
-            matches!(&c.kind,DiffChangeKind::Renamed{from} if normalize_rel_path(from)!=new_path);
+            matches!(&c.kind,DiffChangeKind::Renamed{from} if checked_rel_path(from)?!=new_path);
         for s in file_symbols(a, cache, &new_path)? {
             if moved
                 || (c.new_line_start, c.new_line_end) == (0, 0)
@@ -577,6 +577,13 @@ fn size(p: &mut ContextPackV3) -> T3Result<usize> {
     Ok(p.estimated_bytes)
 }
 fn fit(p: &mut ContextPackV3, budget: usize) -> T3Result<()> {
+    p.unresolved_obligations
+        .sort_by_key(|o| match o.priority.as_str() {
+            "P0" | "critical" => 0,
+            "high" => 1,
+            "medium" => 2,
+            _ => 3,
+        });
     if size(p)? <= budget {
         return Ok(());
     }
@@ -648,31 +655,43 @@ fn fit(p: &mut ContextPackV3, budget: usize) -> T3Result<()> {
     if shortened && size(p)? <= budget {
         return Ok(());
     }
-    trim!(p.unknowns, 0);
+    // Keep a small direct-call prefix alongside the highest priority
+    // obligations and evidence before reducing to the diagnostic core.
     let k2 = p.tiered_items.partition_point(|s| s.tier < 2);
     trim!(p.tiered_items, k2);
     trim!(p.cochange_related, 2);
     let k1 = p.tiered_items.partition_point(|s| s.tier < 1);
-    trim!(p.tiered_items, (k1 + 4).min(p.tiered_items.len()));
-    trim!(p.evidence_refs, 4);
-    trim!(p.unresolved_obligations, 6);
+    trim!(p.tiered_items, k1 + 4);
     trim!(p.contract_peers, 4);
+    trim!(p.evidence_refs, 4);
     trim!(p.cochange_related, 0, true);
     trim!(p.affected_files, 0);
     trim!(p.tiered_items, k1 + 2);
+    trim!(p.contract_peers, 0);
+    if !p.unresolved_obligations.is_empty() || !p.unknowns.is_empty() {
+        trim!(p.test_plan.selected_tests, 0);
+        trim!(p.test_plan.covered_obligation_ids, 0);
+        trim!(p.test_plan.uncovered_obligation_ids, 0);
+        trim!(p.test_plan.modules, 0);
+    }
     trim!(p.evidence_refs, 2);
     trim!(p.unresolved_obligations, 3);
-    trim!(p.contract_peers, 2);
     trim!(p.tiered_items, k1);
-    trim!(p.contract_peers, 0);
     trim!(p.evidence_refs, 0);
-    trim!(p.unresolved_obligations, 0);
     trim!(p.test_plan.selected_tests, 0);
     trim!(p.test_plan.covered_obligation_ids, 0);
     trim!(p.test_plan.uncovered_obligation_ids, 0);
     trim!(p.test_plan.modules, 0);
     trim!(p.tiered_items, 0);
+    let p0 = p
+        .unresolved_obligations
+        .partition_point(|o| matches!(o.priority.as_str(), "critical" | "P0"));
+    trim!(p.unresolved_obligations, p0);
+    trim!(p.unknowns, 0);
+    trim!(p.anchors, 1);
+    trim!(p.unresolved_obligations, 1);
     trim!(p.anchors, 0);
+    trim!(p.unresolved_obligations, 0);
     p.test_plan.escalation_reason = p
         .test_plan
         .escalation_reason
@@ -1031,4 +1050,42 @@ pub fn format_context_pack_v3(pack: &ContextPackV3, max_bytes: usize) -> String 
         );
     inline::append(&mut out, max_bytes, &pack.inline_snippets, refs);
     out
+}
+#[test]
+fn r22_fit_urgent() -> T3Result<()> {
+    let ob = |priority: &str| ChangeObligation {
+        id: priority.into(),
+        kind: ObligationKind::CallerUpdate,
+        priority: priority.into(),
+        source_path: "s".into(),
+        source_symbol: "f".into(),
+        target_path: "t".into(),
+        target_symbol: None,
+        line: 1,
+        reason: "check".into(),
+        satisfied: false,
+        contract_key: None,
+    };
+    let mut p = ContextPackV3 {
+        inline_snippets: vec![],
+        cochange_related: vec![],
+        freshness: String::new(),
+        coverage: "partial".into(),
+        anchors: vec![],
+        tiered_items: vec![],
+        evidence_refs: vec![],
+        unresolved_obligations: vec![ob("critical")],
+        contract_peers: vec![],
+        test_plan: ObligationTestPlan::default(),
+        affected_files: vec![],
+        estimated_bytes: 0,
+        truncated: true,
+        unknowns: vec![],
+    };
+    let budget = size(&mut p)?;
+    p.unresolved_obligations.insert(0, ob("medium"));
+    p.test_plan.modules.push("x".repeat(budget));
+    fit(&mut p, budget)?;
+    assert_eq!(p.unresolved_obligations, [ob("critical")]);
+    Ok(())
 }

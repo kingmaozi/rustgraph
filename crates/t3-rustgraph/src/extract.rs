@@ -38,6 +38,7 @@ pub struct ExtractedEdge {
 /// Complete extraction result for a single source file.
 #[derive(Debug, Clone, Default)]
 pub struct FileExtraction {
+    pub truncated: bool,
     pub line_count: u32,
     pub symbols: Vec<ExtractedSymbol>,
     pub edges: Vec<ExtractedEdge>,
@@ -295,6 +296,7 @@ pub(crate) fn extract_with_facts(
     };
     let file_sym_id = file_anchor_id(wt, rel);
     let mut ctx = WalkCtx {
+        truncated: false,
         side,
         facts,
         worktree_id: wt,
@@ -326,8 +328,14 @@ pub(crate) fn extract_with_facts(
         ctx.audit_build(tree.root_node());
     }
     ctx.finish();
+    if ctx.truncated {
+        eprintln!(
+            "rustgraph: ast_depth limit {MAX_AST_DEPTH} reached in {rel:?}; extraction incomplete"
+        );
+    }
     Ok(FileExtraction {
         line_count,
+        truncated: ctx.truncated,
         symbols: ctx.symbols,
         edges: ctx.edges,
     })
@@ -336,6 +344,7 @@ pub(crate) fn extract_with_facts(
 const MAX_AST_DEPTH: usize = 384;
 
 struct WalkCtx<'a> {
+    truncated: bool,
     side: &'a mut SideFacts,
     facts: &'a mut Vec<TypeFact>,
     worktree_id: &'a str,
@@ -465,7 +474,11 @@ impl<'a> WalkCtx<'a> {
     // Signatures are outside the normal body walk. Stop at named paths so
     // their components never become additional unqualified references.
     fn signature_types(&mut self, n: Node<'_>, id: &str, depth: usize) {
-        if depth >= MAX_AST_DEPTH || self.type_node(n, id) {
+        if depth >= MAX_AST_DEPTH {
+            self.truncated = true;
+            return;
+        }
+        if self.type_node(n, id) {
             return;
         }
         for child in n.named_children(&mut n.walk()) {
@@ -631,6 +644,7 @@ impl<'a> WalkCtx<'a> {
         depth: usize,
     ) {
         if depth >= MAX_AST_DEPTH {
+            self.truncated = true;
             return;
         }
         const STRS: &str =

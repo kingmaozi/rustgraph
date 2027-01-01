@@ -379,6 +379,21 @@ fn range(item: &mut Value, evidence: bool) -> Result<()> {
         }
         *item = r;
     } else {
+        let old_start = if fields.contains_key("oldLineStart") {
+            line("oldLineStart")?
+        } else {
+            first
+        };
+        let old_end = if fields.contains_key("oldLineEnd") {
+            line("oldLineEnd")?
+        } else {
+            last
+        };
+        for (a, b) in [(first, last), (old_start, old_end)] {
+            if b != 0 && (a == 0 || b < a) {
+                return Err("invalid change line range".into());
+            }
+        }
         fields.entry(end).or_insert(json!(last));
         fields.entry("oldLineStart").or_insert(json!(first));
         fields.entry("oldLineEnd").or_insert(json!(last));
@@ -387,7 +402,28 @@ fn range(item: &mut Value, evidence: bool) -> Result<()> {
     Ok(())
 }
 
+fn check_size(value: &Value) -> Result<()> {
+    match value {
+        Value::String(s) if s.len() > 4096 => return Err("argument exceeds 4096 bytes".into()),
+        Value::Array(items) => {
+            if items.len() > 256 {
+                return Err("argument exceeds 256 entries".into());
+            }
+            for v in items {
+                check_size(v)?;
+            }
+        }
+        Value::Object(fields) => {
+            for v in fields.values() {
+                check_size(v)?;
+            }
+        }
+        _ => {}
+    }
+    Ok(())
+}
 fn parse_args(name: &str, mut value: Value) -> Result<Args> {
+    check_size(&value)?;
     let (_, _, required, optional) = TOOLS.iter().find(|t| t.0 == name).ok_or("unknown tool")?;
     let fields = value.as_object_mut().ok_or("arguments must be an object")?;
     for &key in required
@@ -434,7 +470,21 @@ fn parse_args(name: &str, mut value: Value) -> Result<Args> {
             return Err(format!("invalid argument {k}").into());
         }
     }
-    let a: Args = serde_json::from_value(value)?;
+    let mut a: Args = serde_json::from_value(value)?;
+    for path in a
+        .files
+        .iter_mut()
+        .chain(&mut a.paths)
+        .chain(&mut a.changed_files)
+    {
+        *path = graph::context::checked_rel_path(path)?;
+    }
+    for c in &mut a.changes {
+        c.rel_path = graph::context::checked_rel_path(&c.rel_path)?;
+        if let graph::context::DiffChangeKind::Renamed { from } = &mut c.kind {
+            *from = graph::context::checked_rel_path(from)?;
+        }
+    }
     if !matches!(a.format.as_str(), "" | "json" | "markdown")
         || a.base_ref
             .as_deref()
@@ -541,16 +591,11 @@ impl Session {
                     .is_none_or(|s| s.dirty(root, &a.changes)))
         {
             self.reader = None;
-            let (_, report) = RustGraph::open_or_sync(&self.data, id)?;
-            self.workspace = if report.skipped_lock_busy {
-                None
-            } else {
-                Some(if self.stamp_limit == storage::DEFAULT_STAT_LIMIT {
-                    WorkspaceStamp::capture(root)?
-                } else {
-                    WorkspaceStamp::capture_with_limit(root, self.stamp_limit)?
-                })
-            };
+            self.workspace = None;
+            self.workspace = WorkspaceStamp::capture_around(root, self.stamp_limit, || {
+                let (_, report) = RustGraph::open_or_sync(&self.data, id)?;
+                Ok(!report.skipped_lock_busy)
+            })?;
         }
         if self.reader.is_none() {
             (self.reader, self.database) = storage::readonly(&self.data, id)?;

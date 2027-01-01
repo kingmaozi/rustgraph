@@ -50,10 +50,22 @@ pub fn readonly(data: &Path, id: &Identity) -> Result<(Option<RustGraph>, Option
     Ok((graph, Some(db)))
 }
 
-type Stamp = Option<(SystemTime, u64)>;
+#[derive(Debug, PartialEq, Eq)]
+struct FileStamp {
+    mtime: SystemTime,
+    len: u64,
+    #[cfg(unix)]
+    identity: (i64, i64, u64, u64),
+}
+type Stamp = Option<FileStamp>;
 fn stamp(path: &Path) -> Stamp {
     let m = fs::symlink_metadata(path).ok()?;
-    Some((m.modified().ok()?, m.len()))
+    Some(FileStamp {
+        mtime: m.modified().ok()?,
+        len: m.len(),
+        #[cfg(unix)]
+        identity: (m.ctime(), m.ctime_nsec(), m.ino(), m.dev()),
+    })
 }
 // Keep aligned with the private depth bound in t3_rustgraph::census.
 const MAX_WALK_DEPTH: usize = 16;
@@ -66,8 +78,8 @@ pub struct WorkspaceStamp {
 }
 
 fn status(root: &Path) -> Option<Vec<u8>> {
-    let out = crate::diff::git(root)
-        .args([
+    let out = crate::diff::bounded(
+        crate::diff::git(root).args([
             "status",
             "--porcelain=v2",
             "--branch",
@@ -76,9 +88,10 @@ fn status(root: &Path) -> Option<Vec<u8>> {
             "--untracked-files=all",
             "--",
             ".",
-        ])
-        .output()
-        .ok()?;
+        ]),
+        8 * 1024 * 1024,
+    )
+    .ok()?;
     out.status.success().then_some(out.stdout)
 }
 
@@ -129,6 +142,25 @@ impl WorkspaceStamp {
             }
         }
     }
+    pub fn capture_around(
+        root: &Path,
+        limit: usize,
+        sync: impl FnOnce() -> Result<bool>,
+    ) -> Result<Option<Self>> {
+        let pre = Self::capture_with_limit(root, limit)?;
+        if !sync()? || pre.overflow {
+            return Ok(None);
+        }
+        let post = Self::capture_with_limit(root, limit)?;
+        Ok(pre.matches(&post).then_some(pre))
+    }
+    fn matches(&self, post: &Self) -> bool {
+        !self.overflow
+            && !post.overflow
+            && self.paths == post.paths
+            && self.status_digest == post.status_digest
+    }
+    #[cfg(test)]
     pub fn capture(root: &Path) -> Result<Self> {
         Self::capture_with_limit(root, DEFAULT_STAT_LIMIT)
     }
@@ -200,10 +232,11 @@ impl WorkspaceStamp {
         let prefix = if root.join(".git").exists() {
             String::new()
         } else {
-            let out = crate::diff::git(root)
-                .args(["rev-parse", "--show-prefix"])
-                .output()
-                .ok()?;
+            let out = crate::diff::bounded(
+                crate::diff::git(root).args(["rev-parse", "--show-prefix"]),
+                65536,
+            )
+            .ok()?;
             if !out.status.success() {
                 return None;
             }
@@ -250,12 +283,69 @@ impl WorkspaceStamp {
                 if census::is_ignored_rel_path(&c.rel_path) {
                     return false;
                 }
-                stamp(&root.join(&c.rel_path)).is_none_or(|(mtime, _)| {
-                    self.synced.duration_since(mtime).unwrap_or_default() < Duration::from_secs(2)
+                let path = root.join(&c.rel_path);
+                stamp(&path).is_none_or(|s| match self.synced.duration_since(s.mtime) {
+                    Ok(age) => age < Duration::from_secs(2),
+                    Err(_) => {
+                        self.status_digest.is_none()
+                            && !self
+                                .paths
+                                .iter()
+                                .any(|(p, old)| p == &path && old.as_ref() == Some(&s))
+                    }
                 })
             })
             || self.status_digest.as_ref().is_some_and(|digest| {
                 status(root).is_none_or(|bytes| t3_core::sha256_hex(&bytes) != *digest)
             })
     }
+}
+
+#[test]
+fn r22_future_stamp() -> Result<()> {
+    let root = std::env::temp_dir().join(format!("rg22stamp-{}", std::process::id()));
+    fs::create_dir_all(&root)?;
+    let path = root.join("file.rs");
+    let future = SystemTime::now() + Duration::from_secs(3600);
+    let write = |bytes: &str| -> io::Result<()> {
+        fs::write(&path, bytes)?;
+        fs::File::open(&path)?.set_modified(future)
+    };
+    write("fn a(){}")?;
+    let pre = WorkspaceStamp::capture(&root)?;
+    let changes = [ChangedRange {
+        rel_path: "file.rs".into(),
+        kind: t3_rustgraph::context::DiffChangeKind::Modified,
+        old_line_start: 1,
+        old_line_end: 1,
+        new_line_start: 1,
+        new_line_end: 1,
+    }];
+    let dirty = pre.dirty(&root, &changes);
+    fs::rename(&path, root.join("old"))?;
+    write("fn b(){}")?;
+    let post = WorkspaceStamp::capture(&root)?;
+    fs::remove_dir_all(root)?;
+    assert!(!pre.matches(&post));
+    assert!(!dirty);
+    #[cfg(unix)]
+    assert_ne!(pre.paths.last(), post.paths.last());
+    Ok(())
+}
+
+#[test]
+fn r22_concurrent_edit_never_published() -> Result<()> {
+    let root = std::env::temp_dir().join(format!("rg22sync-{}", std::process::id()));
+    fs::create_dir_all(&root)?;
+    let file = root.join("edit.rs");
+    fs::write(&file, "fn old(){}")?;
+    let raced = WorkspaceStamp::capture_around(&root, 10, || {
+        fs::write(&file, "fn changed(){}")?;
+        Ok(true)
+    })?;
+    let busy = WorkspaceStamp::capture_around(&root, 10, || Ok(false))?;
+    let stable = WorkspaceStamp::capture_around(&root, 10, || Ok(true))?;
+    fs::remove_dir_all(root)?;
+    assert!(raced.is_none() && busy.is_none() && stable.is_some());
+    Ok(())
 }

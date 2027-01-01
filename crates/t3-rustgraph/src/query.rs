@@ -2237,82 +2237,67 @@ fn query_outgoing_edges(
     Ok(out)
 }
 
-/// Iterative-safe Tarjan SCC over a directed module dependency graph.
-fn tarjan_scc(adj: &BTreeMap<String, Vec<String>>) -> Vec<ModuleCycle> {
-    struct State<'a> {
-        adj: &'a BTreeMap<String, Vec<String>>,
-        index: usize,
-        indices: HashMap<String, usize>,
-        lowlink: HashMap<String, usize>,
-        stack: Vec<String>,
-        on_stack: HashSet<String>,
-        cycles: Vec<ModuleCycle>,
-    }
-
-    fn strongconnect(v: &str, st: &mut State<'_>) {
-        let idx = st.index;
-        st.index += 1;
-        st.indices.insert(v.to_owned(), idx);
-        st.lowlink.insert(v.to_owned(), idx);
-        st.stack.push(v.to_owned());
-        st.on_stack.insert(v.to_owned());
-
-        if let Some(neighbors) = st.adj.get(v) {
-            for w in neighbors {
-                if !st.indices.contains_key(w) {
-                    strongconnect(w, st);
-                    let low_w = st.lowlink.get(w).copied().unwrap_or(usize::MAX);
-                    let low_v = st.lowlink.get(v).copied().unwrap_or(usize::MAX);
-                    if low_w < low_v {
-                        st.lowlink.insert(v.to_owned(), low_w);
+/// A DFS frame retains the next outgoing edge while a child runs.
+pub(crate) fn tarjan_scc<K: Ord + AsRef<str>>(adj: &BTreeMap<K, Vec<K>>) -> Vec<ModuleCycle> {
+    let mut indices = HashMap::new();
+    let mut low = Vec::new();
+    let mut active = HashSet::new();
+    let mut stack = Vec::new();
+    let mut cycles = Vec::new();
+    for root in adj.keys() {
+        if indices.contains_key(root.as_ref()) {
+            continue;
+        }
+        let mut dfs = vec![(root, 0)];
+        while let Some((node, next)) = dfs.last_mut() {
+            let v = (*node).as_ref();
+            if *next == 0 {
+                let i = low.len();
+                indices.insert(v, i);
+                low.push(i);
+                stack.push(v);
+                active.insert(v);
+            }
+            let i = indices[v];
+            if let Some(w) = adj.get(*node).and_then(|children| children.get(*next)) {
+                *next += 1;
+                if let Some(&j) = indices.get(w.as_ref()) {
+                    if active.contains(w.as_ref()) {
+                        low[i] = low[i].min(j);
                     }
-                } else if st.on_stack.contains(w) {
-                    let idx_w = st.indices.get(w).copied().unwrap_or(usize::MAX);
-                    let low_v = st.lowlink.get(v).copied().unwrap_or(usize::MAX);
-                    if idx_w < low_v {
-                        st.lowlink.insert(v.to_owned(), idx_w);
+                } else {
+                    dfs.push((w, 0));
+                }
+                continue;
+            }
+            dfs.pop();
+            if let Some((parent, _)) = dfs.last() {
+                let j = indices[parent.as_ref()];
+                low[j] = low[j].min(low[i]);
+            }
+            if low[i] == i {
+                let mut modules = Vec::new();
+                while let Some(w) = stack.pop() {
+                    active.remove(w);
+                    if w != v || !modules.is_empty() {
+                        modules.push(w.to_owned());
                     }
+                    if w == v {
+                        break;
+                    }
+                }
+                if modules.len() >= 2 {
+                    modules.sort_unstable();
+                    cycles.push(ModuleCycle {
+                        size: modules.len(),
+                        modules,
+                    });
                 }
             }
         }
-
-        if st.lowlink.get(v) == st.indices.get(v) {
-            let mut scc = Vec::new();
-            while let Some(w) = st.stack.pop() {
-                st.on_stack.remove(&w);
-                let done = w == v;
-                scc.push(w);
-                if done {
-                    break;
-                }
-            }
-            if scc.len() >= 2 {
-                scc.sort();
-                let size = scc.len();
-                st.cycles.push(ModuleCycle { modules: scc, size });
-            }
-        }
     }
-
-    let mut state = State {
-        adj,
-        index: 0,
-        indices: HashMap::new(),
-        lowlink: HashMap::new(),
-        stack: Vec::new(),
-        on_stack: HashSet::new(),
-        cycles: Vec::new(),
-    };
-
-    for node in adj.keys() {
-        if !state.indices.contains_key(node) {
-            strongconnect(node, &mut state);
-        }
-    }
-    state
-        .cycles
-        .sort_by(|a, b| b.size.cmp(&a.size).then_with(|| a.modules.cmp(&b.modules)));
-    state.cycles
+    cycles.sort_by(|a, b| b.size.cmp(&a.size).then_with(|| a.modules.cmp(&b.modules)));
+    cycles
 }
 
 impl RustGraph {

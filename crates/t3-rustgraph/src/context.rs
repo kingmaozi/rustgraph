@@ -1351,31 +1351,25 @@ fn merge_hit(hits: &mut HashMap<String, SymbolHit>, hit: SymbolHit) {
     }
 }
 
-fn normalize_rel_path(raw: &str) -> String {
-    let mut s = raw.trim().replace('\\', "/");
-    loop {
-        if let Some(rest) = s.strip_prefix("./") {
-            s = rest.to_owned();
-        } else if let Some(rest) = s.strip_prefix('/') {
-            s = rest.to_owned();
-        } else {
-            break;
-        }
-    }
-    let mut collapsed = String::with_capacity(s.len());
-    let mut prev_slash = false;
-    for ch in s.chars() {
-        if ch == '/' {
-            if !prev_slash {
-                collapsed.push(ch);
-                prev_slash = true;
+/// Collapse relative components without resolving filesystem links.
+pub fn checked_rel_path(raw: &str) -> T3Result<String> {
+    let s = raw.trim().replace('\\', "/");
+    let mut parts = Vec::new();
+    for part in s.split('/') {
+        match part {
+            "" | "." => (),
+            ".." => {
+                if parts.pop().is_none() {
+                    return Err(t3_core::T3Error::PathOutsideRoot { path: raw.into() });
+                }
             }
-        } else {
-            collapsed.push(ch);
-            prev_slash = false;
+            _ => parts.push(part),
         }
     }
-    collapsed
+    Ok(parts.join("/"))
+}
+fn normalize_rel_path(raw: &str) -> String {
+    checked_rel_path(raw).unwrap_or_else(|_| raw.to_owned())
 }
 
 fn truncate_utf8(s: &str, max_bytes: usize) -> &str {
@@ -1482,7 +1476,9 @@ fn context_pack_impl(
     let normalized_req_files: BTreeSet<_> = req
         .files
         .iter()
-        .map(|file| normalize_rel_path(file))
+        .map(|file| checked_rel_path(file))
+        .collect::<T3Result<Vec<_>>>()?
+        .into_iter()
         .filter(|path| !path.is_empty())
         .collect();
     for normalized in &normalized_req_files {
@@ -2451,13 +2447,13 @@ fn impact_diff_impl(
 
     let mut file_symbols = HashMap::new();
     for change in &req.changes {
-        let rel_path = normalize_rel_path(&change.rel_path);
+        let rel_path = checked_rel_path(&change.rel_path)?;
         if rel_path.is_empty() {
             continue;
         }
         changed_files_set.insert(rel_path.clone());
         if let DiffChangeKind::Renamed { from } = &change.kind {
-            let norm_from = normalize_rel_path(from);
+            let norm_from = checked_rel_path(from)?;
             if !norm_from.is_empty() {
                 changed_files_set.insert(norm_from);
             }

@@ -111,7 +111,7 @@ fn old_path(c: &ChangedRange) -> &str {
     }
 }
 fn intersects(start: u32, end: u32, first: u32, last: u32) -> bool {
-    (start, end) == (0, 0) || (end != 0 && first <= end && start <= last)
+    (start, end) == (0, 0) || (start > 0 && end >= start && first <= end && start <= last)
 }
 fn collect(view: ContextView<'_>, paths: &BTreeSet<&str>) -> T3Result<Vec<Decl>> {
     with_adapter(view, |a| {
@@ -140,6 +140,7 @@ fn extract_old(
     src: &str,
     old: &mut Vec<Decl>,
     providers: &mut Vec<Provider>,
+    unknowns: &mut BTreeSet<String>,
 ) -> T3Result<()> {
     let Some(lang) = crate::census::classify_source_path(path) else {
         return Ok(());
@@ -149,6 +150,9 @@ fn extract_old(
     }
     let mut side = crate::extract::SideFacts::default();
     let file = crate::extract::extract_with_facts("", path, lang, src, &mut Vec::new(), &mut side)?;
+    if file.truncated {
+        unknowns.insert(format!("ast_depth:{path}"));
+    }
     let fps: HashMap<_, _> = side.fingerprints().collect();
     for (owner, key, line, evidence) in side.providers() {
         providers.push(Provider {
@@ -552,6 +556,34 @@ pub fn impact_between(
     head: ContextView<'_>,
     req: &ImpactBetweenRequest,
 ) -> T3Result<ChangeObligationReport> {
+    // Legacy two-snapshot deletion reviews can carry a base-only caller
+    // coordinate with an inverted head span. Never use that span for matching.
+    // Keep this compatibility conversion outside the strict range validator.
+    if base.is_some()
+        && req
+            .changes
+            .iter()
+            .any(|c| c.kind == DiffChangeKind::Deleted)
+    {
+        let base_only = |c: &ChangedRange| {
+            c.kind == DiffChangeKind::Modified
+                && c.old_line_start == c.old_line_end
+                && c.old_line_start == c.new_line_start
+                && c.new_line_end != 0
+                && c.new_line_end < c.new_line_start
+        };
+        if req.changes.iter().any(base_only) {
+            let mut normalized = req.clone();
+            for c in &mut normalized.changes {
+                if base_only(c) {
+                    c.new_line_end = 0;
+                }
+            }
+            let mut report = impact_between_inner(base, head, &normalized, true)?;
+            report.unknowns.push("invalid_head_range_ignored".into());
+            return Ok(report);
+        }
+    }
     impact_between_inner(base, head, req, true)
 }
 
@@ -576,9 +608,17 @@ pub(crate) fn impact_between_with_exports(
     let mut changes = req.changes.clone();
     let mut renames = HashMap::new();
     for c in &mut changes {
-        c.rel_path = normalize_rel_path(&c.rel_path);
+        for (start, end) in [
+            (c.old_line_start, c.old_line_end),
+            (c.new_line_start, c.new_line_end),
+        ] {
+            if end != 0 && (start == 0 || end < start) {
+                return Err(t3_core::T3Error::Other("invalid change line range".into()));
+            }
+        }
+        c.rel_path = checked_rel_path(&c.rel_path)?;
         if let DiffChangeKind::Renamed { from } = &mut c.kind {
-            *from = normalize_rel_path(from);
+            *from = checked_rel_path(from)?;
             renames.insert(from.clone(), c.rel_path.clone());
         }
     }
@@ -593,6 +633,7 @@ pub(crate) fn impact_between_with_exports(
         .filter(|c| c.kind != DiffChangeKind::Deleted)
         .map(|c| c.rel_path.as_str())
         .collect();
+    let mut unknowns = BTreeSet::new();
     let mut providers = vec![];
     let mut missing = HashSet::new();
     let mut old = if let Some(b) = base {
@@ -601,12 +642,12 @@ pub(crate) fn impact_between_with_exports(
         let files: BTreeMap<_, _> = req
             .base_files
             .iter()
-            .map(|(p, s)| (normalize_rel_path(p), s))
-            .collect();
+            .map(|(p, s)| Ok((checked_rel_path(p)?, s)))
+            .collect::<T3Result<_>>()?;
         let mut old = vec![];
         for &path in &required {
             if let Some(src) = files.get(path) {
-                extract_old(path, src, &mut old, &mut providers)?;
+                extract_old(path, src, &mut old, &mut providers, &mut unknowns)?;
             } else {
                 missing.insert(renames.get(path).map_or(path, String::as_str));
             }
@@ -712,7 +753,7 @@ pub(crate) fn impact_between_with_exports(
             head, &removed, &providers, &before, &after, &changes, &mut out,
         )?;
     }
-    let mut unknowns = BTreeSet::new();
+
     let mut prior = BTreeMap::new();
     if let Some(b) = base {
         trace(b, &before, req.max_depth, &mut prior, &mut unknowns)?;
