@@ -6,7 +6,7 @@
 
 [![CI](https://github.com/kingmaozi/rustgraph/actions/workflows/ci.yml/badge.svg)](https://github.com/kingmaozi/rustgraph/actions/workflows/ci.yml)
 [![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
-[![Release](https://img.shields.io/badge/Release-v0.7.0-brightgreen.svg)](https://github.com/kingmaozi/rustgraph/releases/tag/v0.7.0)
+[![Release](https://img.shields.io/badge/Release-v0.8.0-brightgreen.svg)](https://github.com/kingmaozi/rustgraph/releases/tag/v0.8.0)
 ![Rust: 100% Safe](https://img.shields.io/badge/Rust-100%25%20Safe-orange.svg)
 ![15 Languages](https://img.shields.io/badge/Languages-15-informational.svg)
 ![Zero Network](https://img.shields.io/badge/Network-Zero%20%2F%20Local--Only-success.svg)
@@ -17,9 +17,11 @@
 
 ## 核心亮点
 
+- **v0.8.0（R21–R29）：冷建库提速、二进制 CSR 快照缓存、字面量/正文证据与批量搜索**：79 文件 Rust 仓冷 `index` P50 `-43.8%`（`602.38 -> 338.24 ms`），455 文件多语言仓 `-41.3%`（`3036.1 -> 1783.0 ms`）；645 文件 Rust+TS 链接工作树如实在表内披露为 P50 `+3.3%` 耗时 / P95 `-14.8%` 耗时，不作严格单项归因。一次批量搜索（最多 8 词、共享一个快照）替代四次进程启动：大仓四词 P50 `1690.7 -> 307.77 ms`（`5.49×`，均值 `1671.90 -> 306.48 ms`）。`context-pack`/`review-brief` 默认内联至多四段正文（`--no-snippets` / `"inline_snippets": false` 关闭；`review-brief` 默认预算 `12 KiB`，`--budget 4096` 恢复 `<= 4 KB`），`read-evidence` 默认每段 `16 KiB`、总计 `32 KiB`，`search --context 0..10` 增加 ±N 行窗口（低扇出自动 ±5 行，`--context 0` 关闭），Markdown 证据逐行带 `{n}|` 编号。常驻快照新增一次性、代际绑定的二进制 CSR 侧文件（`graph.csr.bin`，纯安全检查解码；SQLite 仍是权威源，任何不一致都回退 SQLite——仅快照内字符串池/`u32` 记录查找是零拷贝，不包括文件解码本身）。`RUSTGRAPH_RESIDENT_BUDGET_MB` 调节托管常驻池（默认 `64 MiB`，钳制 `16..=512 MiB`；是托管字节，不是进程 RSS 硬限）。
+
 - **冷建快、增量快、延迟三档分口径透明标注（完全同口径 apples-to-apples）**：同一 598 文件多语言仓冷索引 `0.93 s` vs `15.31 s`（`colbymchenry/codegraph`）/ `3.29 s`（`codebase-memory-mcp`）/ `263.8 s`（`CodeGraphContext`）；单文件增量 `31–66 ms` vs `726–3,532 ms`（`CodeGraphContext` 为 `242.4 s`）；No-op 同步 `5–13 ms`。查询延迟严格分档呈现：**进程内常驻 CSR 查表 `4.63–36.2 µs`（非冷进程 CLI）**、持久 stdio MCP P50 `0.26–0.30 ms`、冷启 CLI 子进程 P50 `9.5–22.0 ms`（与外部 CLI 完全同口径）、MCP 冷启首包 `3.47 ms` P50、Hook 零写入只读打开 `0.20–0.24 ms` P50。
 - **极低二进制、磁盘与内存占用（完全同口径 apples-to-apples）**：全 15 语言单二进制 `~30 MiB`（`t3-rustgraph` feature 裁剪核心 6 语言 `~10 MiB`）vs `209–336 MB`（较 Node/Python/守护进程方案小 `7×–11×`，零 Node.js/Python/Docker/本地向量模型依赖）；同一 598 文件仓磁盘索引 `35.4 MB`（436–598 文件仓区间 `31–50 MiB`）vs `124.5–256.9 MB`（小 `3.5×–7.3×`）；冷索引峰值 RSS `112.3 MB`（冷索引区间 `74–114 MiB`，常驻 CSR `11.0–12.6 MiB` 且 R13 `PackedIndex` 再将 `build_resident_snapshot` 缩短 `-25.3% ~ -41.8%`、受管常驻内存再降 `-11.55% ~ -15.08%`，持久 MCP 稳态 `~143–149 MiB`）vs `2,099–3,061 MB`（省 `14×–27×` 内存），并内置默认 `64 MiB`（可经 `RUSTGRAPH_RESIDENT_BUDGET_MB` 在 `16..=512 MiB` 间配置）多仓硬 LRU 内存护栏。
-- **有界 Agent 上下文与格式压缩（相对盲读整文件 / 全量 Diff）**：相对盲读整文件与全量 Diff 压缩 `-78%` ~ `-99.7%`（其中 `-99.71%` 明确为**相对 Agent 盲读 42 个完整源文件**，而非相对人工 `ripgrep`），通过图谱排序的有界包（`context_pack`、`blast_siblings`、`impact_diff`、`review_brief <= 4 KB`）与 **v0.6.0（R19 `345a38f`）全 12 个 MCP 工具默认紧凑 Markdown**（双仓直接 Release A/B 对比 `v0.5.0` 全 11 查询工具合计载荷与估算 Token 降 **`-55.07%`**：自仓 `-56.2%` / 400 文件 `poly400` `-48.7%`，语义留存 `99.86%`；需 JSON 可显式传 `"format": "json"`，CLI `status`/`index`/`hook` 维持默认 JSON 以兼容脚本）、零门槛实时 `read_evidence`（省略 `fileSha`、支持 `"path:start-end"` 简写及新增 `rustgraph read-evidence` CLI）、宽容 MCP 参数别名（`0/10 -> 10/10` 接受，同时 `100%` 严格拒绝越界 `projectRoot`）与 `review_brief <= 4 KB` 零降智优先截断 + 重复 `ContractConsumerUpdate` 聚合（`×13 refs`，`2 KB` 下亦 `100%` 保留 P0 破坏性 API 与本仓未改直接调用方）实现；单次 Diff 感知 `context_pack(include_diff=true)` 较 3 工具链式组合字节再降 `-63.7%`、P50 延迟再降 `-52.4%`，从源头削平 Token 尖峰与高频调用风暴。
+- **有界 Agent 上下文与格式压缩（相对盲读整文件 / 全量 Diff）**：相对盲读整文件与全量 Diff 压缩 `-78%` ~ `-99.7%`（其中 `-99.71%` 明确为**相对 Agent 盲读 42 个完整源文件**，而非相对人工 `ripgrep`），通过图谱排序的有界包（`context_pack`、`blast_siblings`、`impact_diff`、`review_brief`（默认 `12 KiB`））与 **v0.6.0（R19 `345a38f`）全 12 个 MCP 工具默认紧凑 Markdown**（双仓直接 Release A/B 对比 `v0.5.0` 全 11 查询工具合计载荷与估算 Token 降 **`-55.07%`**：自仓 `-56.2%` / 400 文件 `poly400` `-48.7%`，语义留存 `99.86%`；需 JSON 可显式传 `"format": "json"`，CLI `status`/`index`/`hook` 维持默认 JSON 以兼容脚本）、零门槛实时 `read_evidence`（省略 `fileSha`、支持 `"path:start-end"` 简写及新增 `rustgraph read-evidence` CLI）、宽容 MCP 参数别名（`0/10 -> 10/10` 接受，同时 `100%` 严格拒绝越界 `projectRoot`）与 `review_brief`（默认 `12 KiB`） 零降智优先截断 + 重复 `ContractConsumerUpdate` 聚合（`×13 refs`，`2 KB` 下亦 `100%` 保留 P0 破坏性 API 与本仓未改直接调用方）实现；单次 Diff 感知 `context_pack(include_diff=true)` 较 3 工具链式组合字节再降 `-63.7%`、P50 延迟再降 `-52.4%`，从源头削平 Token 尖峰与高频调用风暴。
 - **15 语言静态解析、真实自仓解析率与可复现回归夹具**：覆盖 15 门语言 Tree-sitter 抽取（Rust、TypeScript/TSX、JavaScript、Python、Go、SQL、Shell、Swift、C、C++、PowerShell、Java、Kotlin、Objective-C、Zig）+ 确定性 SQL DDL（8 种可选 feature 组合，默认 `lang-all`）。在 `RustGraph` 自身 3-crate Rust 仓库（v0.4.0，R17 `5d72341`，direct Release A/B 实测）上，`calls` 边静态解析率为 **`55.18%`**（74 索引文件，direct Release A/B `54.94% -> 55.18%`，`4,716 / 8,547`），并配合安全的 Rust/JS/TS/Python/Go 标准库噪声剪枝；35 题 6 语言金标准 F1 为 `0.8837`（`--lang` 为 `0.9548`，召回 `97.94%`）；在仓内公开受控回归夹具上：Wave 2 四语言 44 例跨文件调用 `100.0%` 召回 / `0` 误报（[r7_hook_and_resolver_wave2.rs](crates/t3-rustgraph/tests/r7_hook_and_resolver_wave2.rs)）、`git cat-file --batch` 内存基线 + `public_api_guard`（`0% -> 100%`）与 `git mv` 全文件重命名（`0% -> 100%`）及纯注释零误报（[r11_diff_context_and_api_guard.rs](crates/t3-rustgraph/tests/r11_diff_context_and_api_guard.rs)）、R12 Node/Python 标准库安全剪枝与 Rust workspace 别名/枚举变体精度（[r12_stdlib_and_workspace_precision.rs](crates/t3-rustgraph/tests/r12_stdlib_and_workspace_precision.rs)）及 3 跳义务感知 `select_minimal_tests`（夹具召回 `0% -> 100%`）。 v0.4.0 直接 Release A/B（真实自仓，固定 `5d72341` 快照，74 索引文件）测得 `type_ref` 达 `87.69%`（`62.30% -> 87.69%`）、`sql_table` 达 `89.70%`（内联 `CREATE TABLE/VIEW` DDL，`0` 假符号）、全图解析率达 `64.54%`（`52.80% -> 64.54%`）。另行在受控跨语言回归夹具（[r17_typeref_rpc_sql_precision.rs](crates/t3-rustgraph/tests/r17_typeref_rpc_sql_precision.rs)）上，2–3 段 `rpc_dispatch` 动作绑定 `7/7`（`100%`，`0` 自环、`0` 误报）。
   - R14 自定义 `Result`/`Option` 包装别名与拆分 `impl` 接收者精度夹具：[r14_result_alias_and_split_impl_precision.rs](crates/t3-rustgraph/tests/r14_result_alias_and_split_impl_precision.rs)
   - R15 跨 crate 签名与 `.rmeta`/`build.rs` 静态审计夹具：[r15_cross_crate_audit_and_signatures.rs](crates/t3-rustgraph/tests/r15_cross_crate_audit_and_signatures.rs)
@@ -28,7 +30,7 @@
   - R18 惰性健康度缓存、linked-worktree 增量提速与跨 crate 别名/生产优先调用方夹具：[r18_resident_health_and_inc_speedup.rs](crates/t3-rustgraph/tests/r18_resident_health_and_inc_speedup.rs)
   - R19 核心紧凑 Markdown 格式化器、实时 `read_evidence`、宽容 MCP 参数与零降智 `review_brief` 夹具：[r19_core_markdown_and_ergonomics.rs](crates/t3-rustgraph/tests/r19_core_markdown_and_ergonomics.rs)
   - R20 四语言 struct/interface/enum 字段索引、守卫字段追踪、Rust/JS/ESM 值引用与多行调用点、升级版 `select_tests` 与 `1/N` `cochange_peers` 衰减夹具：[r20_fields_valuerefs_select_tests.rs](crates/t3-rustgraph/tests/r20_fields_valuerefs_select_tests.rs)
-- **100% 纯安全 Rust 与严格 Git Worktree 隔离**：`rustgraph-mcp` 与 `t3-core` 均采用 `#![forbid(unsafe_code)]`；`STRICT` SQLite 存储（`schema_version = 3`、12 张辅助表 `WITHOUT ROWID` 主键聚集、`DELETE` journal 零 `-wal`/`-shm` 残留、`auto_vacuum = INCREMENTAL`）+ 零写只读 VFS（`t3_strict_ro`）与 fail-closed WAL 文件头守卫；linked worktree 叠加 base scope，墓碑严格隔离、互不串扰。 v0.4.0 多 worktree 去重（R16 `e474aba`）经 `cg_wt_shares` + 不可变 `s<N>` 共享槽将 4-worktree DB 缩小 `-51.1% ~ -53.0%`（`cg_edges` `-58.3% ~ -78.9%`、freelist `0` 页、`wt4` Resident 快照 `-37.5%`），且 `Store == Resident` 完全一致；R14（`0d7a18c`）解析自定义 `Result`/`Option` 包装别名与拆分 `impl` 接收者，R15（`1c5b159`）新增跨 crate 单行被调签名（`context_pack_v3` 与 `review_brief <= 4 KB` 中 `0% -> 100%`）及 `.rmeta` 扇出 / `build.rs` 静态审计。 直接 Release A/B 实测（400 文件多语言 4-worktree 叠加，N=20 交替，`v0.3.0` vs `v0.4.0`）：`graph.sqlite` 缩小 `-21.54%`（`10.14 -> 7.95 MiB`、`cg_symbols -43.68%`、`cg_files -44.20%`、覆盖零下降且每视角 `+133` 边），热查询噪声内持平（Mean 绝对变化 `<= 2.02%`；取舍：`wt3` 单文件增量索引 P50 `+41.6%`）。 在该去重布局基础上，**v0.5.0（R18 `029958d`，与 `v0.4.0` 直接 Release A/B）**将激活 `s1` 共享槽（`cg_wt_shares = 1,080`，每视角 417 文件）全场景下的 `wt3` 单文件增量 P50 缩短 **`-22.72% ~ -34.97%`**（`AS1 124.04 -> 80.66 ms` / `1.54×`、`AS2 -25.63%`、`AS3a -28.15%`、`AS3b -22.72%`，`freelist_count = 0`、覆盖零下降）；在 `large_1200`（1,200 文件 / 997 `module_deps`）上将同代健康度热查提速 **`268.10×`**（`bloat_signals` `1,083.7 -> 4.042 µs`）与 **`136.30×`**（`detect_cycles` `522.6 -> 3.834 µs`；Resident 热查 `0.542 / 0.125 µs`、`Store == Resident`、严格零写入；如实披露取舍：首次冷调 `430 / 385 µs`、`managed_bytes +0.29%–0.36%`、4 边小图地板 `1.90×`）；并将 `callers("review_brief", 1, 15)` 生产调用方召回率由 **`0% -> 100%`**（`tools.rs:557` 严格 Rank #1；自仓 `calls +4` / `ALL +8` 达 `64.56%`，冷索引 P50 `-3.21%` 含 1 次 `519.96 ms` P95 离群，RO Hook `60/60` 严格零写入）。
+- **100% 纯安全 Rust 与严格 Git Worktree 隔离**：`rustgraph-mcp` 与 `t3-core` 均采用 `#![forbid(unsafe_code)]`；`STRICT` SQLite 存储（`schema_version = 3`、12 张辅助表 `WITHOUT ROWID` 主键聚集、`DELETE` journal 零 `-wal`/`-shm` 残留、`auto_vacuum = INCREMENTAL`）+ 零写只读 VFS（`t3_strict_ro`）与 fail-closed WAL 文件头守卫；linked worktree 叠加 base scope，墓碑严格隔离、互不串扰。 v0.4.0 多 worktree 去重（R16 `e474aba`）经 `cg_wt_shares` + 不可变 `s<N>` 共享槽将 4-worktree DB 缩小 `-51.1% ~ -53.0%`（`cg_edges` `-58.3% ~ -78.9%`、freelist `0` 页、`wt4` Resident 快照 `-37.5%`），且 `Store == Resident` 完全一致；R14（`0d7a18c`）解析自定义 `Result`/`Option` 包装别名与拆分 `impl` 接收者，R15（`1c5b159`）新增跨 crate 单行被调签名（`context_pack_v3` 与 `review_brief`（默认 `12 KiB`） 中 `0% -> 100%`）及 `.rmeta` 扇出 / `build.rs` 静态审计。 直接 Release A/B 实测（400 文件多语言 4-worktree 叠加，N=20 交替，`v0.3.0` vs `v0.4.0`）：`graph.sqlite` 缩小 `-21.54%`（`10.14 -> 7.95 MiB`、`cg_symbols -43.68%`、`cg_files -44.20%`、覆盖零下降且每视角 `+133` 边），热查询噪声内持平（Mean 绝对变化 `<= 2.02%`；取舍：`wt3` 单文件增量索引 P50 `+41.6%`）。 在该去重布局基础上，**v0.5.0（R18 `029958d`，与 `v0.4.0` 直接 Release A/B）**将激活 `s1` 共享槽（`cg_wt_shares = 1,080`，每视角 417 文件）全场景下的 `wt3` 单文件增量 P50 缩短 **`-22.72% ~ -34.97%`**（`AS1 124.04 -> 80.66 ms` / `1.54×`、`AS2 -25.63%`、`AS3a -28.15%`、`AS3b -22.72%`，`freelist_count = 0`、覆盖零下降）；在 `large_1200`（1,200 文件 / 997 `module_deps`）上将同代健康度热查提速 **`268.10×`**（`bloat_signals` `1,083.7 -> 4.042 µs`）与 **`136.30×`**（`detect_cycles` `522.6 -> 3.834 µs`；Resident 热查 `0.542 / 0.125 µs`、`Store == Resident`、严格零写入；如实披露取舍：首次冷调 `430 / 385 µs`、`managed_bytes +0.29%–0.36%`、4 边小图地板 `1.90×`）；并将 `callers("review_brief", 1, 15)` 生产调用方召回率由 **`0% -> 100%`**（`tools.rs:557` 严格 Rank #1；自仓 `calls +4` / `ALL +8` 达 `64.56%`，冷索引 P50 `-3.21%` 含 1 次 `519.96 ms` P95 离群，RO Hook `60/60` 严格零写入）。
 
 ## 工程边界：Tree-sitter vs LSP（能解什么 / 刻意不猜什么）
 
@@ -45,7 +47,7 @@
 |---|---|
 | 15 语言毫秒级跨语言索引，零构建步骤、零项目预热 | 跨第三方 crate / 外部包的完整类型推导与复杂泛型/trait 求解 |
 | 严格 Git linked-worktree 叠加隔离与 `< 5 ms` 零写只读 Hook | 过程宏/声明宏展开与编译期代码生成 |
-| 基于导入/重导出/别名/接收者的调用与影响面图谱、有界上下文包、Diff 感知 `review_brief <= 4 KB` 与最小测试提示 | 动态派发/运行时反射目标、跨无关模块的裸尾名猜测，或替代 `cargo check` / `tsc` / `go vet` / LSP 做编译期正确性检查 |
+| 基于导入/重导出/别名/接收者的调用与影响面图谱、有界上下文包、Diff 感知 `review_brief`（默认 `12 KiB`） 与最小测试提示 | 动态派发/运行时反射目标、跨无关模块的裸尾名猜测，或替代 `cargo check` / `tsc` / `go vet` / LSP 做编译期正确性检查 |
 
 需要毫秒级跨语言/Worktree 图谱、依赖影响面与有界 Agent 上下文时用 RustGraph；需要完整编译期类型检查、宏展开与全语义重构时，始终以 `cargo check` / `tsc` / `go vet` / LSP 为准。
 
@@ -60,7 +62,7 @@ flowchart LR
     S2["2. 提取 · context_pack_v3 & read_evidence (-82.0% vs JSON)"]
     S3["3. 写码 · blast_siblings & 跨文件调用 (44例夹具 100%)"]
     S4["4. 选测构建 · select_minimal_tests (R11夹具 0% → 100%)"]
-    S5["5. 审查上线 · review_brief ≤ 4 KB & API 守卫"]
+    S5["5. 审查上线 · review_brief ≤ 12 KiB 默认 & API 守卫"]
     RG --> S1
     S1 --> S2
     S2 --> S3
@@ -84,10 +86,10 @@ RustGraph 从**工程根因**出发，全程在本地解决上下文膨胀与高
 | 项目阶段 | 核心原语 | 真实工作流与仓内受控夹具实测 |
 |---|---|---|
 | **① 扫仓理解（Explore）** | `skeleton` + `context_pack` | 553 文件仓定位核心逻辑由 **`2,051K → 6.0K` 字符**（**`-99.71%`**，相对 Agent 盲读 42 个完整源文件而非人工 `ripgrep`，单次省 `~51.1万–58.4万` tokens）；架构摸底降 **`-96.80%`**；6 语 35 题金标准 F1 达 **`0.9548`**（`--lang`，召回 **`97.94%`**，原版 **`0.8837`**）；打包/压缩产物噪音 **`100%`** 清除。 |
-| **② 精准提取（Extract）** | `context_pack_v3` + `read_evidence` | `context_pack_v3` 相对 v2 / JSON 再降 **`-78.2%` ~ `-83.1%`**；v0.6.0（R19 `345a38f`）将全部 12 个 MCP 工具切换为默认紧凑 Markdown（双仓直接 Release A/B 全 11 查询工具合计再省 **`-55.07%`**，语义留存 **`99.86%`**；`read_evidence` 较 JSON 省 `-82.0%` / `5.6×`，支持免 `fileSha` 的 `"path:start-end"` 实时速读，`read_evidence_fair` 多文件公平切片覆盖提升 **`9×`**）；单次 Diff 感知 `context_pack(include_diff=true)` 对比 3 工具组合再省 **`-63.7%`** 字节 / **`-52.4%`** P50 延迟。 |
-| **③ 写码防漏（Code）** | `blast_siblings` + 跨文件调用与重命名图谱 | 改前影响面与同构兄弟排查省 **`-98.36%`** 字符（相对盲读 15 个整文件）；真实自仓 `calls` 静态解析率为 **`55.18%`**（74 索引文件，v0.4.0 R17 `5d72341` direct Release A/B `54.94% -> 55.18%`，`4,716 / 8,547`，外部 crate/动态派发/宏刻意不猜）。在仓内公开受控夹具上：Wave 2 四语言 44 例跨文件调用召回 **`54.5% → 100.0%`**（误报 **`6 → 0`**，[r7_hook_and_resolver_wave2.rs](crates/t3-rustgraph/tests/r7_hook_and_resolver_wave2.rs)）、`git mv` 多行模块重命名全文件召回 **`0% → 100%`**（[r11_diff_context_and_api_guard.rs](crates/t3-rustgraph/tests/r11_diff_context_and_api_guard.rs)），R12 验证 Node/Python 标准库安全剪枝与 Rust 别名/变体精度（[r12_stdlib_and_workspace_precision.rs](crates/t3-rustgraph/tests/r12_stdlib_and_workspace_precision.rs)）。 R17 直接 Release A/B（真实自仓，74 索引文件）进一步将 `type_ref` 提升至 `87.69%`、`sql_table` 提升至 `89.70%`（内联 `CREATE TABLE/VIEW` DDL，`0` 假符号）、全图解析率提升至 `64.54%`。另行在受控跨语言夹具（[r17_typeref_rpc_sql_precision.rs](crates/t3-rustgraph/tests/r17_typeref_rpc_sql_precision.rs)）上，2–3 段 `rpc_dispatch` 动作绑定 `7/7`（`100%`，`0` 自环、`0` 误报）。 v0.5.0（R18 `029958d`，[r18_resident_health_and_inc_speedup.rs](crates/t3-rustgraph/tests/r18_resident_health_and_inc_speedup.rs)）进一步解析 Rust 跨 crate `{self as alias}` 与前导 `::` 重导出（`calls +4` / `ALL +8`，`64.51% -> 64.56%`），并在各深度截断前按生产优先排序 `callers()`（`callers("review_brief", 1, 15)` 生产召回 `0% -> 100%`，`tools.rs:557` Rank #1）。 v0.7.0（R20 `c5b69c0`，[r20_fields_valuerefs_select_tests.rs](crates/t3-rustgraph/tests/r20_fields_valuerefs_select_tests.rs)）新增四语言 struct/interface/enum 字段索引（`0/6 -> 6/6`、跨 crate 守卫字段 `0 -> 1`、泛化短名 `0 FP`）、Rust/JS/ESM 非调用值引用与静态 `await import('./x')`（`1/13 -> 13/13`，`0 FP`）及同函数多行 `callers` 完整保留（`1/3 -> 3/3`、紧凑 `:14,15,16`），自仓全图已解析边率由 `64.36% -> 67.89%`（`+1,700` 已解析边；如实披露取舍：冷索引 P50 `+41.42%`，DB `+13.47%`）。 |
+| **② 精准提取（Extract）** | `context_pack_v3` + `read_evidence` | `context_pack_v3` 相对 v2 / JSON 再降 **`-78.2%` ~ `-83.1%`**；v0.6.0（R19 `345a38f`）将全部 12 个 MCP 工具切换为默认紧凑 Markdown（双仓直接 Release A/B 全 11 查询工具合计再省 **`-55.07%`**，语义留存 **`99.86%`**；`read_evidence` 较 JSON 省 `-82.0%` / `5.6×`，支持免 `fileSha` 的 `"path:start-end"` 实时速读，`read_evidence_fair` 多文件公平切片覆盖提升 **`9×`**）；单次 Diff 感知 `context_pack(include_diff=true)` 对比 3 工具组合再省 **`-63.7%`** 字节 / **`-52.4%`** P50 延迟。 v0.8.0：批量 `search`（最多 8 词、单快照）、`read_evidence` 默认 `16 KiB`/`32 KiB`、逐行 `{n}\|` 编号证据。 |
+| **③ 写码防漏（Code）** | `blast_siblings` + 跨文件调用与重命名图谱 | 改前影响面与同构兄弟排查省 **`-98.36%`** 字符（相对盲读 15 个整文件）；真实自仓 `calls` 静态解析率为 **`55.18%`**（74 索引文件，v0.4.0 R17 `5d72341` direct Release A/B `54.94% -> 55.18%`，`4,716 / 8,547`，外部 crate/动态派发/宏刻意不猜）。在仓内公开受控夹具上：Wave 2 四语言 44 例跨文件调用召回 **`54.5% → 100.0%`**（误报 **`6 → 0`**，[r7_hook_and_resolver_wave2.rs](crates/t3-rustgraph/tests/r7_hook_and_resolver_wave2.rs)）、`git mv` 多行模块重命名全文件召回 **`0% → 100%`**（[r11_diff_context_and_api_guard.rs](crates/t3-rustgraph/tests/r11_diff_context_and_api_guard.rs)），R12 验证 Node/Python 标准库安全剪枝与 Rust 别名/变体精度（[r12_stdlib_and_workspace_precision.rs](crates/t3-rustgraph/tests/r12_stdlib_and_workspace_precision.rs)）。 R17 直接 Release A/B（真实自仓，74 索引文件）进一步将 `type_ref` 提升至 `87.69%`、`sql_table` 提升至 `89.70%`（内联 `CREATE TABLE/VIEW` DDL，`0` 假符号）、全图解析率提升至 `64.54%`。另行在受控跨语言夹具（[r17_typeref_rpc_sql_precision.rs](crates/t3-rustgraph/tests/r17_typeref_rpc_sql_precision.rs)）上，2–3 段 `rpc_dispatch` 动作绑定 `7/7`（`100%`，`0` 自环、`0` 误报）。 v0.5.0（R18 `029958d`，[r18_resident_health_and_inc_speedup.rs](crates/t3-rustgraph/tests/r18_resident_health_and_inc_speedup.rs)）进一步解析 Rust 跨 crate `{self as alias}` 与前导 `::` 重导出（`calls +4` / `ALL +8`，`64.51% -> 64.56%`），并在各深度截断前按生产优先排序 `callers()`（`callers("review_brief", 1, 15)` 生产召回 `0% -> 100%`，`tools.rs:557` Rank #1）。 v0.7.0（R20 `c5b69c0`，[r20_fields_valuerefs_select_tests.rs](crates/t3-rustgraph/tests/r20_fields_valuerefs_select_tests.rs)）新增四语言 struct/interface/enum 字段索引（`0/6 -> 6/6`、跨 crate 守卫字段 `0 -> 1`、泛化短名 `0 FP`）、Rust/JS/ESM 非调用值引用与静态 `await import('./x')`（`1/13 -> 13/13`，`0 FP`）及同函数多行 `callers` 完整保留（`1/3 -> 3/3`、紧凑 `:14,15,16`），自仓全图已解析边率由 `64.36% -> 67.89%`（`+1,700` 已解析边；如实披露取舍：冷索引 P50 `+41.42%`，DB `+13.47%`）。 v0.8.0：字面量经 AST 反查正文命中、生产优先排序、跨文件多样性。 |
 | **④ 精准测试与 Build 通过率（Test & Build）** | `select_minimal_tests` + R11 Diff 义务 | 融合 3 跳反向调用链 + 测试导入亲和度 + R11 Diff 真实 `impact_between` 义务（删除调用方、重命名导入方、跨语言 `routes.ts -> client.ts -> client.test.ts` 契约消费方），在 R11 受控 Diff 义务夹具上将义务覆盖与精准测试召回由 **`0% → 100%`**。 v0.7.0（R20 `c5b69c0`，[r20_fields_valuerefs_select_tests.rs](crates/t3-rustgraph/tests/r20_fields_valuerefs_select_tests.rs)）进一步扩展 `select_tests` 覆盖同文件 `#[cfg(test)]`、跨 crate 集成测试、JS/TS 与共变契约测试（Rust `1/4 -> 4/4` 且过滤非标注 helper `0` 误选；JS/TS `1/6 -> 6/6` 且 `0 FP`）。改码迭代期先跑命中单测提前拦住断链与编译/回归失败，收口再过全量构建——在 RustGraph 自身零信任 CI 上持续验证 **`539/539`** nextest + 连续 3 轮全工作区 soak `0` flake、`clippy -D warnings`、`cargo deny` 与 GitHub Actions 3 项 CI 作业（`ubuntu-latest`、`macos-latest`、`cargo-deny`）全绿。 |
-| **⑤ 审查与上线（Review & Ship）** | `review_brief` + `public_api_guard` + 只读 Hook | `review_brief` 硬封顶 **`<= 4 KB`**（省 **`-82.4%` / `5.7×`**），v0.6.0（R19 `345a38f`）新增零降智优先截断与重复 `ContractConsumerUpdate` 聚合（`×N refs`，`2 KB` 与 `4 KB` 下均 **`100%`** 保留 P0 破坏性 API 与本仓未改直接调用方），v0.7.0（R20 `c5b69c0`）新增字段签名变更风险抬升（`medium -> high` + `public_api_guard`）及 `cochange_peers` 平滑 `1/N` 衰减至 `150` 文件（50 文件真实功能提交精准召回，160 文件批量迁移 `0` 噪声）；单进程 `git cat-file --batch` 内存基线在公开回归夹具上实现 3 类高频漏网 Bug **`100%`** 召回 + `base_files` 模式 `public_api_guard` 公共 API 破坏夹具召回 **`0% → 100%`**（即使 `0` 内部调用方也能拦住）+ **`0%`** 存量噪音泄露 + 纯注释改动 **`0`** 误报（[r11_diff_context_and_api_guard.rs](crates/t3-rustgraph/tests/r11_diff_context_and_api_guard.rs)）；严格 Git linked-worktree 叠加隔离 + **`0.20–0.24 ms`** 零写只读 Hook。 |
+| **⑤ 审查与上线（Review & Ship）** | `review_brief` + `public_api_guard` + 只读 Hook | `review_brief` 默认预算 **`12 KiB`**（`--budget 4096` 为 `<= 4 KB`）（省 **`-82.4%` / `5.7×`**，按旧版 `<= 4 KB` 封顶实测；v0.8.0 默认 12 KiB），v0.6.0（R19 `345a38f`）新增零降智优先截断与重复 `ContractConsumerUpdate` 聚合（`×N refs`，`2 KB` 与 `4 KB` 下均 **`100%`** 保留 P0 破坏性 API 与本仓未改直接调用方），v0.7.0（R20 `c5b69c0`）新增字段签名变更风险抬升（`medium -> high` + `public_api_guard`）及 `cochange_peers` 平滑 `1/N` 衰减至 `150` 文件（50 文件真实功能提交精准召回，160 文件批量迁移 `0` 噪声）；单进程 `git cat-file --batch` 内存基线在公开回归夹具上实现 3 类高频漏网 Bug **`100%`** 召回 + `base_files` 模式 `public_api_guard` 公共 API 破坏夹具召回 **`0% → 100%`**（即使 `0` 内部调用方也能拦住）+ **`0%`** 存量噪音泄露 + 纯注释改动 **`0`** 误报（[r11_diff_context_and_api_guard.rs](crates/t3-rustgraph/tests/r11_diff_context_and_api_guard.rs)）；严格 Git linked-worktree 叠加隔离 + **`0.20–0.24 ms`** 零写只读 Hook。 v0.8.0：`-old/+new` Diff 片段、Top-K 调用方/守卫 ±6 行、默认预算 `12 KiB`（`--budget 4096` 为 `<= 4 KB`）。 |
 
 ## 安装与构建
 
@@ -116,9 +118,12 @@ cargo build --release -p rustgraph-mcp
 rustgraph --root /path/to/repo index
 rustgraph --root /path/to/repo status
 rustgraph --root /path/to/repo search handle_request --limit 10 --format markdown
+rustgraph --root /path/to/repo search parse_config handle_request --context 5 --format markdown
 ```
 
 数据目录解析顺序：`--data-dir` 参数、`RUSTGRAPH_DATA_DIR` 环境变量、`$XDG_CACHE_HOME/rustgraph`、`$HOME/.cache/rustgraph`。以 `rustgraph mcp --root /path/to/repo` 启动 MCP Server（加 `--readonly` 时只读查询、不触发同步）。
+
+批量搜索与有界上下文（v0.8.0）：一次 `search` 传多个词即可共享一个快照——`rustgraph --root /path/to/repo search parse_config handle_request --context 5 --format markdown`——省略 `--context` 时低扇出命中自动带 ±5 行窗口（`--context 0` 关闭）。用 `RUSTGRAPH_RESIDENT_BUDGET_MB=128 rustgraph --root /path/to/repo mcp --readonly` 调节托管常驻池（默认 `64 MiB`，钳制 `16..=512 MiB`；是托管字节，不是进程 RSS 硬限）。
 
 ## 10 秒在你自己的仓库里亲自实测
 
@@ -132,7 +137,7 @@ rustgraph --root /path/to/your-repo review-brief --base HEAD --format markdown
 
 - **`index`**：直接测得你当前仓库的真实冷索引墙钟耗时。
 - **`status`**：打印精确的 `fileCount`、`symbolCount`、`edgeCount`、语言分布与 `dbPath`（直接对 `dbPath` 运行 `ls -lh` 即可核验 `graph.sqlite` 真实磁盘体积）。
-- **`review-brief --base HEAD`**：基于你当前工作区改动生成实时 `<= 4 KB` 审查简报（对比分支改动可将 `--base HEAD` 换为 `--base main`）。
+- **`review-brief --base HEAD`**：基于你当前工作区改动生成实时 `12 KiB` 默认（`--budget 4096` 为 `<= 4 KB`） 审查简报（对比分支改动可将 `--base HEAD` 换为 `--base main`）。
 
 ## MCP 客户端配置
 
@@ -248,14 +253,14 @@ muse mcp add rustgraph --project -- rustgraph mcp --root /path/to/repo
 |---|---|---|---|
 | `rustgraph_status` | — | `sync`, `format` | 索引统计 |
 | `rustgraph_skeleton` | — | `max_modules`, `max_hubs`, `format` | 模块与枢纽摘要 |
-| `rustgraph_search` | `query` | `lang`, `kind`, `limit`, `format` | 按名查找符号 |
+| `rustgraph_search` | `query` 或 `queries`（最多 8） | `lang`、`kind`、`limit`、`context_lines`（`0..10`）、`with_body`、`format` | 按名/字面量查找；最多 8 词在单快照批量查询，低扇出命中自动 ±5 行窗口 |
 | `rustgraph_callers` | `symbol` | `depth`, `limit`, `format` | 追踪入边调用者 |
 | `rustgraph_callees` | `symbol` | `depth`, `limit`, `format` | 追踪出边被调者 |
 | `rustgraph_impact` | `symbol` | `depth`, `format` | 受影响符号与文件 |
 | `rustgraph_blast_siblings` | `targets` | `depth`, `max_siblings`, `max_tests`, `format` | 影响面、同构兄弟与测试 |
-| `rustgraph_context_pack` | — | `query`, `symbols`, `files`, `changes`, `base_ref`, `include_diff`, `lang`, `budget_bytes`, `max_anchors`, `max_evidence`, `max_tests`, `format` | 有界证据包（支持 Diff 感知模式） |
-| `rustgraph_read_evidence` | `refs` | `prev_stamps`, `max_total_bytes`, `max_bytes_per_snippet`, `format` | 读取证据片段 |
-| `rustgraph_review_brief` | — | `changes`, `base_ref`, `budget_bytes`, `max_depth`, `max_tests`, `format` | Diff 或范围审查简报 |
+| `rustgraph_context_pack` | — | `query`、`symbols`、`files`、`changes`、`base_ref`、`include_diff`、`inline_snippets`、`lang`、`budget_bytes`、`max_anchors`、`max_evidence`、`max_tests`、`format` | 有界证据包（Diff 感知；默认内联至多 4 段正文 + 1 个调用方，`inline_snippets:false` 关闭） |
+| `rustgraph_read_evidence` | `refs` | `prev_stamps`、`max_total_bytes`（默认 `32768`）、`max_bytes_per_snippet`（默认 `16384`）、`format` | 读取证据片段；一次调用批量传入多个 ref |
+| `rustgraph_review_brief` | — | `changes`、`base_ref`、`budget_bytes`（默认 `12288`；`4096` 为 `<= 4 KB`）、`inline_snippets`、`max_depth`、`max_tests`、`format` | Diff 或范围审查简报，含 `-old/+new` 片段与 Top-K 调用方/守卫 ±6 行 |
 | `rustgraph_cochange_peers` | `paths` | `limit`, `format` | 经常共同变更的文件 |
 | `rustgraph_select_tests` | `changed_files` / `changes` / `base_ref` / `include_diff=true`（四选一至少提供其一） | `max_tests`, `format`（可叠加其余 Diff/文件入参） | 最小测试计划（Diff 入参含义务覆盖） |
 
@@ -264,20 +269,21 @@ muse mcp add rustgraph --project -- rustgraph mcp --root /path/to/repo
 ## CLI 参考
 
 ```text
-rustgraph [--root DIR] [--data-dir DIR] COMMAND
+rustgraph [--readonly] [--root DIR] [--data-dir DIR] COMMAND
   mcp [--readonly]
   index | status [--format json|markdown] | hook [--prompt TEXT]
   skeleton [--max-modules N] [--max-hubs N] [--format markdown|json]
-  search QUERY [--lang LANG] [--kind KIND] [--limit N] [--format markdown|json]
+  search QUERY... [--context N] [--with-body] [--lang LANG] [--kind KIND] [--limit N] [--format markdown|json]
   callers SYMBOL | callees SYMBOL [--depth N] [--limit N] [--format markdown|json]
   impact SYMBOL [--depth N] [--format markdown|json]
   blast-siblings --target T... [--depth N] [--max-siblings N] [--max-tests N] [--format markdown|json]
   cochange-peers --path P... [--limit N] [--format markdown|json]
-  context-pack [--diff] [--base REF] [--changes-json JSON] [--query Q] [--symbol S]... [--file F]... [--budget N] [--format markdown|json]
-  review-brief [--base REF] [--changes-json JSON] [--budget N] [--format markdown|json]
+  context-pack [--snippets | --no-snippets] [--diff] [--base REF] [--changes-json JSON] [--query Q] [--symbol S]... [--file F]... [--budget N] [--format markdown|json]
+  review-brief [--snippets | --no-snippets] [--base REF] [--changes-json JSON] [--budget N] [--format markdown|json]
   select-tests [--diff] [--base REF] [--changes-json JSON] [--file F]... [--max-tests N] [--format markdown|json]
   read-evidence <REF>... [--ref REF]... [--max-bytes N] [--max-per-snippet N] [--format markdown|json]
-    REF: path:42 or path:L10-L40
+    REF: path:42 or path:L10-L40. Please batch multiple refs in one call.
+    Up to four context bodies and a caller are on by default. Disable with --no-snippets or enable with --snippets (alias --with-evidence).
   --version, -V | --help, -h
 ```
 
@@ -287,6 +293,9 @@ rustgraph [--root DIR] [--data-dir DIR] COMMAND
 rustgraph --root /path/to/repo hook --prompt "fix login timeout"
 rustgraph skeleton --max-modules 12 --format markdown
 rustgraph search parse_config --lang rust --limit 10 --format markdown
+rustgraph search parse_config handle_request --context 5 --format markdown
+rustgraph search parse_config --format markdown
+rustgraph search parse_config --context 0 --format markdown
 rustgraph callers handle_request --depth 2 --format markdown
 rustgraph callees handle_request --depth 2 --format markdown
 rustgraph impact handle_request --depth 2 --format markdown
@@ -298,7 +307,8 @@ rustgraph review-brief --base main --format markdown
 rustgraph select-tests --diff --max-tests 10 --format markdown
 rustgraph select-tests --base main --max-tests 10 --format markdown
 rustgraph read-evidence src/lib.rs:10-40 --format markdown
-rustgraph --root /path/to/repo mcp --readonly
+rustgraph read-evidence src/lib.rs:10-40 src/main.rs:1-20 --format markdown
+RUSTGRAPH_RESIDENT_BUDGET_MB=128 rustgraph --root /path/to/repo mcp --readonly
 ```
 
 ## 实测提升效果与资源占用
@@ -336,6 +346,7 @@ Apple Silicon（macOS）独立隔离目录实测：同一份 **598 文件真实�
 | **磁盘索引（`graph.sqlite`，约 30 文件仓）** | **`1.5–3.5 MiB`**（`1.47–3.47 MiB`） | 实测 29–33 文件仓（423–892 符号 / 3.5k–6.5k 边） |
 | **磁盘索引（`graph.sqlite`，436–598 文件仓）** | **`31–50 MiB`**（约 `63 KB/文件`、`2.95 KB/符号`） | 598 文件同仓 **`35.4 MB`** vs `colbym` `124.5 MB`（**`3.5×`**）、`codebase-memory-mcp` `208.5 MB`（**`5.9×`**）、`CodeGraphContext` `256.9 MB`（**`7.3×`**）；常态 `DELETE` journal **零 `-wal`/`-shm` 残留** |
 | **常驻 CSR 内存（`managed_bytes`）** | **`11.0–12.6 MiB`**（550–598 文件仓） | 纯安全扁平字符串 Arena（`Intern`）+ `u32` 索引（R9 `-5.0%`）+ R13 `PackedIndex` 扁平倒排表（受管常驻内存再降 **`-11.55% ~ -15.08%`**、`build_resident_snapshot` P50 缩短 **`-25.3% ~ -41.8%`**），仅占默认 `64 MiB` 预算的 `17%–20%` |
+| **二进制 CSR 快照缓存（v0.8.0）** | 侧文件 `graph.csr.bin`，P50 `2,532,883 B`（79 文件仓）至 `19,898,464 B`（645 文件仓） | 一次性加速器：代际绑定头 + SHA-256 尾、纯安全检查解码，SQLite 为权威源且不一致时回退；删除侧文件安全无损 |
 | **多仓库硬 LRU 内存护栏** | **旧 `90 MB`（实际 90000000 字节）下 `77.9 MiB` 历史结果 · 现默认池 `64 MiB` LRU 淘汰** | 历史结果（未在 `64 MiB` 下重测）：3 个 1,000 文件仓（共 3,000 文件 / 180,000 符号，合计 `77.9 MiB`）在旧 `90 MB`（90000000 字节）池下测得进程内常驻 CSR `search` P95 `1.46 µs`；现默认 `64 MiB` 池（`RUSTGRAPH_RESIDENT_BUDGET_MB` `16..=512 MiB`）下，超出预算的快照按 LRU 淘汰 |
 | **整进程峰值 OS RSS** | 冷索引 **`74–114 MiB`**（598 文件仓 `112.3 MB`）· 持久 MCP **`~143–149 MiB`** | 较 `colbym`（`2,099 MB`）省 **`14×–19×`**、较 `CodeGraphContext`（`3,061 MB`）省 **`21×–27×`** |
 
@@ -362,7 +373,7 @@ Apple Silicon（macOS）独立隔离目录实测：同一份 **598 文件真实�
 
 **协议与格式级压缩（相对 JSON / 多工具链式基线）：**
 
-- `review_brief`：硬封顶 **`<= 4 KB`**，提示 Token 降低 **`-82.4%`（`5.7×`）**；单次 Git diff 调用同时将热态 `review_brief` 提速 `-54.2%`（`2.19×`）；v0.6.0 新增零降智优先截断与重复 `ContractConsumerUpdate` 聚合（`poly400` 聚合为 `×13 refs`，`2 KB` 下亦 `100%` 保留 P0 破坏性 API 与未改直接调用方）。
+- `review_brief`：默认预算 **`12 KiB`**（`--budget 4096` 为 `<= 4 KB`），提示 Token 在旧版 `<= 4 KB` 封顶下降低 **`-82.4%`（`5.7×`）**（v0.8.0 默认预算已提高到 12 KiB）；单次 Git diff 调用同时将热态 `review_brief` 提速 `-54.2%`（`2.19×`）；v0.6.0 新增零降智优先截断与重复 `ContractConsumerUpdate` 聚合（`poly400` 聚合为 `×13 refs`，`2 KB` 下亦 `100%` 保留 P0 破坏性 API 与未改直接调用方）。
 - `context_pack_v3`：信号排序 + 零分配 `ByteCounter` 紧预算裁剪，相对未压缩 v2 / JSON 再降提示 Token **`-78.2%` ~ `-83.1%`**，同时 P50 延迟下降 `-20.9%`。
 - 单次 Diff 感知 `context_pack(include_diff=true)`：相对 3 工具链式组合字节再省 **`-63.7%`**、P50 延迟再降 **`-52.4%`**。
 - **全部 12 个 MCP & CLI 工具**支持紧凑 `format: "markdown"`（自 v0.6.0 起 MCP 默认返回 Markdown，需 JSON 传 `"format": "json"`）：双仓直接 Release A/B 全 11 查询工具合计降 **`-55.07%`**（语义留存 `99.86%`；自仓 `-56.2%` / `poly400` `-48.7%`；`rustgraph_read_evidence` `-82.0%` / `5.6×`）。
@@ -379,6 +390,24 @@ Apple Silicon（macOS）独立隔离目录实测：同一份 **598 文件真实�
 - **透明的能力边界（结构检索 vs 语义概念检索）**：纯 FTS5 在精确/结构类符号检索上已达 `100%` 文件级 Hit@5，纯概念/跨语种语义提问则天然超出词法检索范围。RustGraph 默认坚持纯词法/结构检索，零内嵌模型权重或外部推理依赖。
 
 每版实测对比表与 Schema 说明见 [CHANGELOG.md](CHANGELOG.md)，发版门禁与版本契约见 [docs/RELEASE_POLICY.md](docs/RELEASE_POLICY.md)。
+
+### 5. v0.8.0 对比 v0.7.0 实测提升（同机多轮 A/B）
+
+在相同仓集上用 Release 二进制 A/B（已发版 v0.7.0 对 v0.8.0 候选 R29 `fc2df358`，实测时尚未发版；冷建库小 Rust 仓每版 N=15、两大仓各 N=5，热查询每版 N=15；每轮新库使用空数据目录、保留系统缓存、CLI 串行交替）。短会话 MCP 数字只是单对补充探针，不作唯一发版证据。
+
+| 场景 | v0.7.0 | v0.8.0 | 说明 |
+|---|---:|---:|---|
+| 冷 `index`，79 文件 Rust 仓 | P50 `602.38 ms` | P50 `338.24 ms`（耗时 -43.8%） | 每版 15 轮；P95 `2373.2 -> 1104.1 ms` |
+| 冷 `index`，455 文件多语言仓 | P50 `3036.1 ms` | P50 `1783.0 ms`（耗时 -41.3%） | 每版 5 轮；P95 `3329.6 -> 2466.7 ms` |
+| 冷 `index`，645 文件 Rust+TS 链接工作树 | P50 `4881.5 ms` | P50 `5042.8 ms`（耗时 +3.3%） | P95 耗时 -14.8%；已披露，不作严格归因 |
+| 四词 `search`，大仓（15 轮） | P50 `1690.7 ms`；均值 `1671.90 ms` | P50 `307.77 ms`；均值 `306.48 ms`（5.49×） | 一次批量对四次启动；P95 `1953.7 -> 370.56 ms` |
+| 首次 MCP `status`，大仓 | `315.97 ms` | `20.91 ms`（15.1×） | 单对短会话补充探针 |
+| 短会话结束 RSS | `111.6 MiB` | `49.2 MiB`（-55.9%） | 退出瞬时值，非峰值 RSS |
+| Prompt `hook`，大仓 | P50 `44.62 ms` | P50 `58.03 ms` | Prompt 延迟回退已披露；裸 Hook P50 `4.58 -> 4.43 ms` 但 P95 `4.93 -> 5.20 ms`，`<5 ms` 占比 `96.7% -> 93.3%` |
+| 宽搜 / 无片段上下文 P95，大仓 | `436.16 / 427.44 ms` | `536.18 / 431.31 ms` | P95 尾部回退已披露（P50 仍大幅改善） |
+| 磁盘 SQLite+CSR P50，大 Rust+TS 仓 | `78,688,256 B`（仅 SQLite） | `108,732,512 B`（+38.2%） | 图计数不变；CSR P50 `19,898,464 B` |
+
+说明：最近秩 P95 在 N=5–15 时等于最大值；默认上下文与证据读取耗时对比的是内容/体积不同的实际响应（v0.8.0 默认带编号代码证据）。三仓图计数两版完全一致；SQLite+CSR 合计 P50 增长至 `12,383,763 B`（小仓）与 `72,859,989 B`（多语言大仓）——完整表格见 [CHANGELOG.md](CHANGELOG.md)。探针中 探针传入 `RUSTGRAPH_RESIDENT_BUDGET_MB=1` 经钳制后实际有效 `16 MiB`，仍出现淘汰抖动（热查询 P50 >220 ms），请保持默认 `64 MiB` 或调高。
 
 ## 工作区与存储
 
