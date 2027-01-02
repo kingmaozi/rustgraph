@@ -1093,8 +1093,9 @@ impl Session {
         if self.database.is_some() && self.database != current {
             self.reader = None;
             self.database = None;
-            self.pool = ResidentGraphPool::default();
+            self.pool = ResidentGraphPool::new(self.pool.stats().max_bytes);
         }
+        let mut published_snapshot = None;
         if !self.readonly
             && (self.reader.is_none()
                 || a.sync
@@ -1105,8 +1106,14 @@ impl Session {
         {
             self.reader = None;
             self.workspace = None;
+            let data = &self.data;
+            let pool = &self.pool;
             self.workspace = WorkspaceStamp::capture_around(root, self.stamp_limit, || {
-                let (_, report) = RustGraph::open_or_sync(&self.data, id)?;
+                let (writer, report, snap) = RustGraph::open_or_sync_with_pool(data, id, pool)?;
+                drop(writer);
+                if !report.skipped_lock_busy {
+                    published_snapshot = snap;
+                }
                 Ok(!report.skipped_lock_busy)
             })?;
         }
@@ -1117,6 +1124,9 @@ impl Session {
             .reader
             .as_ref()
             .ok_or("index unavailable, run rustgraph index")?;
+        if let Some(snap) = published_snapshot {
+            let _ = self.pool.insert_verified(reader, snap)?;
+        }
         let snapshot = self.pool.load_or_refresh(reader)?;
         let view = snapshot
             .as_deref()
@@ -1606,6 +1616,120 @@ mod r19 {
                 "{err}"
             );
         }
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod p4_zero_reread_unit {
+    use super::*;
+    use std::fs;
+    use t3_rustgraph::resident::CacheOutcome;
+
+    struct TempDir(PathBuf);
+    impl Drop for TempDir {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.0);
+        }
+    }
+
+    fn verify_csr_bin_digest(path: &Path) -> Result<Vec<u8>> {
+        let bytes = fs::read(path)?;
+        assert!(bytes.starts_with(b"RGCSR\x02\0\0"));
+        assert!(bytes.len() > 64);
+        let (body, digest) = bytes.split_at(bytes.len() - 64);
+        assert_eq!(t3_core::sha256_hex(body).as_bytes(), digest);
+        Ok(bytes)
+    }
+
+    #[test]
+    fn edit_then_search_hits_warm_without_rereading_csr_bin() -> Result<()> {
+        let dir = TempDir(std::env::temp_dir().join(format!(
+            "rg-p4-session-handoff-{}",
+            std::process::id()
+        )));
+        let _ = fs::remove_dir_all(&dir.0);
+        let root = dir.0.join("repo");
+        let data = dir.0.join("data");
+        fs::create_dir_all(&root)?;
+        for i in 0..6 {
+            fs::write(
+                root.join(format!("mod_{i}.rs")),
+                format!("pub fn untouched_{i}() -> usize {{ {i} }}\n"),
+            )?;
+        }
+        fs::write(
+            root.join("active.rs"),
+            "pub fn before_edit() -> usize { untouched_0() }\n",
+        )?;
+
+        let mut session = Session::new(root.clone(), data.clone(), false);
+        let first_out = session.call(
+            "search",
+            validate("search", json!({"query": "before_edit", "format": "json"}))?,
+        )?;
+        let first_hits: Vec<graph::SymbolHit> = serde_json::from_str(&first_out)?;
+        assert!(first_hits.iter().any(|h| h.name == "before_edit"));
+        assert_eq!(session.pool.stats().misses, 0);
+        assert_eq!(session.pool.stats().hits, 1);
+        assert!(session.pool.stats().used_bytes > 0);
+
+        let id = VerifiedProjectIdentity::bind(&root)?;
+        let csr_path = graph::rustgraph_dir_for(&data, &id).join("graph.csr.bin");
+        let v1_bytes = verify_csr_bin_digest(&csr_path)?;
+
+        // Sparse edit (1 file modified, 6 unchanged): must atomically publish graph.csr.bin
+        // AND hand off the in-memory GraphSnapshot directly into session.pool with 0 misses.
+        fs::write(
+            root.join("active.rs"),
+            "pub fn after_edit_symbol() -> usize { untouched_1() }\n",
+        )?;
+        let second_out = session.call(
+            "search",
+            validate(
+                "search",
+                json!({"query": "after_edit_symbol", "format": "json"}),
+            )?,
+        )?;
+        let second_hits: Vec<graph::SymbolHit> = serde_json::from_str(&second_out)?;
+        assert!(second_hits.iter().any(|h| h.name == "after_edit_symbol"));
+        assert_eq!(session.pool.stats().misses, 0);
+        assert_eq!(session.pool.stats().hits, 2);
+
+        let v2_bytes = verify_csr_bin_digest(&csr_path)?;
+        assert_ne!(v1_bytes, v2_bytes);
+
+        // Hard proof of zero disk reread: remove graph.csr.bin and verify pool is Warm.
+        fs::remove_file(&csr_path)?;
+        assert!(!csr_path.exists());
+        let reader = session.reader.as_ref().ok_or("missing session reader")?;
+        let (snap, outcome) = session.pool.load_or_refresh_detailed(reader)?;
+        assert_eq!(outcome, CacheOutcome::Warm);
+        let snap = snap.ok_or("expected warm snapshot")?;
+        assert_eq!(
+            snap.search("after_edit_symbol", None, None, 5),
+            reader.search("after_edit_symbol", None, None, 5)?
+        );
+        assert!(!csr_path.exists());
+
+        // Tiny pool budget preserves max_bytes and still publishes disk cache.
+        session.pool = ResidentGraphPool::new(1024);
+        fs::write(
+            root.join("active.rs"),
+            "pub fn tiny_budget_symbol() -> usize { untouched_2() }\n",
+        )?;
+        let third_out = session.call(
+            "search",
+            validate(
+                "search",
+                json!({"query": "tiny_budget_symbol", "format": "json"}),
+            )?,
+        )?;
+        let third_hits: Vec<graph::SymbolHit> = serde_json::from_str(&third_out)?;
+        assert!(third_hits.iter().any(|h| h.name == "tiny_budget_symbol"));
+        assert_eq!(session.pool.stats().used_bytes, 0);
+        assert_eq!(session.pool.stats().max_bytes, 1024);
+        verify_csr_bin_digest(&csr_path)?;
         Ok(())
     }
 }

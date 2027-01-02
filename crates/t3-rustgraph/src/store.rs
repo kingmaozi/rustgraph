@@ -561,6 +561,35 @@ impl RustGraph {
         hub_dir: &Path,
         identity: &VerifiedProjectIdentity,
     ) -> T3Result<(Self, SyncReport)> {
+        let (graph, report, _) = Self::open_or_sync_inner(hub_dir, identity, None)?;
+        Ok((graph, report))
+    }
+
+    /// Synchronizes like [`Self::open_or_sync`] while publishing `graph.csr.bin`
+    /// on disk and retaining the built [`crate::resident::GraphSnapshot`] under
+    /// `pool`'s [`crate::resident::MemoryBudget`] so resident callers avoid
+    /// immediately rereading `graph.csr.bin`.
+    pub fn open_or_sync_with_pool(
+        hub_dir: &Path,
+        identity: &VerifiedProjectIdentity,
+        pool: &crate::resident::ResidentGraphPool,
+    ) -> T3Result<(
+        Self,
+        SyncReport,
+        Option<std::sync::Arc<crate::resident::GraphSnapshot>>,
+    )> {
+        Self::open_or_sync_inner(hub_dir, identity, Some(pool))
+    }
+
+    fn open_or_sync_inner(
+        hub_dir: &Path,
+        identity: &VerifiedProjectIdentity,
+        pool: Option<&crate::resident::ResidentGraphPool>,
+    ) -> T3Result<(
+        Self,
+        SyncReport,
+        Option<std::sync::Arc<crate::resident::GraphSnapshot>>,
+    )> {
         let start = Instant::now();
         identity.verify_unchanged()?;
         let dir = rustgraph_dir_for(hub_dir, identity);
@@ -583,6 +612,7 @@ impl RustGraph {
                                 .unwrap_or(u64::MAX),
                             ..SyncReport::default()
                         },
+                        None,
                     ));
                 }
                 return Err(err);
@@ -642,7 +672,8 @@ impl RustGraph {
         // A sparse refresh leaves the committed database immediately usable.
         // Transfer the lock to the packer. It publishes before the writer is
         // dropped (including CLI exit) or used to build a resident snapshot.
-        let incremental = changed
+        let incremental = pool.is_none()
+            && changed
             && !wt.is_linked_worktree
             && report.unchanged_files > report.indexed_files
             && previous.is_some();
@@ -653,7 +684,7 @@ impl RustGraph {
                 sync_directory(&dir);
             }
         };
-        if incremental {
+        let published = if incremental {
             let lock = std::sync::Arc::new(lock);
             let pack_lock = lock.clone();
             let hub = hub_dir.to_owned();
@@ -676,6 +707,18 @@ impl RustGraph {
             }
             metadata();
             drop(lock);
+            None
+        } else if let Some(pool) = pool {
+            std::thread::scope(|scope| {
+                if changed {
+                    scope.spawn(metadata);
+                }
+                if changed || wt.is_linked_worktree || previous.is_none() {
+                    pool.publish_for(&graph, &dir_guard)
+                } else {
+                    Ok(None)
+                }
+            })?
         } else {
             std::thread::scope(|scope| {
                 if changed {
@@ -685,12 +728,13 @@ impl RustGraph {
                     crate::resident::publish(&graph, &dir_guard);
                 }
             });
-        }
+            None
+        };
         let mut report = report;
         report.is_worktree_overlay = wt.is_linked_worktree;
         report.elapsed_ms = u64::try_from(start.elapsed().as_millis()).unwrap_or(u64::MAX);
 
-        Ok((graph, report))
+        Ok((graph, report, published))
     }
 
     /// Returns whether this handle was opened strictly read-only.

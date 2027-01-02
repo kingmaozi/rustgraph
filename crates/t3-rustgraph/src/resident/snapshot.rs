@@ -110,7 +110,7 @@ pub struct GraphSnapshot {
     bloat_default_cache: OnceLock<BloatReport>,
     bloat_custom_cache: Mutex<HashMap<BloatThresholds, BloatReport>>,
     pub(super) stamp: ResidentStamp,
-    _permit: MemoryPermit,
+    pub(super) _permit: MemoryPermit,
 }
 
 fn summaries(csr: &Csr, deps: &[(String, String, u32)]) -> Box<[ModuleSummary]> {
@@ -190,24 +190,40 @@ pub(crate) fn build(
     reserve: impl Fn(usize) -> Option<MemoryPermit>,
 ) -> T3Result<Option<Arc<GraphSnapshot>>> {
     g.publication.finish();
-    build_inner(g, budget, reserve, None)
+    build_inner(g, budget, reserve, None, true).map(|(snapshot, _)| snapshot)
 }
 
 pub(crate) fn publish(g: &RustGraph, dir: &t3_core::SafePathGuard) {
     let budget = MemoryBudget::default();
-    let _ = build_inner(g, &budget, |n| budget.try_acquire(n), Some(dir));
+    let _ = build_inner(g, &budget, |n| budget.try_acquire(n), Some(dir), false);
 }
+
+pub(crate) fn publish_and_retain(
+    g: &RustGraph,
+    dir: &t3_core::SafePathGuard,
+    budget: &MemoryBudget,
+    reserve: impl Fn(usize) -> Option<MemoryPermit>,
+) -> T3Result<Option<Arc<GraphSnapshot>>> {
+    g.publication.finish();
+    let (snapshot, disk_published) = build_inner(g, budget, reserve, Some(dir), true)?;
+    if snapshot.is_none() && !disk_published {
+        publish(g, dir);
+    }
+    Ok(snapshot)
+}
+
 fn build_inner(
     g: &RustGraph,
     budget: &MemoryBudget,
     reserve: impl Fn(usize) -> Option<MemoryPermit>,
     writer: Option<&t3_core::SafePathGuard>,
-) -> T3Result<Option<Arc<GraphSnapshot>>> {
+    retain: bool,
+) -> T3Result<(Option<Arc<GraphSnapshot>>, bool)> {
     let _read = g.read_snapshot()?;
     let max = budget.max_bytes().min(u32::MAX as usize);
     let base = size_of::<GraphSnapshot>() + 2 * size_of::<usize>();
     if base > max {
-        return Ok(None);
+        return Ok((None, false));
     }
     let stamp = ResidentStamp::load(g)?;
     let wt = stamp.active_worktree_id.as_str();
@@ -243,10 +259,10 @@ fn build_inner(
         + symbol_count as usize * 68
         + edge_hint * 36;
     if minimum > max {
-        return Ok(None);
+        return Ok((None, false));
     }
     let Some(mut permit) = reserve(minimum) else {
-        return Ok(None);
+        return Ok((None, false));
     };
     let mut grow = |n: usize| {
         n <= max - base && (n + base <= permit.bytes || permit.resize(n + base, &reserve))
@@ -271,7 +287,7 @@ fn build_inner(
             &mut grow,
         )?
         else {
-            return Ok(None);
+            return Ok((None, false));
         };
 
         if let (Some(dir), Some(key)) = (writer, header) {
@@ -279,8 +295,8 @@ fn build_inner(
         }
         value
     };
-    if writer.is_some() {
-        return Ok(None);
+    if !retain {
+        return Ok((None, true));
     }
     let csr::Loaded {
         csr,
@@ -292,7 +308,7 @@ fn build_inner(
     } = loaded;
     let csr_bytes = csr.bytes();
     if !grow(csr_bytes) {
-        return Ok(None);
+        return Ok((None, true));
     }
     let has_fts = stamp.tables & 512 != 0;
 
@@ -378,26 +394,29 @@ fn build_inner(
             .map(|(h, n)| h.len() + size_of_val(&**n))
             .sum::<usize>();
     if bytes > max || !permit.resize(bytes, &reserve) {
-        return Ok(None);
+        return Ok((None, true));
     };
-    Ok(Some(Arc::new(GraphSnapshot {
-        project_root: g.project_root.clone(),
-        csr,
-        modules,
-        hub_symbols,
-        hub_positions,
-        module_deps,
-        has_module_deps,
-        has_fts,
-        status,
-        file_sizes,
-        dup_groups,
-        cycles_cache: OnceLock::new(),
-        bloat_default_cache: OnceLock::new(),
-        bloat_custom_cache: Mutex::default(),
-        stamp,
-        _permit: permit,
-    })))
+    Ok((
+        Some(Arc::new(GraphSnapshot {
+            project_root: g.project_root.clone(),
+            csr,
+            modules,
+            hub_symbols,
+            hub_positions,
+            module_deps,
+            has_module_deps,
+            has_fts,
+            status,
+            file_sizes,
+            dup_groups,
+            cycles_cache: OnceLock::new(),
+            bloat_default_cache: OnceLock::new(),
+            bloat_custom_cache: Mutex::default(),
+            stamp,
+            _permit: permit,
+        })),
+        true,
+    ))
 }
 
 fn owner(s: &str) -> Option<&str> {

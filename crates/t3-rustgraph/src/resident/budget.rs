@@ -1,4 +1,4 @@
-use super::snapshot::{GraphSnapshot, ResidentStamp, build};
+use super::snapshot::{GraphSnapshot, ResidentStamp, build, publish_and_retain};
 use crate::RustGraph;
 use std::{
     collections::HashMap,
@@ -74,6 +74,9 @@ impl MemoryBudget {
             used: self.used.clone(),
             bytes,
         })
+    }
+    pub(super) fn owns(&self, permit: &MemoryPermit) -> bool {
+        Arc::ptr_eq(&self.used, &permit.used)
     }
 }
 pub struct MemoryPermit {
@@ -302,6 +305,50 @@ impl ResidentGraphPool {
         });
         self.record(matches!(result, Ok((_, CacheOutcome::Warm))));
         result
+    }
+    pub(crate) fn publish_for(
+        &self,
+        graph: &RustGraph,
+        dir: &t3_core::SafePathGuard,
+    ) -> T3Result<Option<Arc<GraphSnapshot>>> {
+        let key = graph.resident_key();
+        publish_and_retain(graph, dir, &self.budget, |bytes| self.reserve(&key, bytes))
+    }
+    pub fn insert_verified(
+        &self,
+        graph: &RustGraph,
+        snapshot: Arc<GraphSnapshot>,
+    ) -> T3Result<bool> {
+        if !self.budget.owns(&snapshot._permit) || graph.project_root != snapshot.project_root {
+            return Ok(false);
+        }
+        let key = graph.resident_key();
+        self.with_slot(&key, || {
+            let current = ResidentStamp::load(graph)?;
+            if current != snapshot.stamp {
+                return Ok(false);
+            }
+            let mut entries = self.entries.write().unwrap_or_else(|e| e.into_inner());
+            if let Some(existing) = entries.get(&key) {
+                if snapshot.stamp.precedes(&existing.snapshot.stamp) {
+                    return Ok(false);
+                }
+                if existing.snapshot.stamp == snapshot.stamp {
+                    existing.touch.store(self.tick(), Ordering::Relaxed);
+                    return Ok(true);
+                }
+            }
+            let replaced = entries.insert(
+                key.clone(),
+                PoolEntry {
+                    snapshot,
+                    touch: AtomicU64::new(self.tick()),
+                },
+            );
+            drop(entries);
+            drop(replaced);
+            Ok(true)
+        })
     }
     pub fn invalidate(&self, key: &ResidentProjectKey) {
         self.with_slot(key, || {
