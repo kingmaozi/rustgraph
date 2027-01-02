@@ -1,0 +1,25 @@
+# RustGraph architecture rules - machine-checkable mirror of .t3/principles.md
+# Module names are the real buckets produced by module_bucket_for_path:
+# crates/t3-core, crates/t3-rustgraph, crates/rustgraph-mcp.
+# Field names follow the serde camelCase contract of ArchRuleSet.
+
+advisoryMode = false
+maxCycles = 0
+checkNewCyclesOnly = false
+checkBuildRsRerun = true
+excludePathPrefixes = []
+
+[[forbiddenDeps]]
+fromModule = "crates/t3-core"
+toModule = "crates/t3-rustgraph"
+reason = "Core primitive crate is the bottom layer and must never depend on the graph engine crate above it."
+
+[[forbiddenDeps]]
+fromModule = "crates/t3-core"
+toModule = "crates/rustgraph-mcp"
+reason = "Core primitive crate must never depend on the MCP and CLI adapter layer."
+
+[[forbiddenDeps]]
+fromModule = "crates/t3-rustgraph"
+toModule = "crates/rustgraph-mcp"
+reason = "Graph engine library must never depend on the MCP and CLI binary layer above it."

@@ -554,6 +554,11 @@ def _is_public_doc(rel: str) -> bool:
     return low.startswith("docs/") and low.endswith(".md")
 
 
+def _is_public_charter_or_skill(rel: str) -> bool:
+    low = rel.lower()
+    return low in (".t3", ".agents") or low.startswith(".t3/") or low.startswith(".agents/")
+
+
 _tracked_rels = _ls_files([])
 # Narrow exception to the ban above: only the repo-root file with the exact
 # lower-case name, a regular non-symlink worktree file, and a single stage-0
@@ -608,19 +613,81 @@ if _forbidden_hits:
     sys.exit(1)
 
 public_doc_rels = [r for r in _tracked_rels if _is_public_doc(r)]
+charter_or_skill_rels = [r for r in _tracked_rels if _is_public_charter_or_skill(r)]
 if allow_dirty:
     for _rel in _ls_files(["--others", "--exclude-standard"]):
         if _is_public_doc(_rel) and _rel not in public_doc_rels:
             public_doc_rels.append(_rel)
+        if _is_public_charter_or_skill(_rel) and _rel not in charter_or_skill_rels:
+            charter_or_skill_rels.append(_rel)
+    # Ignore-filtered untracked files under the charter directories are
+    # invisible to the listing above, so walk those trees explicitly
+    # (without following links) and collect every file found there.
+    for _entry in sorted(root.iterdir(), key=lambda e: e.name.lower()):
+        if _entry.name.lower() not in (".t3", ".agents"):
+            continue
+        if _entry.is_symlink():
+            print(f"[release-check] G2 FAIL: top-level charter directory is a symlink (fail-closed): {_entry.name}", file=sys.stderr)
+            sys.exit(1)
+        if not _entry.is_dir():
+            continue
+        for _dirpath, _dirnames, _filenames in os.walk(_entry, followlinks=False):
+            for _d in _dirnames:
+                _dp = Path(_dirpath) / _d
+                if _dp.is_symlink():
+                    print(f"[release-check] G2 FAIL: charter directory is a symlink (fail-closed): {_dp.relative_to(root).as_posix()}", file=sys.stderr)
+                    sys.exit(1)
+            for _f in _filenames:
+                _fp = Path(_dirpath) / _f
+                _rel_walk = _fp.relative_to(root).as_posix()
+                if _fp.is_symlink():
+                    print(f"[release-check] G2 FAIL: charter file is a symlink (fail-closed): {_rel_walk}", file=sys.stderr)
+                    sys.exit(1)
+                if _is_public_charter_or_skill(_rel_walk) and _rel_walk not in charter_or_skill_rels:
+                    charter_or_skill_rels.append(_rel_walk)
 for _rel in public_doc_rels:
     if not (root / _rel).is_file():
         print(f"[release-check] G2 FAIL: public document missing on disk: {_rel}", file=sys.stderr)
+        sys.exit(1)
+
+# A symlinked top-level charter directory would let every read below
+# escape the repository root, so reject it before any charter path is
+# touched, regardless of what the index or the working tree claims.
+for _entry in root.iterdir():
+    if _entry.name.lower() in (".t3", ".agents") and _entry.is_symlink():
+        print(f"[release-check] G2 FAIL: top-level charter directory is a symlink (fail-closed): {_entry.name}", file=sys.stderr)
+        sys.exit(1)
+
+# Fail-closed validation for public charter/skill text files: every
+# tracked (or, with --allow-dirty, untracked) .t3/ and .agents/ path must
+# exist on disk as a regular non-symlink text file. Every path segment
+# is checked, the resolved path must stay inside the repository root,
+# and missing, symlink, escaping, or binary (NUL-containing) content
+# fails immediately; nothing is skipped.
+_root_resolved = root.resolve()
+for _rel in charter_or_skill_rels:
+    _cur = root
+    for _part in Path(_rel).parts:
+        _cur = _cur / _part
+        if _cur.is_symlink():
+            print(f"[release-check] G2 FAIL: public charter/skill path is a symlink (fail-closed): {_rel}", file=sys.stderr)
+            sys.exit(1)
+    _p = root / _rel
+    if not _p.is_file():
+        print(f"[release-check] G2 FAIL: public charter/skill file missing on disk: {_rel}", file=sys.stderr)
+        sys.exit(1)
+    if not _p.resolve().is_relative_to(_root_resolved):
+        print(f"[release-check] G2 FAIL: public charter/skill file escapes repository root (fail-closed): {_rel}", file=sys.stderr)
+        sys.exit(1)
+    if b"\x00" in _p.read_bytes():
+        print(f"[release-check] G2 FAIL: public charter/skill file is binary (fail-closed): {_rel}", file=sys.stderr)
         sys.exit(1)
 
 # 1. Full text of doc files
 doc_files = [root / "CHANGELOG.md", root / "docs" / "RELEASE_POLICY.md"]
 doc_files.extend(sorted(root.glob("README*.md")))
 doc_files.extend(root / _rel for _rel in public_doc_rels)
+doc_files.extend(root / _rel for _rel in charter_or_skill_rels)
 seen_docs = set()
 for p in doc_files:
     if p.is_file() and p not in seen_docs:
@@ -644,7 +711,10 @@ else:
 diff_out = subprocess.run(diff_cmd, check=True, capture_output=True, text=True).stdout
 scan_diff_added(diff_label, diff_out)
 
-# 3. If --allow-dirty, scan working-tree diff + all untracked non-binary text files
+# 3. If --allow-dirty, scan working-tree diff + staged diff + staged index
+# blobs + all untracked non-binary text files. Working-tree and staged
+# content are both checked, so neither plane can mask the other.
+_index_internal_hits = []
 if allow_dirty:
     wt_diff = subprocess.run(
         ["git", "-c", "core.quotepath=false", "diff", "--no-color", "-U0", "HEAD"],
@@ -654,6 +724,49 @@ if allow_dirty:
     ).stdout
     if wt_diff:
         scan_diff_added("working-tree-diff", wt_diff)
+
+    staged_diff = subprocess.run(
+        ["git", "-c", "core.quotepath=false", "diff", "--cached", "--no-color", "-U0", "HEAD"],
+        check=True,
+        capture_output=True,
+        text=True,
+    ).stdout
+    if staged_diff:
+        scan_diff_added("staged-diff", staged_diff)
+
+    _index_raw = subprocess.run(
+        ["git", "ls-files", "-s", "-z"],
+        check=True,
+        capture_output=True,
+        cwd=str(root),
+    ).stdout
+    for _idx_entry in _index_raw.split(b"\x00"):
+        if not _idx_entry:
+            continue
+        _idx_meta, _idx_path_b = _idx_entry.split(b"\t", 1)
+        _idx_mode_b, _idx_sha_b, _idx_stage_b = _idx_meta.split(b" ")
+        _idx_rel = os.fsdecode(_idx_path_b)
+        _idx_is_charter = _is_public_charter_or_skill(_idx_rel)
+        if not (_idx_is_charter or _is_public_doc(_idx_rel)):
+            continue
+        if _idx_is_charter and _idx_mode_b not in (b"100644", b"100755"):
+            print(f"[release-check] G2 FAIL: staged charter/skill index entry has non-regular mode {_idx_mode_b.decode('ascii', 'replace')} (fail-closed): {_idx_rel}", file=sys.stderr)
+            sys.exit(1)
+        _idx_blob = subprocess.run(
+            ["git", "cat-file", "blob", _idx_sha_b.decode("ascii")],
+            check=True,
+            capture_output=True,
+            cwd=str(root),
+        ).stdout
+        if _idx_is_charter and b"\x00" in _idx_blob:
+            print(f"[release-check] G2 FAIL: staged charter/skill index blob is binary (fail-closed): {_idx_rel}", file=sys.stderr)
+            sys.exit(1)
+        _idx_text = _idx_blob.decode("utf-8", errors="replace")
+        scan_lines(f"index:{_idx_rel}", list(enumerate(_idx_text.splitlines(), 1)), check_emails=True)
+        for _lineno, _line in enumerate(_idx_text.splitlines(), 1):
+            for _rule_name, _rx in _internal_rules:
+                if _rx.search(_line):
+                    _index_internal_hits.append((f"index:{_idx_rel}", _lineno, _rule_name))
 
     untracked = subprocess.run(
         ["git", "ls-files", "-z", "--others", "--exclude-standard"],
@@ -674,8 +787,8 @@ if allow_dirty:
             text = raw_bytes.decode("utf-8", errors="replace")
             scan_lines(f"untracked:{rel}", list(enumerate(text.splitlines(), 1)), check_emails=True)
 
-_internal_hits = []
-for _rel in public_doc_rels:
+_internal_hits = list(_index_internal_hits)
+for _rel in list(public_doc_rels) + [r for r in charter_or_skill_rels if r not in public_doc_rels]:
     _text = (root / _rel).read_text(encoding="utf-8", errors="replace")
     for _lineno, _line in enumerate(_text.splitlines(), 1):
         for _rule_name, _rx in _internal_rules:

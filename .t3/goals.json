@@ -1,0 +1,309 @@
+{
+  "schemaVersion": 1,
+  "project": "rustgraph",
+  "phase": "v0.10.0-stage0",
+  "baselineVersion": "v0.9.0",
+  "fixtures": [
+    "small_rust",
+    "large_linked_wt",
+    "large_polyglot"
+  ],
+  "readonlyBaseline": {
+    "abiVersion": "0.1.0",
+    "schemaVersion": 3,
+    "mcpToolCount": 12,
+    "nativeContractPass": 13,
+    "readonlyZeroWriteRate": 1.0,
+    "storeResidentParityDiff": 0,
+    "publicG2Hits": 0,
+    "hookBareRustMainP95Ms": 1.095,
+    "evidenceChain8kbRate": 1.0,
+    "hybridReviewPrecision": 0.889,
+    "mixed18TotalTokenSavingPct": 53.7
+  },
+  "dimensions": [
+    {
+      "id": "abi_version",
+      "tier": "hard_redline",
+      "direction": "higher",
+      "debtEligible": false,
+      "baseline": "0.1.0",
+      "target": "0.1.0",
+      "unit": "version",
+      "scope": "all_fixtures",
+      "note": "Exact lock: t3-rustgraph = 0.1.0, no drift allowed."
+    },
+    {
+      "id": "schema_version",
+      "tier": "hard_redline",
+      "direction": "higher",
+      "debtEligible": false,
+      "baseline": 3,
+      "target": 3,
+      "unit": "version",
+      "scope": "all_fixtures",
+      "note": "Exact lock: schema_version = 3 frozen."
+    },
+    {
+      "id": "native_contract_pass",
+      "tier": "hard_redline",
+      "direction": "higher",
+      "debtEligible": false,
+      "baseline": 13,
+      "target": 13,
+      "unit": "tests",
+      "scope": "small_rust",
+      "note": "13/13 native contract tests pass."
+    },
+    {
+      "id": "zero_unsafe",
+      "tier": "hard_redline",
+      "direction": "higher",
+      "debtEligible": false,
+      "baseline": 1,
+      "target": 1,
+      "unit": "lock",
+      "scope": "all_fixtures",
+      "note": "Locked at 1: 0 unsafe blocks in the workspace."
+    },
+    {
+      "id": "readonly_zero_write_rate",
+      "tier": "hard_redline",
+      "direction": "higher",
+      "debtEligible": false,
+      "baseline": 1.0,
+      "target": 1.0,
+      "unit": "ratio",
+      "scope": "all_fixtures",
+      "note": "1275/1275 read-only queries leave the database byte-identical."
+    },
+    {
+      "id": "store_resident_parity_diff",
+      "tier": "hard_redline",
+      "direction": "lower",
+      "debtEligible": false,
+      "baseline": 0,
+      "target": 0,
+      "unit": "diffs",
+      "scope": "all_fixtures",
+      "note": "Store and Resident views must stay semantically identical."
+    },
+    {
+      "id": "public_g2_hits",
+      "tier": "hard_redline",
+      "direction": "lower",
+      "debtEligible": false,
+      "baseline": 0,
+      "target": 0,
+      "unit": "hits",
+      "scope": "all_fixtures",
+      "note": "Zero privacy or internal-reference hits in public text files."
+    },
+    {
+      "id": "hook_bare_rust_main_p95_ms",
+      "tier": "hard_redline",
+      "direction": "lower",
+      "debtEligible": false,
+      "baseline": 1.095,
+      "target": 1.5,
+      "unit": "ms",
+      "scope": "small_rust",
+      "note": "Native embedded main stays under the 5 ms hard contract."
+    },
+    {
+      "id": "evidence_chain_8kb_rate",
+      "tier": "intelligence_core",
+      "direction": "higher",
+      "debtEligible": false,
+      "baseline": 1.0,
+      "target": 1.0,
+      "unit": "ratio",
+      "scope": "all_fixtures",
+      "note": "40/40 evidence chains complete inside the 8 KB budget."
+    },
+    {
+      "id": "hybrid_review_precision",
+      "tier": "intelligence_core",
+      "direction": "higher",
+      "debtEligible": false,
+      "baseline": 0.889,
+      "target": 0.889,
+      "unit": "ratio",
+      "scope": "large_polyglot",
+      "note": "Precision at or above 0.889 on the mixed review set."
+    },
+    {
+      "id": "mixed18_total_token_saving_pct",
+      "tier": "intelligence_core",
+      "direction": "higher",
+      "debtEligible": false,
+      "baseline": 53.7,
+      "target": 53.7,
+      "unit": "percent",
+      "scope": "large_polyglot",
+      "note": "Total token saving at or above 53.7% on the mixed 18-query set."
+    },
+    {
+      "id": "hook_bare_cli_p50_ms",
+      "tier": "efficiency",
+      "direction": "lower",
+      "debtEligible": true,
+      "maxDebtPct": 3,
+      "baseline": 5.29,
+      "target": 5.5,
+      "unit": "ms",
+      "scope": "small_rust",
+      "note": "Wall clock includes the 4.27 ms OS process launch floor plus 1.02 ms Rust main; never subtract the OS constant to fake a sub-5 ms result."
+    },
+    {
+      "id": "hook_bare_cli_p95_ms",
+      "tier": "efficiency",
+      "direction": "lower",
+      "debtEligible": true,
+      "maxDebtPct": 3,
+      "baseline": 5.57,
+      "target": 7.5,
+      "unit": "ms",
+      "scope": "small_rust",
+      "note": "P95 at or below 7.5 ms including process launch."
+    },
+    {
+      "id": "hook_bare_minus_version_p95_ms",
+      "tier": "efficiency",
+      "direction": "lower",
+      "debtEligible": true,
+      "maxDebtPct": 3,
+      "baseline": 1.3,
+      "target": 2.0,
+      "unit": "ms",
+      "scope": "small_rust",
+      "note": "At or below 2.0 ms; guards against binary bloat."
+    },
+    {
+      "id": "hook_mixed_p50_ms",
+      "tier": "efficiency",
+      "direction": "lower",
+      "debtEligible": true,
+      "maxDebtPct": 3,
+      "baseline": 58.18,
+      "target": 12.0,
+      "unit": "ms",
+      "scope": "large_polyglot",
+      "note": "Mixed hook P50 below 12.0 ms."
+    },
+    {
+      "id": "hook_mixed_p95_ms",
+      "tier": "efficiency",
+      "direction": "lower",
+      "debtEligible": true,
+      "maxDebtPct": 3,
+      "baseline": 60.51,
+      "target": 15.0,
+      "unit": "ms",
+      "scope": "large_polyglot",
+      "note": "Mixed hook P95 at or below 15.0 ms."
+    },
+    {
+      "id": "incr_1file_large_a_p50_ms",
+      "tier": "efficiency",
+      "direction": "lower",
+      "debtEligible": true,
+      "maxDebtPct": 3,
+      "baseline": 405.9,
+      "target": 220.0,
+      "unit": "ms",
+      "scope": "large_linked_wt",
+      "note": "Single-file incremental indexing on the large linked worktree fixture."
+    },
+    {
+      "id": "incr_1file_large_b_p50_ms",
+      "tier": "efficiency",
+      "direction": "lower",
+      "debtEligible": true,
+      "maxDebtPct": 3,
+      "baseline": 361.8,
+      "target": 180.0,
+      "unit": "ms",
+      "scope": "large_polyglot",
+      "note": "Single-file incremental indexing on the large polyglot fixture."
+    },
+    {
+      "id": "mcp_cold_first_query_p50_ms",
+      "tier": "efficiency",
+      "direction": "lower",
+      "debtEligible": true,
+      "maxDebtPct": 3,
+      "baseline": 25.74,
+      "target": 35.0,
+      "unit": "ms",
+      "scope": "all_fixtures",
+      "note": "Baseline range 23.3 to 30.8 ms; target at or below 35.0 ms, write-path cost is never shifted onto the first read."
+    },
+    {
+      "id": "mcp_edit_search_p50_ms",
+      "tier": "efficiency",
+      "direction": "lower",
+      "debtEligible": true,
+      "maxDebtPct": 3,
+      "baseline": 478.1,
+      "target": 250.0,
+      "unit": "ms",
+      "scope": "all_fixtures",
+      "note": "Search right after an edit must track the incremental update."
+    },
+    {
+      "id": "cold_index_large_a_p50_ms",
+      "tier": "efficiency",
+      "direction": "lower",
+      "debtEligible": true,
+      "maxDebtPct": 3,
+      "baseline": 3538.75,
+      "target": 3539.0,
+      "unit": "ms",
+      "scope": "large_linked_wt",
+      "note": "Cold full index at or below 3539 ms on the large linked worktree fixture; no regression."
+    },
+    {
+      "id": "rss_mib",
+      "tier": "efficiency",
+      "direction": "lower",
+      "debtEligible": true,
+      "maxDebtPct": 3,
+      "baseline": 48.0,
+      "target": 64.0,
+      "unit": "MiB",
+      "scope": "all_fixtures",
+      "note": "Resident set size at or below 64.0 MiB."
+    }
+  ],
+  "milestones": [
+    {
+      "id": "v010-stage0-charter-files",
+      "phase": 0,
+      "title": "Stage 0 charter files are present, valid, and free of public-cleanliness hits",
+      "verify": "Charter check reports ok and complete with valid dimensions; the cleanliness scan reports 0 hits over all text files under .t3/ and .agents/.",
+      "passes": false
+    },
+    {
+      "id": "v010-stage0-arch-rules-executable",
+      "phase": 0,
+      "title": "Architecture rules deserialize into the real rule set and report zero violations on this tree",
+      "verify": "Deserialize .t3/arch-rules.toml into the graph engine rule set, run the architecture check on a fresh index, and confirm passed with an empty violation list; a reversed forbidden edge must be detected.",
+      "passes": false
+    },
+    {
+      "id": "v010-baseline-reproduction",
+      "phase": 1,
+      "title": "Reproduce the v0.9.0 baseline over the three public fixtures before optimisation",
+      "verify": "For each fixture report n, P50, P95 nearest-rank, min and max together with the exact command; no filtered samples.",
+      "passes": false
+    },
+    {
+      "id": "v010-efficiency-targets",
+      "phase": 2,
+      "title": "Meet efficiency targets without deducting OS launch constants, filtering samples, or relaxing gates",
+      "verify": "Compare fresh raw samples against .t3/goals.json targets dimension by dimension; any regression on a hard redline or intelligence dimension fails the round.",
+      "passes": false
+    }
+  ]
+}
