@@ -213,8 +213,7 @@ fn full_disk_publish_and_zero_reread_handoff_including_sparse_incremental() -> R
     let csr_path = rustgraph_dir_for(&fx.hub, &id).join("graph.csr.bin");
 
     let pool = ResidentGraphPool::default();
-    let (writer_v1, report_v1, snap_v1) =
-        RustGraph::open_or_sync_with_pool(&fx.hub, &id, &pool)?;
+    let (writer_v1, report_v1, snap_v1) = RustGraph::open_or_sync_with_pool(&fx.hub, &id, &pool)?;
     drop(writer_v1);
     assert!(!report_v1.skipped_lock_busy);
     let csr_v1 = verify_csr_bin(&csr_path)?;
@@ -232,8 +231,7 @@ fn full_disk_publish_and_zero_reread_handoff_including_sparse_incremental() -> R
         "src/entry.rs",
         "use crate::m1::leaf_1;\npub fn invoke_v2() -> i32 {\n    leaf_1(2)\n}\n",
     )?;
-    let (writer_v2, report_v2, snap_v2) =
-        RustGraph::open_or_sync_with_pool(&fx.hub, &id, &pool)?;
+    let (writer_v2, report_v2, snap_v2) = RustGraph::open_or_sync_with_pool(&fx.hub, &id, &pool)?;
     drop(writer_v2);
     assert_eq!(report_v2.indexed_files, 1);
     assert!(report_v2.unchanged_files > report_v2.indexed_files);
@@ -374,8 +372,7 @@ fn small_budget_falls_back_cleanly_while_still_publishing_csr_bin_to_disk() -> R
             &format!("pub fn small_budget_probe_{idx}() -> usize {{ {cap} }}\n"),
         )?;
         let small_pool = ResidentGraphPool::new(cap);
-        let (writer, report, snap) =
-            RustGraph::open_or_sync_with_pool(&fx.hub, &id, &small_pool)?;
+        let (writer, report, snap) = RustGraph::open_or_sync_with_pool(&fx.hub, &id, &small_pool)?;
         drop(writer);
         assert!(!report.skipped_lock_busy);
         assert!(snap.is_none(), "expected None snapshot for budget {cap}");

@@ -561,8 +561,7 @@ impl Hubs {
             } else {
                 1.
             };
-            self.candidates
-                .push((score * weight, count, node, row_idx));
+            self.candidates.push((score * weight, count, node, row_idx));
         }
     }
     fn finish(
@@ -695,9 +694,11 @@ pub(super) fn load(
     let sym_scope =
         VisibleScope::with_shares(wt, !wt.is_empty() && !rebindings.shared_sources.is_empty());
     let wt_count: i64 = c
-        .query_row("SELECT COUNT(DISTINCT worktree_id) FROM cg_files", [], |r| {
-            r.get(0)
-        })
+        .query_row(
+            "SELECT COUNT(DISTINCT worktree_id) FROM cg_files",
+            [],
+            |r| r.get(0),
+        )
         .map_err(sqlite_err)?;
     let file_bytes =
         files.len() * size_of::<FileRecord>() + map_bytes(&file_shas) + hidden.len() * 4;
@@ -1031,7 +1032,8 @@ pub(super) fn load(
                 _ => Vec::new(),
             };
             if !lines.is_empty() {
-                extra_value_bytes = extra_value_bytes.saturating_add(lines.len() * size_of::<u32>());
+                extra_value_bytes =
+                    extra_value_bytes.saturating_add(lines.len() * size_of::<u32>());
                 extra.insert(edge_id, lines.into_boxed_slice());
                 if !grow(symbol_bytes + pool.mem_bytes() + extra_value_bytes + map_bytes(&extra)) {
                     return Ok(None);

@@ -242,15 +242,18 @@ fn ref_load_base_to_overlay(conn: &Connection, wt: &str) -> Result<HashMap<Strin
     )?;
     let mut shared_sources = Vec::<String>::new();
     if has_shares {
-        let mut q = conn.prepare("SELECT DISTINCT source_wt FROM cg_wt_shares WHERE worktree_id=?1")?;
+        let mut q =
+            conn.prepare("SELECT DISTINCT source_wt FROM cg_wt_shares WHERE worktree_id=?1")?;
         shared_sources = q
             .query_map([wt], |r| r.get::<_, String>(0))?
             .collect::<rusqlite::Result<Vec<_>>>()?;
     }
-    let owned = "SELECT s.id,s.rel_path,s.qualified_name,s.kind,0,s.signature,s.line_start,s.worktree_id
+    let owned =
+        "SELECT s.id,s.rel_path,s.qualified_name,s.kind,0,s.signature,s.line_start,s.worktree_id
         FROM cg_files f JOIN cg_symbols s ON s.worktree_id=f.worktree_id AND s.rel_path=f.rel_path
         WHERE f.worktree_id=?1 AND f.deleted=0 ORDER BY s.line_start,s.id";
-    let base = "SELECT b.id,b.rel_path,b.qualified_name,b.kind,1,b.signature,b.line_start,b.worktree_id
+    let base =
+        "SELECT b.id,b.rel_path,b.qualified_name,b.kind,1,b.signature,b.line_start,b.worktree_id
         FROM cg_files f JOIN cg_symbols b ON b.worktree_id='' AND b.rel_path=f.rel_path
         WHERE f.worktree_id=?1 ORDER BY b.line_start,b.id";
     let shared = "WITH files AS (
@@ -275,7 +278,8 @@ fn ref_load_base_to_overlay(conn: &Connection, wt: &str) -> Result<HashMap<Strin
         &[shared]
     };
     type Entry = (String, String, i64);
-    let mut groups = HashMap::<(String, String, String), (Vec<Entry>, BTreeMap<String, Vec<Entry>>)>::new();
+    let mut groups =
+        HashMap::<(String, String, String), (Vec<Entry>, BTreeMap<String, Vec<Entry>>)>::new();
     for &sql in queries {
         let mut q = conn.prepare(sql)?;
         let mut rows = q.query([wt])?;
@@ -355,9 +359,7 @@ fn ref_assert_pagerank_zero_diff(db_path: &Path, wt: &str) -> Result {
             index.insert(base.as_str(), i);
         }
     }
-    let nodes = ids
-        .iter()
-        .fold(FNV_OFFSET, |h, id| feed(h, id.as_bytes()));
+    let nodes = ids.iter().fold(FNV_OFFSET, |h, id| feed(h, id.as_bytes()));
     let (mut xor, mut sum, mut count) = (0u64, 0u64, 0u64);
     let mut fan_in = vec![0u32; ids.len()];
     let mut raw_edges = Vec::new();
@@ -398,11 +400,10 @@ fn ref_assert_pagerank_zero_diff(db_path: &Path, wt: &str) -> Result {
     } else {
         format!("pagerank_graph_hash:{wt}")
     };
-    let stored_fp: String = conn.query_row(
-        "SELECT value FROM cg_meta WHERE key=?1",
-        [&meta_key],
-        |r| r.get(0),
-    )?;
+    let stored_fp: String =
+        conn.query_row("SELECT value FROM cg_meta WHERE key=?1", [&meta_key], |r| {
+            r.get(0)
+        })?;
     assert_eq!(stored_fp, ref_fp, "fingerprint mismatch for wt={wt}");
 
     let n = ids.len();
@@ -544,10 +545,7 @@ fn parity_main_and_linked_overlay_tombstone_edge_only_and_multi_site() -> Result
         "pub fn edge_only_caller() { multi_target(); }\n",
     )?;
     f.write("src/tomb.rs", "pub fn doomed_fn() { multi_target(); }\n")?;
-    f.write(
-        "src/reexport.rs",
-        "pub use crate::core::alpha_core;\n",
-    )?;
+    f.write("src/reexport.rs", "pub use crate::core::alpha_core;\n")?;
     f.write(
         "tests/core_test.rs",
         "use crate::core::alpha_core;\n#[test] fn checks_core() { alpha_core(); }\n",
@@ -567,11 +565,7 @@ fn parity_main_and_linked_overlay_tombstone_edge_only_and_multi_site() -> Result
          pub fn supercalifragilistic_vis() {}\n\
          pub fn added_in_wt() { supercalifragilistic_vis(); }\n",
     )?;
-    write_rel(
-        &wt_dir,
-        "src/hidden_source.rs",
-        "pub fn replaced_fn() {}\n",
-    )?;
+    write_rel(&wt_dir, "src/hidden_source.rs", "pub fn replaced_fn() {}\n")?;
     fs::remove_file(wt_dir.join("src/tomb.rs"))?;
 
     let wt_g = f.sync_wt(&wt_id)?;
@@ -597,7 +591,11 @@ fn parity_main_and_linked_overlay_tombstone_edge_only_and_multi_site() -> Result
             .prepare("SELECT id FROM cg_edges WHERE id NOT IN (SELECT edge_id FROM cg_edge_sites) LIMIT 2")?
             .query_map([], |r| r.get(0))?
             .collect::<rusqlite::Result<_>>()?;
-        assert_eq!(unused_eids.len(), 2, "need 2 unused edges for edge_sites test");
+        assert_eq!(
+            unused_eids.len(),
+            2,
+            "need 2 unused edges for edge_sites test"
+        );
         let e_empty = unused_eids.pop().ok_or("e_empty")?;
         let e_bad = unused_eids.pop().ok_or("e_bad")?;
         conn.execute(
@@ -637,10 +635,7 @@ fn parity_main_and_linked_overlay_tombstone_edge_only_and_multi_site() -> Result
     // Remove the deliberately malformed JSON row so Store's strict site_lines() can also be compared 1:1.
     {
         let conn = Connection::open(wt_g.db_path())?;
-        conn.execute(
-            "DELETE FROM cg_edge_sites WHERE lines = '{not-json'",
-            [],
-        )?;
+        conn.execute("DELETE FROM cg_edge_sites WHERE lines = '{not-json'", [])?;
     }
     let wt_ro = f.ro(&wt_id)?;
     let csr_wt = snapshot(&wt_ro)?;
@@ -764,7 +759,9 @@ fn parity_wt_shares_multi_source_hub_positions_and_wt_count_branches() -> Result
         // Force a tie across row 384 in cg_pagerank for base and active to test Hubs::finish ordering.
         for wt_key in ["", slot3.as_str()] {
             let mut ids: Vec<String> = conn
-                .prepare("SELECT symbol_id FROM cg_pagerank WHERE worktree_id=?1 ORDER BY symbol_id")?
+                .prepare(
+                    "SELECT symbol_id FROM cg_pagerank WHERE worktree_id=?1 ORDER BY symbol_id",
+                )?
                 .query_map([wt_key], |r| r.get(0))?
                 .collect::<rusqlite::Result<_>>()?;
             ids.sort();
@@ -792,8 +789,14 @@ fn parity_wt_shares_multi_source_hub_positions_and_wt_count_branches() -> Result
     let g3_ro = f.ro(&wt3_id)?;
     let base_csr = snapshot(&base_ro)?;
     let g3_csr = snapshot(&g3_ro)?;
-    assert_eq!(base_csr.project_skeleton(16, 24), base_ro.project_skeleton(16, 24)?);
-    assert_eq!(g3_csr.project_skeleton(16, 24), g3_ro.project_skeleton(16, 24)?);
+    assert_eq!(
+        base_csr.project_skeleton(16, 24),
+        base_ro.project_skeleton(16, 24)?
+    );
+    assert_eq!(
+        g3_csr.project_skeleton(16, 24),
+        g3_ro.project_skeleton(16, 24)?
+    );
     compare_all_queries(
         &g3_ro,
         &[
@@ -815,12 +818,23 @@ fn parity_wt_shares_multi_source_hub_positions_and_wt_count_branches() -> Result
             "DELETE FROM cg_meta WHERE key=?1",
             [format!("pagerank_graph_hash:{slot3}")],
         )?;
-        conn.execute("UPDATE cg_meta SET value='0' WHERE key=?1", [format!("pagerank_version:{slot3}")])?;
+        conn.execute(
+            "UPDATE cg_meta SET value='0' WHERE key=?1",
+            [format!("pagerank_version:{slot3}")],
+        )?;
     }
     let g3_recomputed = f.sync_wt(&wt3_id)?;
-    let wt_count: i64 = Connection::open_with_flags(g3_recomputed.db_path(), OpenFlags::SQLITE_OPEN_READ_ONLY)?
-        .query_row("SELECT COUNT(DISTINCT worktree_id) FROM cg_files", [], |r| r.get(0))?;
-    assert!(wt_count > 3, "expected wt_count > 3 for fallback test, got {wt_count}");
+    let wt_count: i64 =
+        Connection::open_with_flags(g3_recomputed.db_path(), OpenFlags::SQLITE_OPEN_READ_ONLY)?
+            .query_row(
+                "SELECT COUNT(DISTINCT worktree_id) FROM cg_files",
+                [],
+                |r| r.get(0),
+            )?;
+    assert!(
+        wt_count > 3,
+        "expected wt_count > 3 for fallback test, got {wt_count}"
+    );
     ref_assert_pagerank_zero_diff(g3_recomputed.db_path(), &slot3)?;
 
     // Also test wt_count == 3 WITH active cg_wt_shares (single-pass NOT INDEXED branch).
@@ -831,7 +845,11 @@ fn parity_wt_shares_multi_source_hub_positions_and_wt_count_branches() -> Result
     let _ = f3.sync_base()?;
     let (s1_dir, s1_id) = f3.add_worktree("s1")?;
     let (act_dir, act_id) = f3.add_worktree("act")?;
-    write_rel(&s1_dir, "src/a.rs", "pub fn a() { b(); b(); }\npub fn b() {}\n")?;
+    write_rel(
+        &s1_dir,
+        "src/a.rs",
+        "pub fn a() { b(); b(); }\npub fn b() {}\n",
+    )?;
     let gs1 = f3.sync_wt(&s1_id)?;
     let sl1 = storage_scope(&gs1)?;
     write_rel(&act_dir, "src/c.rs", "pub fn c() { b(); }\n")?;
@@ -853,8 +871,12 @@ fn parity_wt_shares_multi_source_hub_positions_and_wt_count_branches() -> Result
         )?;
     }
     let ga2 = f3.sync_wt(&act_id)?;
-    let wt_count3: i64 = Connection::open_with_flags(ga2.db_path(), OpenFlags::SQLITE_OPEN_READ_ONLY)?
-        .query_row("SELECT COUNT(DISTINCT worktree_id) FROM cg_files", [], |r| r.get(0))?;
+    let wt_count3: i64 =
+        Connection::open_with_flags(ga2.db_path(), OpenFlags::SQLITE_OPEN_READ_ONLY)?.query_row(
+            "SELECT COUNT(DISTINCT worktree_id) FROM cg_files",
+            [],
+            |r| r.get(0),
+        )?;
     assert_eq!(wt_count3, 3, "expected exactly 3 worktrees");
     ref_assert_pagerank_zero_diff(ga2.db_path(), &sla)?;
     let ga2_ro = f3.ro(&act_id)?;

@@ -147,7 +147,11 @@ fn dump_edges(db: &Path, filter_prefix: Option<&str>) -> R<Vec<EdgeRow>> {
 }
 
 fn assert_eq_edges(label: &str, expected: &[EdgeRow], actual: &[EdgeRow]) {
-    assert_eq!(expected.len(), actual.len(), "[{label}] edge count mismatch");
+    assert_eq!(
+        expected.len(),
+        actual.len(),
+        "[{label}] edge count mismatch"
+    );
     for (i, (e, a)) in expected.iter().zip(actual.iter()).enumerate() {
         assert_eq!(e, a, "[{label}] edge mismatch at {i}");
     }
@@ -305,7 +309,11 @@ fn populate_all_16_languages(f: &Fixture, root: &Path) -> R {
 
     // PowerShell
     f.write(root, "ps/Mod.psm1", "function Invoke-Demo { }\n")?;
-    f.write(root, "ps/App.ps1", "Import-Module ./Mod.psm1\nInvoke-Demo\n")?;
+    f.write(
+        root,
+        "ps/App.ps1",
+        "Import-Module ./Mod.psm1\nInvoke-Demo\n",
+    )?;
 
     // Zig
     f.write(
@@ -447,7 +455,10 @@ fn lazy_local_matches_eager_on_linked_worktree_overlay_and_tombstone() -> R {
         let lazy_rows = dump_edges(&db_lazy, Some("dummy/*"))?;
         let eager_rows = dump_edges(&db_eager, Some("dummy/*"))?;
         assert_eq_edges(&format!("wt:{rel}"), &eager_rows, &lazy_rows);
-        eprintln!("[wt:{rel}] PASS edges={} sync_lazy={lazy_ms:.2}ms", lazy_rows.len());
+        eprintln!(
+            "[wt:{rel}] PASS edges={} sync_lazy={lazy_ms:.2}ms",
+            lazy_rows.len()
+        );
     }
     Ok(())
 }

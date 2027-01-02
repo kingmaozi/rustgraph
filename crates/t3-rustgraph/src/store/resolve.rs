@@ -469,9 +469,7 @@ impl Index {
                 scope.symbol_visible("cg_symbols", 1)
             ))
             .map_err(sqlite_err)?;
-        let rows = stmt
-            .query_map([wt], symbol_from_row)
-            .map_err(sqlite_err)?;
+        let rows = stmt.query_map([wt], symbol_from_row).map_err(sqlite_err)?;
         for row in rows {
             let s = row.map_err(sqlite_err)?;
             index.add_symbol(s);
@@ -634,9 +632,7 @@ impl Index {
                      WHERE cg_edges.edge_kind<>'imports'",
                 )
                 .map_err(sqlite_err)?;
-            let mut rows = stmt
-                .query(params![wt, &dirty_json])
-                .map_err(sqlite_err)?;
+            let mut rows = stmt.query(params![wt, &dirty_json]).map_err(sqlite_err)?;
             while let Some(r) = rows.next().map_err(sqlite_err)? {
                 let src_rel_path = text_field(r, 1)?.to_owned();
                 let edge_kind = text_field(r, 2)?.to_owned();
@@ -677,7 +673,9 @@ impl Index {
             push_seed_parts(&mut seed_names, &row.name);
             push_seed_parts(&mut seed_names, &row.local);
             let fam = lang_family(&row.src);
-            if fam == LangFamily::JsTs && (row.name == "default" || (row.name == "*" && !row.local.is_empty())) {
+            if fam == LangFamily::JsTs
+                && (row.name == "default" || (row.name == "*" && !row.local.is_empty()))
+            {
                 seed_names.insert("default".to_owned());
             } else if fam == LangFamily::Jvm {
                 push_seed_parts(&mut seed_names, &row.scope);
@@ -763,9 +761,7 @@ impl Index {
                 "{SYMBOL_SELECT} WHERE cg_symbols.signature LIKE 'export default %' AND {sym_vis}"
             );
             let mut stmt = tx.prepare_cached(&sql).map_err(sqlite_err)?;
-            let rows = stmt
-                .query_map([&wt], symbol_from_row)
-                .map_err(sqlite_err)?;
+            let rows = stmt.query_map([&wt], symbol_from_row).map_err(sqlite_err)?;
             for r in rows {
                 rows_out.push(r.map_err(sqlite_err)?);
             }
@@ -799,9 +795,7 @@ impl Index {
         );
         let mut stmt = tx.prepare_cached(&sql).map_err(sqlite_err)?;
         let json_ids = json!(to_load).to_string();
-        let mut rows = stmt
-            .query(params![wt, json_ids])
-            .map_err(sqlite_err)?;
+        let mut rows = stmt.query(params![wt, json_ids]).map_err(sqlite_err)?;
         while let Some(r) = rows.next().map_err(sqlite_err)? {
             let file = text_field(r, 1)?;
             if lang_family(file) == LangFamily::CCpp {
@@ -860,9 +854,7 @@ impl Index {
                 "{SYMBOL_SELECT} WHERE cg_symbols.kind IN ('table','view') AND cg_symbols.is_exported=1 AND {sym_vis}"
             );
             let mut stmt = tx.prepare_cached(&sql).map_err(sqlite_err)?;
-            let rows = stmt
-                .query_map([&wt], symbol_from_row)
-                .map_err(sqlite_err)?;
+            let rows = stmt.query_map([&wt], symbol_from_row).map_err(sqlite_err)?;
             for r in rows {
                 let sym = r.map_err(sqlite_err)?;
                 self.sql_defs
@@ -1018,11 +1010,7 @@ impl Index {
         }
         Ok(())
     }
-    fn load_imports_for_files(
-        &mut self,
-        tx: &Connection,
-        files: &HashSet<String>,
-    ) -> T3Result<()> {
+    fn load_imports_for_files(&mut self, tx: &Connection, files: &HashSet<String>) -> T3Result<()> {
         let to_load: Vec<String> = {
             let Some(lazy) = self.lazy.as_mut() else {
                 return Ok(());
@@ -1071,19 +1059,20 @@ impl Index {
         };
         let mut stmt = tx.prepare_cached(&sql).map_err(sqlite_err)?;
         let json_ids = json!(ids).to_string();
-        let mut rows = stmt
-            .query(params![lazy.wt, json_ids])
-            .map_err(sqlite_err)?;
+        let mut rows = stmt.query(params![lazy.wt, json_ids]).map_err(sqlite_err)?;
         let mut grouped: HashMap<String, Vec<RawParentRow>> = HashMap::new();
         while let Some(r) = rows.next().map_err(sqlite_err)? {
             let src_symbol_id = text_field(r, 0)?.to_owned();
-            grouped.entry(src_symbol_id.clone()).or_default().push(RawParentRow {
-                src_symbol_id,
-                src_rel_path: text_field(r, 1)?.to_owned(),
-                edge_kind: text_field(r, 2)?.to_owned(),
-                dst_name: text_field(r, 3)?.to_owned(),
-                dst_qualifier: text_field(r, 4)?.to_owned(),
-            });
+            grouped
+                .entry(src_symbol_id.clone())
+                .or_default()
+                .push(RawParentRow {
+                    src_symbol_id,
+                    src_rel_path: text_field(r, 1)?.to_owned(),
+                    edge_kind: text_field(r, 2)?.to_owned(),
+                    dst_name: text_field(r, 3)?.to_owned(),
+                    dst_qualifier: text_field(r, 4)?.to_owned(),
+                });
         }
         Ok(grouped)
     }
@@ -1730,10 +1719,7 @@ impl Index {
             lazy.record_missed_name(name);
             return [].iter();
         }
-        self.symbols
-            .get(name)
-            .map_or(&[][..], Vec::as_slice)
-            .iter()
+        self.symbols.get(name).map_or(&[][..], Vec::as_slice).iter()
     }
     fn imports_of(&self, path: &str) -> &[Binding] {
         if let Some(lazy) = &self.lazy
@@ -4232,7 +4218,9 @@ fn resolve_edges_with_mode(
                 suppressed.push(e.id);
                 continue;
             }
-            if e.edge_kind == "calls" && e.dst_scope_rel == "@macro" && e.dst_qualifier.is_empty()
+            if e.edge_kind == "calls"
+                && e.dst_scope_rel == "@macro"
+                && e.dst_qualifier.is_empty()
                 && sym.is_none() != e.dst_name.ends_with('!')
             {
                 let spelling = if sym.is_none() {
@@ -4242,9 +4230,7 @@ fn resolve_edges_with_mode(
                 };
                 spellings.push((e.id, spelling));
             }
-            if swift_base
-                && let Some(ref base) = sym
-            {
+            if swift_base && let Some(ref base) = sym {
                 let actual = if base.kind == "interface" {
                     "implements"
                 } else {
@@ -4549,13 +4535,7 @@ mod l2a_diff_tests {
         .collect()
     }
 
-    fn run_both_modes(
-        db_path: &Path,
-        repo: &Path,
-        wt: &str,
-        dirty: &HashSet<String>,
-        label: &str,
-    ) {
+    fn run_both_modes(db_path: &Path, repo: &Path, wt: &str, dirty: &HashSet<String>, label: &str) {
         let dir = db_path.parent().expect("parent");
         let eager_db = dir.join(format!("{label}-eager.db"));
         let lazy_db = dir.join(format!("{label}-lazy.db"));
@@ -4566,11 +4546,8 @@ mod l2a_diff_tests {
         let manifest = ManifestIndex::load(repo);
 
         let run = |path: &Path, mode: LoadMode| -> (Vec<EdgeTuple>, std::time::Duration) {
-            let conn = Connection::open_with_flags(
-                path,
-                OpenFlags::SQLITE_OPEN_READ_WRITE,
-            )
-            .expect("open rw");
+            let conn = Connection::open_with_flags(path, OpenFlags::SQLITE_OPEN_READ_WRITE)
+                .expect("open rw");
             // Scramble dst bindings on dirty rows so resolve_edges must re-derive them!
             let dirty_json = json!(dirty).to_string();
             conn.execute(
@@ -4600,7 +4577,11 @@ mod l2a_diff_tests {
 
         let (eager_edges, t_eager) = run(&eager_db, LoadMode::ForceEager);
         let (lazy_edges, t_lazy) = run(&lazy_db, LoadMode::ForceLazy);
-        assert_eq!(eager_edges.len(), lazy_edges.len(), "[{label}] edge count mismatch");
+        assert_eq!(
+            eager_edges.len(),
+            lazy_edges.len(),
+            "[{label}] edge count mismatch"
+        );
         for (i, (e, l)) in eager_edges.iter().zip(lazy_edges.iter()).enumerate() {
             assert_eq!(e, l, "[{label}] edge mismatch at idx {i}");
         }
@@ -4620,58 +4601,176 @@ mod l2a_diff_tests {
         fs::create_dir_all(&repo).expect("mkdir repo");
 
         // Rust: mod:*, pub use, type_alias, enum variant, macro_export
-        write(&repo, "Cargo.toml", "[workspace]\nmembers = [\"crates/a\"]\n");
-        write(&repo, "crates/a/Cargo.toml", "[package]\nname = \"a\"\nversion = \"0.1.0\"\n");
-        write(&repo, "crates/a/src/lib.rs", "pub mod inner;\n#[path = \"alt_mod.rs\"]\npub mod alt;\npub use inner::Target as Renamed;\npub type TargetAlias = inner::Target;\n#[macro_export]\nmacro_rules! ping_mac { () => { 1 }; }\n");
-        write(&repo, "crates/a/src/inner.rs", "pub struct Target;\nimpl Target { pub fn fire(&self) {} }\npub enum Ev { Go(Target) }\n");
+        write(
+            &repo,
+            "Cargo.toml",
+            "[workspace]\nmembers = [\"crates/a\"]\n",
+        );
+        write(
+            &repo,
+            "crates/a/Cargo.toml",
+            "[package]\nname = \"a\"\nversion = \"0.1.0\"\n",
+        );
+        write(
+            &repo,
+            "crates/a/src/lib.rs",
+            "pub mod inner;\n#[path = \"alt_mod.rs\"]\npub mod alt;\npub use inner::Target as Renamed;\npub type TargetAlias = inner::Target;\n#[macro_export]\nmacro_rules! ping_mac { () => { 1 }; }\n",
+        );
+        write(
+            &repo,
+            "crates/a/src/inner.rs",
+            "pub struct Target;\nimpl Target { pub fn fire(&self) {} }\npub enum Ev { Go(Target) }\n",
+        );
         write(&repo, "crates/a/src/alt_mod.rs", "pub fn alt_fn() {}\n");
-        write(&repo, "crates/a/src/consumer.rs", "use crate::{Renamed, TargetAlias, alt::alt_fn, ping_mac};\nuse crate::inner::*;\npub fn run(x: TargetAlias, r: Renamed) { x.fire(); r.fire(); alt_fn(); ping_mac!(); let _ = Ev::Go(x); }\n");
+        write(
+            &repo,
+            "crates/a/src/consumer.rs",
+            "use crate::{Renamed, TargetAlias, alt::alt_fn, ping_mac};\nuse crate::inner::*;\npub fn run(x: TargetAlias, r: Renamed) { x.fire(); r.fire(); alt_fn(); ping_mac!(); let _ = Ev::Go(x); }\n",
+        );
 
         // TS / TSX / JS: default export, re-export chain, namespace wildcard, inheritance
-        write(&repo, "web/leaf.ts", "export class Base { greet() {} }\nexport function helper() {}\nexport default function defFn() {}\n");
-        write(&repo, "web/mid.ts", "export { Base as MidBase, helper as h } from './leaf';\nexport * from './leaf';\nexport { default } from './leaf';\n");
-        write(&repo, "web/app.tsx", "import defFn, * as ns from './mid';\nimport { MidBase, h } from './mid';\nclass Child extends MidBase { run() { this.greet(); } }\nexport function App() { defFn(); h(); ns.helper(); const c = new Child(); c.greet(); return <div/>; }\n");
-        write(&repo, "web/plain.js", "import defFn from './mid';\nexport function j() { defFn(); }\n");
+        write(
+            &repo,
+            "web/leaf.ts",
+            "export class Base { greet() {} }\nexport function helper() {}\nexport default function defFn() {}\n",
+        );
+        write(
+            &repo,
+            "web/mid.ts",
+            "export { Base as MidBase, helper as h } from './leaf';\nexport * from './leaf';\nexport { default } from './leaf';\n",
+        );
+        write(
+            &repo,
+            "web/app.tsx",
+            "import defFn, * as ns from './mid';\nimport { MidBase, h } from './mid';\nclass Child extends MidBase { run() { this.greet(); } }\nexport function App() { defFn(); h(); ns.helper(); const c = new Child(); c.greet(); return <div/>; }\n",
+        );
+        write(
+            &repo,
+            "web/plain.js",
+            "import defFn from './mid';\nexport function j() { defFn(); }\n",
+        );
 
         // Python: alias import + inheritance
-        write(&repo, "py/base.py", "class PyBase:\n    def ping(self):\n        pass\n");
-        write(&repo, "py/sub.py", "from base import PyBase as B\nclass PyChild(B):\n    def call(self):\n        self.ping()\n");
+        write(
+            &repo,
+            "py/base.py",
+            "class PyBase:\n    def ping(self):\n        pass\n",
+        );
+        write(
+            &repo,
+            "py/sub.py",
+            "from base import PyBase as B\nclass PyChild(B):\n    def call(self):\n        self.ping()\n",
+        );
 
         // Go: package import
-        write(&repo, "go/pkg/util.go", "package pkg\ntype Box struct{}\nfunc (b Box) Run() {}\nfunc Helper() {}\n");
-        write(&repo, "go/app/main.go", "package app\nimport \"go/pkg\"\nfunc Main() { pkg.Helper(); var b pkg.Box; b.Run() }\n");
+        write(
+            &repo,
+            "go/pkg/util.go",
+            "package pkg\ntype Box struct{}\nfunc (b Box) Run() {}\nfunc Helper() {}\n",
+        );
+        write(
+            &repo,
+            "go/app/main.go",
+            "package app\nimport \"go/pkg\"\nfunc Main() { pkg.Helper(); var b pkg.Box; b.Run() }\n",
+        );
 
         // Java + Kotlin
-        write(&repo, "jvm/com/ex/Base.java", "package com.ex;\npublic class Base { public void baseMethod() {} }\n");
-        write(&repo, "jvm/com/ex/Child.java", "package com.ex;\nimport com.ex.*;\npublic class Child extends Base { public void go() { this.baseMethod(); } }\n");
-        write(&repo, "jvm/com/ex/K.kt", "package com.ex\nclass K : Base() { fun run() { baseMethod() } }\n");
+        write(
+            &repo,
+            "jvm/com/ex/Base.java",
+            "package com.ex;\npublic class Base { public void baseMethod() {} }\n",
+        );
+        write(
+            &repo,
+            "jvm/com/ex/Child.java",
+            "package com.ex;\nimport com.ex.*;\npublic class Child extends Base { public void go() { this.baseMethod(); } }\n",
+        );
+        write(
+            &repo,
+            "jvm/com/ex/K.kt",
+            "package com.ex\nclass K : Base() { fun run() { baseMethod() } }\n",
+        );
 
         // C / C++ / ObjC
-        write(&repo, "native/foo.hpp", "namespace ns { struct Cls { void work(); }; }\n");
-        write(&repo, "native/foo.cpp", "#include \"foo.hpp\"\nnamespace ns { void Cls::work() {} }\n");
-        write(&repo, "native/main.cpp", "#include \"foo.hpp\"\nnamespace ns { void caller(Cls c) { c.work(); } }\n");
+        write(
+            &repo,
+            "native/foo.hpp",
+            "namespace ns { struct Cls { void work(); }; }\n",
+        );
+        write(
+            &repo,
+            "native/foo.cpp",
+            "#include \"foo.hpp\"\nnamespace ns { void Cls::work() {} }\n",
+        );
+        write(
+            &repo,
+            "native/main.cpp",
+            "#include \"foo.hpp\"\nnamespace ns { void caller(Cls c) { c.work(); } }\n",
+        );
         write(&repo, "native/c_hdr.h", "int c_add(int a, int b);\n");
-        write(&repo, "native/c_src.c", "#include \"c_hdr.h\"\nint c_add(int a, int b) { return a + b; }\nint c_main() { return c_add(1, 2); }\n");
-        write(&repo, "native/Base.h", "@interface ObjBase : NSObject\n- (void)say;\n@end\n@interface ObjChild : ObjBase\n@end\n");
-        write(&repo, "native/Child.m", "#import \"Base.h\"\n@implementation ObjBase\n- (void)say {}\n@end\n@implementation ObjChild\n- (void)run { [self say]; }\n@end\n");
+        write(
+            &repo,
+            "native/c_src.c",
+            "#include \"c_hdr.h\"\nint c_add(int a, int b) { return a + b; }\nint c_main() { return c_add(1, 2); }\n",
+        );
+        write(
+            &repo,
+            "native/Base.h",
+            "@interface ObjBase : NSObject\n- (void)say;\n@end\n@interface ObjChild : ObjBase\n@end\n",
+        );
+        write(
+            &repo,
+            "native/Child.m",
+            "#import \"Base.h\"\n@implementation ObjBase\n- (void)say {}\n@end\n@implementation ObjChild\n- (void)run { [self say]; }\n@end\n",
+        );
 
         // Swift, Shell, PowerShell, Zig, SQL
-        write(&repo, "swift/Proto.swift", "protocol Speak { func hi() }\nclass SwBase { func yo() {} }\n");
-        write(&repo, "swift/Sub.swift", "class SwSub: SwBase, Speak { func hi() { self.yo() } }\n");
+        write(
+            &repo,
+            "swift/Proto.swift",
+            "protocol Speak { func hi() }\nclass SwBase { func yo() {} }\n",
+        );
+        write(
+            &repo,
+            "swift/Sub.swift",
+            "class SwSub: SwBase, Speak { func hi() { self.yo() } }\n",
+        );
         write(&repo, "sh/lib.sh", "sh_helper() { echo ok; }\n");
         write(&repo, "sh/run.sh", "source ./lib.sh\nsh_helper\n");
         write(&repo, "ps/Util.psm1", "function Invoke-Util { }\n");
-        write(&repo, "ps/Run.ps1", "Import-Module ./Util.psm1\nInvoke-Util\n");
-        write(&repo, "zig/util.zig", "pub fn zadd(a: i32, b: i32) i32 { return a + b; }\n");
-        write(&repo, "zig/main.zig", "const util = @import(\"util.zig\");\npub fn zrun() i32 { return util.zadd(1, 2); }\n");
-        write(&repo, "db/schema.sql", "CREATE TABLE users (id INT PRIMARY KEY);\nCREATE VIEW active_users AS SELECT id FROM users;\n");
-        write(&repo, "db/query.sql", "SELECT id FROM users;\nSELECT id FROM active_users;\n");
+        write(
+            &repo,
+            "ps/Run.ps1",
+            "Import-Module ./Util.psm1\nInvoke-Util\n",
+        );
+        write(
+            &repo,
+            "zig/util.zig",
+            "pub fn zadd(a: i32, b: i32) i32 { return a + b; }\n",
+        );
+        write(
+            &repo,
+            "zig/main.zig",
+            "const util = @import(\"util.zig\");\npub fn zrun() i32 { return util.zadd(1, 2); }\n",
+        );
+        write(
+            &repo,
+            "db/schema.sql",
+            "CREATE TABLE users (id INT PRIMARY KEY);\nCREATE VIEW active_users AS SELECT id FROM users;\n",
+        );
+        write(
+            &repo,
+            "db/query.sql",
+            "SELECT id FROM users;\nSELECT id FROM active_users;\n",
+        );
 
         // Add bulk noise files to exercise lazy pruning & measure speedup (200 files * ~15 symbols = ~3K symbols)
         for i in 0..200 {
             let mut body = String::new();
             for j in 0..15 {
-                body.push_str(&format!("pub fn filler_{i}_{j}(x: i32) -> i32 {{ x + {j} }}\n"));
+                body.push_str(&format!(
+                    "pub fn filler_{i}_{j}(x: i32) -> i32 {{ x + {j} }}\n"
+                ));
             }
             write(&repo, &format!("crates/a/src/filler_{i}.rs"), &body);
         }
@@ -4737,8 +4836,16 @@ mod l2a_diff_tests {
         fs::create_dir_all(&repo).expect("mkdir repo");
 
         // Rust: multi-hop re-export, alias chain, enum variant, field_method, macro_export, super::*, builtin shadow
-        write(&repo, "Cargo.toml", "[workspace]\nmembers = [\"crates/m\"]\n");
-        write(&repo, "crates/m/Cargo.toml", "[package]\nname = \"m\"\nversion = \"0.1.0\"\n");
+        write(
+            &repo,
+            "Cargo.toml",
+            "[workspace]\nmembers = [\"crates/m\"]\n",
+        );
+        write(
+            &repo,
+            "crates/m/Cargo.toml",
+            "[package]\nname = \"m\"\nversion = \"0.1.0\"\n",
+        );
         write(
             &repo,
             "crates/m/src/lib.rs",
@@ -4849,12 +4956,25 @@ mod l2a_diff_tests {
                 "init",
             ],
         ] {
-            assert!(Command::new("git").current_dir(&repo).args(args).status().expect("git").success());
+            assert!(
+                Command::new("git")
+                    .current_dir(&repo)
+                    .args(args)
+                    .status()
+                    .expect("git")
+                    .success()
+            );
         }
         assert!(
             Command::new("git")
                 .current_dir(&repo)
-                .args(["worktree", "add", "--detach", "-q", wt1.to_str().expect("wt1")])
+                .args([
+                    "worktree",
+                    "add",
+                    "--detach",
+                    "-q",
+                    wt1.to_str().expect("wt1")
+                ])
                 .status()
                 .expect("wt1")
                 .success()
@@ -4862,13 +4982,20 @@ mod l2a_diff_tests {
         assert!(
             Command::new("git")
                 .current_dir(&repo)
-                .args(["worktree", "add", "--detach", "-q", wt2.to_str().expect("wt2")])
+                .args([
+                    "worktree",
+                    "add",
+                    "--detach",
+                    "-q",
+                    wt2.to_str().expect("wt2")
+                ])
                 .status()
                 .expect("wt2")
                 .success()
         );
 
-        let (g_base, _) = RustGraph::open_or_sync(&hub, &Identity::bind(&repo).expect("id")).expect("sync base");
+        let (g_base, _) =
+            RustGraph::open_or_sync(&hub, &Identity::bind(&repo).expect("id")).expect("sync base");
         let db_path = g_base.db_path().to_path_buf();
         drop(g_base);
 
@@ -4883,10 +5010,13 @@ mod l2a_diff_tests {
         fs::write(wt2.join("ts/leaf.ts"), format!("{wt2_orig}\n// edit\n")).expect("write leaf");
         fs::remove_file(wt2.join("cc/other.cpp")).expect("remove");
 
-        let _ = RustGraph::open_or_sync(&hub, &Identity::bind(&wt1).expect("id")).expect("sync wt1");
-        let _ = RustGraph::open_or_sync(&hub, &Identity::bind(&wt2).expect("id")).expect("sync wt2");
+        let _ =
+            RustGraph::open_or_sync(&hub, &Identity::bind(&wt1).expect("id")).expect("sync wt1");
+        let _ =
+            RustGraph::open_or_sync(&hub, &Identity::bind(&wt2).expect("id")).expect("sync wt2");
 
-        let conn = Connection::open_with_flags(&db_path, OpenFlags::SQLITE_OPEN_READ_ONLY).expect("open ro");
+        let conn = Connection::open_with_flags(&db_path, OpenFlags::SQLITE_OPEN_READ_ONLY)
+            .expect("open ro");
         let share_count: i64 = conn
             .query_row("SELECT count(*) FROM cg_wt_shares", [], |r| r.get(0))
             .expect("shares");
@@ -4901,7 +5031,10 @@ mod l2a_diff_tests {
             )
             .unwrap_or_default();
         assert!(contract_count > 0, "expected cg_contract_sites rows");
-        assert!(share_count > 0 && !wt2_id.is_empty(), "expected cg_wt_shares rows, got {share_count}");
+        assert!(
+            share_count > 0 && !wt2_id.is_empty(),
+            "expected cg_wt_shares rows, got {share_count}"
+        );
 
         // Verify EXPLAIN QUERY PLAN uses indexes for lazy symbol/cpp/import/parent lookups.
         let eqp_name: Vec<String> = conn
@@ -4957,18 +5090,53 @@ mod l2a_diff_tests {
 
         // Diff ForceEager vs ForceLazy on base AND on wt with cg_wt_shares!
         for (label, root, wt, files) in [
-            ("base_rust_all", repo.as_path(), "", vec!["crates/m/src/use_all.rs"]),
+            (
+                "base_rust_all",
+                repo.as_path(),
+                "",
+                vec!["crates/m/src/use_all.rs"],
+            ),
             ("base_ts_leaf", repo.as_path(), "", vec!["ts/leaf.ts"]),
             ("base_cc_caller", repo.as_path(), "", vec!["cc/caller.cpp"]),
             ("base_objc_impl", repo.as_path(), "", vec!["objc/Impl.m"]),
             ("base_sql_app", repo.as_path(), "", vec!["sql/app.sql"]),
             ("base_rpc_cli", repo.as_path(), "", vec!["ts/cli.ts"]),
-            ("wt_shares_rust", wt2.as_path(), wt2_id.as_str(), vec!["crates/m/src/use_all.rs"]),
-            ("wt_shares_ts", wt2.as_path(), wt2_id.as_str(), vec!["ts/leaf.ts"]),
-            ("wt_shares_cc", wt2.as_path(), wt2_id.as_str(), vec!["cc/caller.cpp"]),
-            ("wt_shares_objc", wt2.as_path(), wt2_id.as_str(), vec!["objc/Impl.m"]),
-            ("wt_shares_sql", wt2.as_path(), wt2_id.as_str(), vec!["sql/app.sql"]),
-            ("wt_shares_rpc", wt2.as_path(), wt2_id.as_str(), vec!["ts/cli.ts"]),
+            (
+                "wt_shares_rust",
+                wt2.as_path(),
+                wt2_id.as_str(),
+                vec!["crates/m/src/use_all.rs"],
+            ),
+            (
+                "wt_shares_ts",
+                wt2.as_path(),
+                wt2_id.as_str(),
+                vec!["ts/leaf.ts"],
+            ),
+            (
+                "wt_shares_cc",
+                wt2.as_path(),
+                wt2_id.as_str(),
+                vec!["cc/caller.cpp"],
+            ),
+            (
+                "wt_shares_objc",
+                wt2.as_path(),
+                wt2_id.as_str(),
+                vec!["objc/Impl.m"],
+            ),
+            (
+                "wt_shares_sql",
+                wt2.as_path(),
+                wt2_id.as_str(),
+                vec!["sql/app.sql"],
+            ),
+            (
+                "wt_shares_rpc",
+                wt2.as_path(),
+                wt2_id.as_str(),
+                vec!["ts/cli.ts"],
+            ),
         ] {
             let dirty: HashSet<String> = files.into_iter().map(str::to_owned).collect();
             run_both_modes(&db_path, root, wt, &dirty, label);
@@ -4984,9 +5152,21 @@ mod l2a_diff_tests {
         let repo = base.join("repo");
         let hub = base.join("hub");
         fs::create_dir_all(&repo).expect("mkdir repo");
-        write(&repo, "Cargo.toml", "[workspace]\nmembers = [\"crates/big\"]\n");
-        write(&repo, "crates/big/Cargo.toml", "[package]\nname = \"big\"\nversion = \"0.1.0\"\n");
-        write(&repo, "crates/big/src/lib.rs", "pub fn root_helper() -> i32 { 7 }\n");
+        write(
+            &repo,
+            "Cargo.toml",
+            "[workspace]\nmembers = [\"crates/big\"]\n",
+        );
+        write(
+            &repo,
+            "crates/big/Cargo.toml",
+            "[package]\nname = \"big\"\nversion = \"0.1.0\"\n",
+        );
+        write(
+            &repo,
+            "crates/big/src/lib.rs",
+            "pub fn root_helper() -> i32 { 7 }\n",
+        );
         // 1000 files * 26 symbols = 26,000+ symbols
         for i in 0..1000 {
             let mut body = String::new();
@@ -4996,19 +5176,33 @@ mod l2a_diff_tests {
             write(&repo, &format!("crates/big/src/m_{i}.rs"), &body);
         }
         // Plus a TS file & a Python file
-        write(&repo, "web/helper.ts", "export function tsHelp() { return 1; }\nexport default function tsDef() {}\n");
-        write(&repo, "web/main.ts", "import tsDef, { tsHelp } from './helper';\nexport function run() { tsHelp(); tsDef(); }\n");
+        write(
+            &repo,
+            "web/helper.ts",
+            "export function tsHelp() { return 1; }\nexport default function tsDef() {}\n",
+        );
+        write(
+            &repo,
+            "web/main.ts",
+            "import tsDef, { tsHelp } from './helper';\nexport function run() { tsHelp(); tsDef(); }\n",
+        );
         write(&repo, "py/util.py", "def py_help():\n    return 1\n");
-        write(&repo, "py/main.py", "from util import py_help\ndef run():\n    return py_help()\n");
+        write(
+            &repo,
+            "py/main.py",
+            "from util import py_help\ndef run():\n    return py_help()\n",
+        );
 
-        let (g, _) = RustGraph::open_or_sync(&hub, &Identity::bind(&repo).expect("id")).expect("sync");
+        let (g, _) =
+            RustGraph::open_or_sync(&hub, &Identity::bind(&repo).expect("id")).expect("sync");
         let db_path = g.db_path().to_path_buf();
         drop(g);
 
-        let sym_count: i64 = Connection::open_with_flags(&db_path, OpenFlags::SQLITE_OPEN_READ_ONLY)
-            .expect("open")
-            .query_row("SELECT count(*) FROM cg_symbols", [], |r| r.get(0))
-            .expect("count");
+        let sym_count: i64 =
+            Connection::open_with_flags(&db_path, OpenFlags::SQLITE_OPEN_READ_ONLY)
+                .expect("open")
+                .query_row("SELECT count(*) FROM cg_symbols", [], |r| r.get(0))
+                .expect("count");
         eprintln!("[bench25k] total cg_symbols={sym_count}");
 
         let _guard = SafePathGuard::open_existing_dir_no_follow(&repo).expect("guard");
@@ -5033,7 +5227,10 @@ mod l2a_diff_tests {
             let _ = measure(LoadMode::ForceEager);
             let e_ms = measure(LoadMode::ForceEager);
             let l_ms = measure(LoadMode::ForceLazy);
-            eprintln!("[{label}] index_load eager={e_ms:.2}ms lazy={l_ms:.2}ms speedup={:.1}x", e_ms / l_ms.max(0.01));
+            eprintln!(
+                "[{label}] index_load eager={e_ms:.2}ms lazy={l_ms:.2}ms speedup={:.1}x",
+                e_ms / l_ms.max(0.01)
+            );
         }
         let _ = fs::remove_dir_all(&base);
     }

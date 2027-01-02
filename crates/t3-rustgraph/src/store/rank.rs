@@ -92,9 +92,11 @@ pub(super) fn compute_and_store_pagerank(
         }
     } else {
         let wt_count: i64 = tx
-            .query_row("SELECT COUNT(DISTINCT worktree_id) FROM cg_files", [], |r| {
-                r.get(0)
-            })
+            .query_row(
+                "SELECT COUNT(DISTINCT worktree_id) FROM cg_files",
+                [],
+                |r| r.get(0),
+            )
             .map_err(sqlite_err)?;
         if wt_count <= 3 {
             // Single sequential scan avoids idx_cg_edges_dst_id random lookups on linked worktrees.

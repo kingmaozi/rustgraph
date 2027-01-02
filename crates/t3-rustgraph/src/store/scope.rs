@@ -170,17 +170,20 @@ FROM (SELECT DISTINCT source_wt FROM cg_wt_shares WHERE worktree_id=?1) src
 JOIN cg_files f ON f.worktree_id=src.source_wt AND f.deleted=0
 LEFT JOIN cg_wt_shares sh ON sh.worktree_id=?1 AND sh.rel_path=f.rel_path AND sh.source_wt=f.worktree_id
 WHERE sh.rel_path IS NULL";
-pub(crate) const SQL_LAZY_SYMBOL_GROUPS_BY_IDS: &str = "WITH ids(id) AS (SELECT value FROM json_each(?1))
+pub(crate) const SQL_LAZY_SYMBOL_GROUPS_BY_IDS: &str =
+    "WITH ids(id) AS (SELECT value FROM json_each(?1))
 SELECT s.id, s.rel_path, s.qualified_name, s.kind
 FROM ids CROSS JOIN cg_symbols s ON s.id=ids.id";
-pub(crate) const SQL_LAZY_OWNED_LIVE_SYMBOLS: &str = "WITH paths(rel_path) AS (SELECT value FROM json_each(?2)),
+pub(crate) const SQL_LAZY_OWNED_LIVE_SYMBOLS: &str =
+    "WITH paths(rel_path) AS (SELECT value FROM json_each(?2)),
      names(qualified_name) AS (SELECT value FROM json_each(?3))
 SELECT s.id, s.rel_path, s.qualified_name, s.kind, 0, s.signature, s.line_start, s.worktree_id
 FROM paths p
 CROSS JOIN cg_symbols s ON s.worktree_id=?1 AND s.rel_path=p.rel_path
 WHERE s.qualified_name IN (SELECT qualified_name FROM names)
 ORDER BY s.line_start, s.id";
-pub(crate) const SQL_LAZY_BASE_SYMBOLS: &str = "WITH paths(rel_path) AS (SELECT value FROM json_each(?1)),
+pub(crate) const SQL_LAZY_BASE_SYMBOLS: &str =
+    "WITH paths(rel_path) AS (SELECT value FROM json_each(?1)),
      names(qualified_name) AS (SELECT value FROM json_each(?2))
 SELECT s.id, s.rel_path, s.qualified_name, s.kind, 1, s.signature, s.line_start, s.worktree_id
 FROM paths p
@@ -853,7 +856,10 @@ mod l1_lazy_tests {
         assert_eq!(lazy.override_queries(), 0);
 
         // Irrelevant path triggers ZERO symbol rebinding queries.
-        let _ = lazy.ensure_groups(&db, [("untouched.rs".into(), "u".into(), "function".into())])?;
+        let _ = lazy.ensure_groups(
+            &db,
+            [("untouched.rs".into(), "u".into(), "function".into())],
+        )?;
         assert_eq!(lazy.symbol_rebind_queries(), 0);
 
         // Load all relevant groups lazily (< 64 groups -> stays lazy!).

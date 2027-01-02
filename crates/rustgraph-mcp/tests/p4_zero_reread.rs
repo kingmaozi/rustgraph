@@ -109,7 +109,11 @@ impl Fixture {
 }
 
 fn verify_csr_bin(path: &Path) -> Result<Vec<u8>> {
-    assert!(path.is_file(), "expected graph.csr.bin at {}", path.display());
+    assert!(
+        path.is_file(),
+        "expected graph.csr.bin at {}",
+        path.display()
+    );
     let bytes = fs::read(path)?;
     assert!(bytes.starts_with(b"RGCSR\x02\0\0"));
     assert!(bytes.len() > 64);

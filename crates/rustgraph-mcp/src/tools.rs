@@ -1644,10 +1644,9 @@ mod p4_zero_reread_unit {
 
     #[test]
     fn edit_then_search_hits_warm_without_rereading_csr_bin() -> Result<()> {
-        let dir = TempDir(std::env::temp_dir().join(format!(
-            "rg-p4-session-handoff-{}",
-            std::process::id()
-        )));
+        let dir = TempDir(
+            std::env::temp_dir().join(format!("rg-p4-session-handoff-{}", std::process::id())),
+        );
         let _ = fs::remove_dir_all(&dir.0);
         let root = dir.0.join("repo");
         let data = dir.0.join("data");

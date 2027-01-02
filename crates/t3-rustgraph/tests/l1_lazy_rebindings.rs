@@ -67,11 +67,7 @@ impl Fixture {
     }
 
     fn add_worktree(&mut self, name: &str) -> Result<(PathBuf, Identity)> {
-        let wt = self
-            .root
-            .parent()
-            .ok_or("missing parent")?
-            .join(name);
+        let wt = self.root.parent().ok_or("missing parent")?.join(name);
         let status = Command::new("git")
             .current_dir(&self.root)
             .args([
@@ -128,7 +124,8 @@ fn fingerprint(g: &CodeGraph) -> Result<(u64, SystemTime)> {
 }
 
 fn storage_scope(g: &CodeGraph) -> Result<String> {
-    let conn = Connection::open_with_flags(g.db_path(), rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)?;
+    let conn =
+        Connection::open_with_flags(g.db_path(), rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)?;
     Ok(conn.query_row(
         "SELECT coalesce((SELECT slot FROM cg_worktrees WHERE worktree_id=?1),?1)",
         [g.status()?.worktree_id],
@@ -138,7 +135,9 @@ fn storage_scope(g: &CodeGraph) -> Result<String> {
 
 fn extract_const_str<'a>(src: &'a str, name: &str) -> Result<&'a str> {
     let marker = format!("pub(crate) const {name}: &str =");
-    let (_, after) = src.split_once(&marker).ok_or_else(|| format!("missing {name}"))?;
+    let (_, after) = src
+        .split_once(&marker)
+        .ok_or_else(|| format!("missing {name}"))?;
     let (_, inside) = after.split_once('"').ok_or("missing opening quote")?;
     let (sql, _) = inside.split_once('"').ok_or("missing closing quote")?;
     Ok(sql)
@@ -158,7 +157,10 @@ fn explain(conn: &Connection, sql: &str, params: &[&str]) -> Result<String> {
 #[test]
 fn l1_explain_query_plans_hit_v3_indexes() -> Result {
     let mut f = Fixture::new()?;
-    f.write("src/a.rs", "pub fn alpha() -> i32 { 1 }\npub fn beta() -> i32 { alpha() }\n")?;
+    f.write(
+        "src/a.rs",
+        "pub fn alpha() -> i32 { 1 }\npub fn beta() -> i32 { alpha() }\n",
+    )?;
     f.git_commit_all("base")?;
     let (wt_path, wt_id) = f.add_worktree("wt-plan")?;
     drop(f.sync_base()?);
@@ -169,7 +171,8 @@ fn l1_explain_query_plans_hit_v3_indexes() -> Result {
     )?;
     let g = f.sync_wt(&wt_id)?;
     let wt = storage_scope(&g)?;
-    let conn = Connection::open_with_flags(g.db_path(), rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)?;
+    let conn =
+        Connection::open_with_flags(g.db_path(), rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)?;
 
     let scope_src = include_str!("../src/store/scope.rs")
         .split_once("impl InheritedRebindings")
@@ -183,13 +186,29 @@ fn l1_explain_query_plans_hit_v3_indexes() -> Result {
     let cases: [(&str, &[&str], &str); 9] = [
         ("SQL_OWNED_FILES", &[&wt], "cg_files"),
         ("SQL_SHARED_PATHS", &[&wt], "cg_wt_shares"),
-        ("SQL_EDGE_OVERRIDE_EXISTS", &[&wt, "src/a.rs"], "idx_cg_edges_wt_file"),
+        (
+            "SQL_EDGE_OVERRIDE_EXISTS",
+            &[&wt, "src/a.rs"],
+            "idx_cg_edges_wt_file",
+        ),
         ("SQL_EDGE_OVERRIDE_ALL", &[&wt], "idx_cg_edges_wt_file"),
         ("SQL_MISSING_PATHS", &[&wt], "cg_wt_shares"),
         ("SQL_LAZY_SYMBOL_GROUPS_BY_IDS", &[ids_json], "cg_symbols"),
-        ("SQL_LAZY_OWNED_LIVE_SYMBOLS", &[&wt, paths_json, names_json], "idx_cg_symbols_wt_file"),
-        ("SQL_LAZY_BASE_SYMBOLS", &[paths_json, names_json], "idx_cg_symbols_wt_file"),
-        ("SQL_LAZY_SHARED_SYMBOLS", &[&wt, paths_json, names_json], "idx_cg_symbols_wt_file"),
+        (
+            "SQL_LAZY_OWNED_LIVE_SYMBOLS",
+            &[&wt, paths_json, names_json],
+            "idx_cg_symbols_wt_file",
+        ),
+        (
+            "SQL_LAZY_BASE_SYMBOLS",
+            &[paths_json, names_json],
+            "idx_cg_symbols_wt_file",
+        ),
+        (
+            "SQL_LAZY_SHARED_SYMBOLS",
+            &[&wt, paths_json, names_json],
+            "idx_cg_symbols_wt_file",
+        ),
     ];
 
     for (name, args, required) in cases {
@@ -276,10 +295,23 @@ fn l1_store_equals_resident_and_strict_ro_across_scenarios() -> Result {
     let resident = ContextView::Resident(&snap);
 
     // Multi-hop callers/callees/impact(depth=1..4) and empty misses.
-    assert!(ro.search("definitely_missing_symbol_xyz", None, None, 10)?.is_empty());
-    assert!(ro.callers("definitely_missing_symbol_xyz", 2, 20)?.is_empty());
-    assert!(ro.callees("definitely_missing_symbol_xyz", 2, 20)?.is_empty());
-    assert!(ro.impact("definitely_missing_symbol_xyz", 3)?.matched_symbols.is_empty());
+    assert!(
+        ro.search("definitely_missing_symbol_xyz", None, None, 10)?
+            .is_empty()
+    );
+    assert!(
+        ro.callers("definitely_missing_symbol_xyz", 2, 20)?
+            .is_empty()
+    );
+    assert!(
+        ro.callees("definitely_missing_symbol_xyz", 2, 20)?
+            .is_empty()
+    );
+    assert!(
+        ro.impact("definitely_missing_symbol_xyz", 3)?
+            .matched_symbols
+            .is_empty()
+    );
     assert!(ro.callers("deleted_fn", 1, 20)?.is_empty());
 
     for depth in 1..=4 {
@@ -299,13 +331,19 @@ fn l1_store_equals_resident_and_strict_ro_across_scenarios() -> Result {
         }],
         ..Default::default()
     };
-    assert_eq!(impact_diff(store, &diff_req)?, impact_diff(resident, &diff_req)?);
+    assert_eq!(
+        impact_diff(store, &diff_req)?,
+        impact_diff(resident, &diff_req)?
+    );
 
     let pack_req = ContextRequestV2 {
         files: vec!["src/core.rs".into()],
         ..Default::default()
     };
-    assert_eq!(context_pack(store, &pack_req)?, context_pack(resident, &pack_req)?);
+    assert_eq!(
+        context_pack(store, &pack_req)?,
+        context_pack(resident, &pack_req)?
+    );
 
     let blast_req = BlastRequest {
         targets: vec!["helper".into(), "Service".into()],
@@ -317,7 +355,10 @@ fn l1_store_equals_resident_and_strict_ro_across_scenarios() -> Result {
     );
 
     let arch_req = ArchitectureRequest::default();
-    assert_eq!(architecture_slice(store, &arch_req)?, architecture_slice(resident, &arch_req)?);
+    assert_eq!(
+        architecture_slice(store, &arch_req)?,
+        architecture_slice(resident, &arch_req)?
+    );
 
     assert_eq!(fingerprint(&ro)?, fp_before);
     Ok(())
@@ -351,7 +392,8 @@ fn l1_multi_worktree_isolation_and_over_64_group_promotion() -> Result {
             &wt1_path,
             &format!("src/m{i:02}.rs"),
             &if i == 0 {
-                "pub fn chain0() -> i32 { 100 }\npub fn alpha_wt_one_only() -> i32 { 1 }\n".to_owned()
+                "pub fn chain0() -> i32 { 100 }\npub fn alpha_wt_one_only() -> i32 { 1 }\n"
+                    .to_owned()
             } else {
                 format!(
                     "pub fn chain{i}() -> i32 {{ crate::m{:02}::chain{}() + 1 }}\n",
@@ -367,7 +409,8 @@ fn l1_multi_worktree_isolation_and_over_64_group_promotion() -> Result {
             &wt2_path,
             &format!("src/m{i:02}.rs"),
             &if i == 0 {
-                "pub fn chain0() -> i32 { 200 }\npub fn zebra_wt_two_only() -> i32 { 2 }\n".to_owned()
+                "pub fn chain0() -> i32 { 200 }\npub fn zebra_wt_two_only() -> i32 { 2 }\n"
+                    .to_owned()
             } else {
                 format!(
                     "pub fn chain{i}() -> i32 {{ crate::m{:02}::chain{}() + 2 }}\n",
@@ -420,7 +463,10 @@ fn l1_multi_worktree_isolation_and_over_64_group_promotion() -> Result {
 #[test]
 fn l1_512_inheritance_truncation_matches_resident() -> Result {
     let mut f = Fixture::new()?;
-    f.write("src/base.ts", "export interface BaseIfc { id(): number; }\n")?;
+    f.write(
+        "src/base.ts",
+        "export interface BaseIfc { id(): number; }\n",
+    )?;
     for i in 0..530 {
         f.write(
             &format!("src/impls/c{i:04}.ts"),
