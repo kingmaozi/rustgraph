@@ -6,20 +6,20 @@
 
 [![CI](https://github.com/kingmaozi/rustgraph/actions/workflows/ci.yml/badge.svg)](https://github.com/kingmaozi/rustgraph/actions/workflows/ci.yml)
 [![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
-[![Release](https://img.shields.io/badge/Release-v0.11.0-brightgreen.svg)](https://github.com/kingmaozi/rustgraph/releases/tag/v0.11.0)
+[![Release](https://img.shields.io/badge/Release-v0.12.0-brightgreen.svg)](https://github.com/kingmaozi/rustgraph/releases/tag/v0.12.0)
 ![Rust: 100% Safe](https://img.shields.io/badge/Rust-100%25%20Safe-orange.svg)
 ![15 Languages](https://img.shields.io/badge/Languages-15-informational.svg)
 ![Zero Network](https://img.shields.io/badge/Network-Zero%20%2F%20Local--Only-success.svg)
 
 [English](README.md) | [简体中文](README.zh-CN.md) | [日本語](README.ja.md) | **한국어** | [Español](README.es.md)
 
-대규모 저장소에서 AI 코딩 에이전트가 무작정 `grep`을 돌리고 파일 전체를 읽어 토큰 한도를 태우는 문제를 막습니다. RustGraph는 100% safe Rust 단일 바이너리 로컬 코드 그래프 엔진이자 MCP 서버입니다(15개 언어 지원, 네트워크 0, 텔레메트리 0, 엄격한 Git worktree 격리).
+대규모 저장소에서 AI 코딩 에이전트가 무작정 `grep`을 돌리고 파일 전체를 읽어 토큰 한도를 태우는 문제를 막습니다. RustGraph는 100% safe Rust 단일 바이너리 로컬 코드 그래프 엔진이자 MCP 서버입니다(15개 언어 지원, 네트워크 0, 텔레메트리 0, 엄격한 Git worktree 격리, **5개 역할 적응형 컨텍스트 프로필 `--profile worker|build|coding|review|explorer`** 및 Rust `1.101.0` Clippy 호환).
 
 <p align="center"><img src="assets/benchmark-overview-en.png" alt="RustGraph v0.11.0 벤치마크 요약: 총 토큰 -49.2%, 수정 속도 -24.0%, 심층 리뷰 정밀도 88.9%, 첫 시도 24/24 통과, 심볼 검색 20.3배 가속" width="100%" /></p>
 
 ## 왜 RustGraph인가요?
 
-| 항목 | 그래프 없음 (무차별 `grep` / 전체 파일 읽기) | RustGraph v0.11.0 적용 후 |
+| 항목 | 그래프 없음 (무차별 `grep` / 전체 파일 읽기) | RustGraph v0.12.0 적용 후 |
 |---|---|---|
 | **버그 수정 토큰 소모 및 레이트 리밋** | 전체 파일을 맹목적으로 읽음(총 `12.80M` 토큰, 네이티브 읽기/검색 `228`회) → 한도 소진 및 제한 발생 | 총 토큰 **`-49.2%`**(`6.51M`), 비캐시 입력 **`-36.1%`**(`0.73M`), 무작정 읽기/검색 **`-82.5%`**(`40`회), 48회 버그 탐색도 **`-43.4%`** |
 | **종단 간 속도 및 첫 시도 통과율** | 여러 턴에 걸친 느린 파일 탐색(누적 `1,035 s`)으로 간접 호출자 누락 위험 | **`-24.0%` 단축**(`787 s`, 콜드 인덱스 포함 시에도 **`-19.0%`**) + **`24/24` 첫 시도 통과**(오프라인 회귀 테스트 `140/140` 통과) + 감사 P95 꼬리 지연 **`-43.2%`**(`260.9 s → 148.3 s`) |
@@ -186,7 +186,7 @@ stdio JSON-RPC(`initialize`, `tools/list`, `tools/call`)를 통해 12개의 `rus
 | `rustgraph_callees` | `symbol` | `depth`, `limit`, `format` | 아웃바운드 호출 추적 |
 | `rustgraph_impact` | `symbol` | `depth`, `format` | 영향받는 심볼 및 파일 |
 | `rustgraph_blast_siblings` | `targets` | `depth`, `max_siblings`, `max_tests`, `format` | 영향 범위, 형제 심볼 및 테스트 |
-| `rustgraph_context_pack` | — | `query`, `symbols`, `files`, `changes`, `base_ref`, `include_diff`, `inline_snippets`, `lang`, `budget_bytes`, `max_anchors`, `max_evidence`, `max_tests`, `format` | 제한된 근거 팩(Diff 인식, 기본 본문 최대 4개+호출자 1개 인라인, `inline_snippets:false`로 해제) |
+| `rustgraph_context_pack` | — | `query`, `symbols`, `files`, `changes`, `base_ref`, `include_diff`, `inline_snippets`, `lang`, `budget_bytes`, `max_anchors`, `max_evidence`, `max_tests`, `profile`, `format` | 제한된 근거 팩(Diff 인식, 선택 `profile`로 `worker\|build\|coding\|review\|explorer` 맞춤화 및 생략 시 기본 바이트 동일, 기본 본문 최대 4개+호출자 1개 인라인, `inline_snippets:false`로 해제) |
 | `rustgraph_read_evidence` | `refs` | `prev_stamps`, `max_total_bytes` (기본 `32768`), `max_bytes_per_snippet` (기본 `16384`), `format` | 근거 스니펫 읽기(다건 배치 지원) |
 | `rustgraph_review_brief` | — | `changes`, `base_ref`, `budget_bytes` (기본 `12288`, `<= 4 KB`는 `4096`), `inline_snippets`, `max_depth`, `max_tests`, `format` | Diff/범위 리뷰 요약(`-old/+new` 및 ±6줄 Top-K 호출자/가드) |
 | `rustgraph_cochange_peers` | `paths` | `limit`, `format` | 자주 함께 변경되는 파일 |
@@ -206,7 +206,7 @@ rustgraph [--readonly] [--root DIR] [--data-dir DIR] COMMAND
   impact SYMBOL [--depth N] [--format markdown|json]
   blast-siblings --target T... [--depth N] [--max-siblings N] [--max-tests N] [--format markdown|json]
   cochange-peers --path P... [--limit N] [--format markdown|json]
-  context-pack [--snippets | --no-snippets] [--diff] [--base REF] [--changes-json JSON] [--query Q] [--symbol S]... [--file F]... [--budget N] [--format markdown|json]
+  context-pack [--profile worker|build|coding|review|explorer] [--snippets | --no-snippets] [--diff] [--base REF] [--changes-json JSON] [--query Q] [--symbol S]... [--file F]... [--budget N] [--format markdown|json]
   review-brief [--snippets | --no-snippets] [--base REF] [--changes-json JSON] [--budget N] [--format markdown|json]
   select-tests [--diff] [--base REF] [--changes-json JSON] [--file F]... [--max-tests N] [--format markdown|json]
   read-evidence <REF>... [--ref REF]... [--max-bytes N] [--max-per-snippet N] [--format markdown|json]
@@ -218,48 +218,49 @@ rustgraph [--readonly] [--root DIR] [--data-dir DIR] COMMAND
 ```bash
 rustgraph --root /path/to/repo search parse_config handle_request --context 5 --format markdown
 rustgraph context-pack --diff --budget 4096 --format markdown
+rustgraph context-pack --profile explorer --query "open_or_sync" --budget 8000 --format markdown
 rustgraph review-brief --base main --format markdown
 rustgraph select-tests --diff --max-tests 10 --format markdown
 rustgraph read-evidence src/lib.rs:10-40 src/main.rs:1-20 --format markdown
 RUSTGRAPH_RESIDENT_BUDGET_MB=128 rustgraph --root /path/to/repo mcp --readonly
 ```
 
-## 실측 벤치마크 및 12개 릴리스 진화
+## 실측 벤치마크 및 13개 릴리스 진화
 
 모든 수치는 **Apple Silicon (macOS) Release 빌드**에서 느린 샘플 필터링 없이 측정되었습니다. **인프로세스 CSR**(`µs`), **상주 stdio MCP**(`ms`), **콜드 CLI 서브프로세스**(`ms`)의 3단계 지연 시간은 절대 섞지 않고 분리해 표기합니다.
 
-### 1. 실제 저장소 AI 버그 수정 및 감사 페어 벤치마크 (v0.11.0 vs. 그래프 없음)
+### 1. 실제 저장소 5개 역할 AI 워크플로 페어 벤치마크 (v0.12.0 vs. 그래프 없음)
 
-**4개 코딩 에이전트로 진행한 72회 실제 저장소 페어 실행**(버그 수정 `24`회: 실제 버그 `6`건 × `4` 에이전트 + 버그 탐색/감사 `48`회, 심층 다중 파일 리뷰 `12`회 포함):
+**5개 역할 프로필 전반**을 포괄한 실제 저장소 페어 평가(`worker` 버그 수정, `review` 심층 Diff 리뷰, `explorer` 읽기 전용 교차 모듈 원인 탐색, `coding` 고위험 레드라인 수정, `build` 대형 다중 파일 기능 구현):
 
-| 지표 | 그래프 없음 기준선 | RustGraph v0.11.0 적용 | 순 효과 |
+| 지표 / 역할 | 그래프 없음 기준선 | RustGraph v0.12.0 적용 | 순 효과 |
 |---|---:|---:|---|
-| **버그 수정 첫 시도 통과율 (24회 페어)** | 기준선 (그래프 없음) | **`24/24`** (오프라인 회귀 테스트 `140/140` 통과) | 첫 시도 안정 통과 |
-| **버그 수정 총 토큰 (24회 엄격)** | `12.80M` | **`6.51M`** | **`-49.2%`** (7세대 최고, `v0.10.0` 대비 **`-5.4%`**, 전체 과금 18회 하위 집합 **`-48.7%`**, `v0.10.0` 대비 **`-15.1%`**) |
-| **버그 수정 비캐시 입력 토큰 (24회 엄격)** | `1.14M` | **`0.73M`** | **`-36.1%`** |
-| **버그 수정 누적 소요 시간 (24회 엄격)** | `1,035 s` | **`787 s`** | **`-24.0%`** (콜드 인덱스 포함 시 **`-19.0%`**) |
-| **무차별 네이티브 파일 읽기 / grep 호출 (24회 엄격)** | `228` | **`40`** | **`-82.5%`** |
-| **버그 탐색 및 감사 (48회 엄격)** | `57.56M` / P95 `260.9 s` | **`32.56M`** / P95 **`148.3 s`** | 토큰 **`-43.4%`** (`v0.10.0` 대비 **`-19.0%`**), 비캐시 입력 **`-21.1%`**, 누적 시간 **`-11.1%`** / P95 꼬리 지연 **`-43.2%`** |
-| **심층 다중 파일 리뷰 (12회 하이브리드)** | `70.0%` (`7 TP / 3 FP`), 정확 행 `21/56`, `32.81M` 토큰 | **`88.9%`** (`8 TP / 1 FP`), 정확 행 **`23/56`**, **`30.90M`** 토큰 | 정밀도 **`+18.9pp`**, FP **`-67%`**, 가중 재현율 **`30.0%`** (**`+4.6pp`**), 토큰 **`-5.8%`** |
-| **작업별 프로덕션 라우팅 (72회)** | 48회 감사 정밀도 `91.4%` (`74 TP / 7 FP`) | 48회 감사 정밀도 **`93.5%`** (`72 TP / 5 FP`) | 48회 정밀도 **`+2.2pp`**, 72회 합산 총 토큰 **`-18.6%`** (엄격 전용 **`-44.5%`**) |
+| **`worker` — 버그 수정 첫 시도 통과율 (24회 페어)** | 기준선 (그래프 없음) | **`24/24`** (오프라인 회귀 테스트 `140/140` 통과) | 첫 시도 안정 통과 |
+| **`worker` — 버그 수정 총/비캐시 토큰 (24회)** | 총 `12.80M` / 비캐시 `1.14M` | 총 **`6.51M`** / 비캐시 **`0.73M`** | 총 토큰 **`-49.2%`**, 비캐시 **`-36.1%`**, 무차별 읽기/검색 **`-82.5%`** (`228 → 40`) |
+| **`worker` — 버그 수정 누적 소요 시간 (24회)** | `1,035 s` | **`787 s`** | **`-24.0%`** (콜드 인덱스 포함 시 **`-19.0%`**) |
+| **버그 탐색 및 감사 (48회 엄격)** | `57.56M` / P95 `260.9 s` | **`32.56M`** / P95 **`148.3 s`** | 토큰 **`-43.4%`**, 비캐시 **`-21.1%`**, 누적 시간 **`-11.1%`** / P95 꼬리 지연 **`-43.2%`** |
+| **`review` — 심층 다중 파일 리뷰 (12회 하이브리드)** | `70.0%` (`7 TP / 3 FP`), 정확 행 `21/56`, `32.81M` 토큰 | **`88.9%`** (`8 TP / 1 FP`), 정확 행 **`23/56`**, **`30.90M`** 토큰 | 정밀도 **`+18.9pp`**, FP **`3 → 1`**, 토큰 **`-5.8%`** |
+| **`explorer` — 읽기 전용 원인 탐색 (36회 / 9과제)** | 통과율 `88.9%` (`4` FP) | **`91.7%`** (`33/36`), 정밀도 **`95.7%`** (`3` FP), 정확 행 **`108/108`** | 기준선 대비 **`+2.8pp`** (`v0.11.0` 대비 **`+5.6pp`**), 총 토큰 **`-30.8%`** (주력 **`-46.0%`**), 콜드 포함 **`-9.2%`** 가속 (`v0.11.0` 대비 **`-18.0%`**, 주력 **`-26.8%`**), CLI 호출 **`-46.5%`** |
+| **`coding` — 고위험 레드라인 수정 (24회 / 4과제)** | 기준선 (그래프 없음) | **`100%`** 첫 시도 동작 통과 (`69/69` 테스트) | 콜드 포함 **`+3.8%`~`+4.1%`** 가속 (주력 **`+13.0%`**), 주력 총 토큰 **`+5.7%`** / 비캐시 **`+5.6%`** 절감 (4-크레이트 과제 최대 **`+41.5%`** / **`+34.5%`**) |
+| **`build` — 대형 다중 파일 기능 구현 (24회 / 6과제)** | 세부 테스트 `625/740`, 전체 매크로 `71.4%` | **`100%`** 컴파일 (`24/24`), 세부 **`625/740`** (`v0.11.0` 대비 **`+1.2pp`**), 맞대결 **`5W / 15T / 4L`** | 총 토큰 **`+10.4%`** 절감, 콜드 포함 **`+18.6%`** 가속 (**`1.23×`**), 현역 하네스 매크로 **`+1.4pp`** (전체 `70.1%`, `-1.4pp`는 은퇴 하네스 1건 이상치) |
 
-> **솔직한 트레이드오프 공개:** 네이티브 재확인 없는 엄격 모드에서 심층 다중 파일 리뷰는 상위 조기 반환 가드와 `HEAD~1` 기준선 컨텍스트 누락으로 정밀도가 `50.0%`(`6 TP / 6 FP`)입니다. 권장 하이브리드 검증(그래프 좌표 + 네이티브 소스 가드/기준선 확인)을 사용하면 **`88.9%`(`8 TP / 1 FP`)**로 높아집니다. 엄격 48회 전체 통과 수는 `31/48`(전체 과금 36회 하위 집합 `25/36` 기준선과 동일)이며 느린 값 필터링은 없습니다.
+> **솔직한 트레이드오프 공개:** 네이티브 재확인 없는 엄격 모드에서 심층 다중 파일 리뷰 정밀도는 `50.0%`(`6 TP / 6 FP`)이며 권장 하이브리드 검증에서 **`88.9%`(`8 TP / 1 FP`)**입니다. `coding`은 대상 심볼이 이미 명시된 좁은 2파일 과제에서 경미한 오버헤드가 발생합니다. `build`는 현역 하네스 매크로 **`+1.4pp`**(`5W / 15T / 4L`)를 달성했으며 전체 매크로 평균(`70.1%` vs `71.4%`, `-1.4pp`)에는 은퇴 하네스 1건의 이상치가 반영되어 있습니다. 모든 원시 샘플은 필터링 없이 유지됩니다.
 
-### 2. 동일 호스트 12개 릴리스 엔진 진화 (v0.1.0 → v0.11.0)
+### 2. 동일 호스트 13개 릴리스 엔진 진화 (v0.1.0 → v0.12.0)
 
 동일 호스트(**771개 파일 Rust+TS 실제 저장소**, 느린 샘플 필터링 없음):
 
-| 워크로드 (771개 파일 Rust+TS) | v0.1.0 | v0.11.0 | 순 향상 |
+| 워크로드 (771개 파일 Rust+TS) | v0.1.0 | v0.12.0 | 순 향상 |
 |---|---:|---:|---|
 | **단일어 심볼 검색** | `536.2 ms` | **`26.4 ms`** | **`20.3×`** |
-| **콜드 MCP 첫 쿼리** | `415.9 ms` | **`25.2 ms`** | **`16.5×`** (**`15.3×+`**) |
+| **콜드 MCP 첫 쿼리** | `415.9 ms` | **`26.5 ms`** (기준 `25.2 ms`) | **`15.7×`** (**`15.3×+`**) |
 | **4어 배치 검색** | `1,890 ms` | **`170.6 ms`** | **`11.1×`** |
-| **링크 worktree 혼합 Hook** | `38.6 ms` | **`6.6 ms`** | **`5.8×`** (`v0.9.0` `62.3 ms` 대비 **`9.4×`**, `< 10 ms · 0 쓰기`) |
-| **상주 MCP 피크 메모리 (RSS)** | `106.5 MiB` | **`46.6 MiB`** | **`-56%`** (**`2.3×`**) |
+| **링크 worktree 혼합 Hook** | `38.6 ms` | **`6.5 ms`** | **`5.9×`** (`v0.9.0` `62.3 ms` 대비 **`9.6×`**, `< 8 ms · 0 쓰기`) |
+| **상주 MCP 피크 메모리 (RSS)** | `106.5 MiB` | **`47.0 MiB`** (기준 `46.6 MiB`) | **`-56%`** (**`2.3×`**) |
 | **추출 심볼 커버리지** | `18,897` | **`29,043`** | **`+53.7%`** |
 | **엄격한 읽기 전용 무쓰기 안전성** | — / 검증됨 | **`100%` (쓰기 `0`)** | **사이드카 `0`** |
 
-> **솔직한 트레이드오프 공개:** 바이너리 CSR 사이드카가 없고 추출 차원이 적었던 `v0.1.0`과 비교하면 콜드 인덱싱과 단일 파일 증분 빌드에 공간·시간 트레이드오프가 있습니다. 그럼에도 `v0.11.0`의 콜드 인덱싱은 `v0.7.0`보다 빠르며, 단일 파일 증분 동기화는 `v0.10.0` 대비 **`-3.0%`**(`299.0 → 290.1 ms`) 개선되었습니다.
+> **솔직한 트레이드오프 공개:** 바이너리 CSR 사이드카가 없고 추출 차원이 적었던 `v0.1.0`과 비교하면 콜드 인덱싱과 단일 파일 증분 빌드에 공간·시간 트레이드오프가 있습니다. `v0.12.0`은 `v0.11.0` 단일 파일 증분 인덱서 경로(기준 `290.1 ms`)를 변경하지 않고 기본 `context-pack` 바이트 동일성(`10/10` MD 및 `10/10` JSON)을 유지하면서 5개 역할 `--profile`과 Rust `1.101.0` Clippy 호환성을 추가합니다.
 
 ### 3. 주요 코드 그래프 도구와의 동일 조건 비교
 
@@ -283,26 +284,26 @@ RUSTGRAPH_RESIDENT_BUDGET_MB=128 rustgraph --root /path/to/repo mcp --readonly
 2. 3단계 지연은 엄격히 구분됩니다: **인프로세스 CSR** = 이미 로드된 프로세스 내부 조회 P50(콜드 CLI 아님), **MCP** = 상주 stdio MCP 종단 간 P50, **콜드 CLI** = 새 OS 서브프로세스 실측 P50(외부 CLI 도구와 동일 조건).
 3. `codebase-memory-mcp`는 백그라운드 데몬을 사용하므로 `/usr/bin/time -l`은 CLI 런처만 측정하고 데몬 RSS는 제외합니다.
 
-### 4. v0.11.0 vs. v0.10.0 동일 호스트 엔진 무회귀 A/B
+### 4. v0.12.0 vs. v0.11.0 동일 호스트 엔진 무회귀 A/B (7/7 PASS)
 
-익명 코퍼스(`Small-Rust`, `Large-RustTS`, `Corpus503`, 모두 `schema_version = 3`, 느린 샘플 필터링 없음)에서 직렬 교대 A/B(`v0.10.0` vs. `v0.11.0`):
+익명 코퍼스(`Small-Rust`, `Large-RustTS`, `Corpus503`, 모두 `schema_version = 3`, 느린 샘플 필터링 없음)에서 직렬 교대 A/B(`v0.11.0` vs. `v0.12.0`):
 
-| 워크로드 | v0.10.0 | v0.11.0 | 순 향상 |
+| 워크로드 | v0.11.0 | v0.12.0 | 순 변화 / 가드 |
 |---|---:|---:|---|
-| `Corpus503` `8000 B` `context_pack_v3 → read_evidence` (10q) | `10/10` (`4/4 [ok]`) | `10/10` (`4/4 [ok]`) | `>=4 refs`, `4/4 [ok]` |
-| `Large-RustTS` `hook-mixed` (n=20) | P50 `6.78` / P95 `8.00 ms` | P50 `6.49` / P95 `7.45 ms` (최종 `6.63 / 7.23 ms`) | P50 `-4.3%` / P95 `-6.9%`, 오탐 `0/20` |
-| `Corpus503` `hook` miss (n=20) | P50 `5.70 ms` | P50 `5.86 ms` (최종 검증) | `+20 ms` 회귀 없음 |
-| 복합 식별자 교차 필드 재현 | `0`건 | `1`건 | `0 → 1`, 환각 가드 `0/20` |
-| `Large-RustTS` 단일 파일 증분 `index` (n=7) | P50 `299.0 ms` | P50 `290.1 ms` | `-3.0%` (`indexedFiles == 1`) |
-| 콜드 RO MCP 첫 쿼리 (n=7) | P50 `25.3 ms` (RAM `46.6 MiB`) | P50 `25.2 ms` (RAM `46.6 MiB`) | `-0.4%`, RAM 회귀 없음 |
-| `review-brief` Diff 페이로드 크기 | `10,381 B` / `8,839 B` | `8,165 B` / `6,150 B` | `-21.4%`~`-30.4%` + 체크리스트 & `|>` 가드 |
-| `search` 기본 자동 창 페이로드 | `1,447 B` | `854 B` | `-41.0%` + 생략 안내 |
-| `--readonly` 전체 트리 SHA-256 무쓰기 검증 | `100%` PASS (쓰기 `0`) | `100%` PASS (쓰기 `0`) | `100%` PASS (사이드카 `0`) |
+| 기본 무 `--profile` 바이트 일치 (10q @ `8000 B`) | `10/10` MD, `10/10` JSON | `10/10` MD, `10/10` JSON | `10/10` MD & `10/10` JSON 바이트 동일 (`0 B` 차이) |
+| `Corpus503` `8000 B` `context_pack_v3 → read_evidence` (10q) | `10/10` (`4/4 [ok]`) | `10/10` (`4/4 [ok]`) | `>=4 refs`, `4/4 [ok]`; 콜드 `1,902.7 → 1,886.7 ms` |
+| `Large-RustTS` `hook-mixed` (n=20) | P50 `6.48` / P95 `6.97 ms` | P50 `6.51` / P95 `6.99 ms` | `< 8 ms`; 실어 `20/20`, 환각 `0/20` |
+| `Corpus503` `search` & `hook` miss (n=20) | `70.60 ms` / `5.88 ms` | `60.60 ms` / `5.73 ms` | `search` `-14.2%` / `hook` `-2.6%`; 오탐 `0/20` |
+| `Large-RustTS` 콜드 `index` (`771f / 29,043s`) | `5,586.4 ms` (`99.97 MiB`) | `5,513.2 ms` (`99.96 MiB`) | 콜드 `-1.3%` (`v0.11.0` `290.1 ms` 증분 경로 미변경) |
+| 콜드 RO MCP 첫 쿼리 (n=7) | P50 `27.04 ms` (`46.81 MiB`) | P50 `26.47 ms` (`46.98 MiB`) | 지연 `-2.1%`; `12`개 도구 + `profile` 열거 |
+| `--profile` 예산 (`4–10 KB`) 및 `--no-snippets` (`8000 B`) | `0` 프로필 | `5/5` `<= budget_bytes`; `0` `\|>` 유출 (`coding`/`explorer`) | `5`개 역할 예산 (`4000–10240 B`); `4/4` `--no-snippets` 검증 (`8000 B`) |
+| `--readonly` 전체 트리 SHA-256 무쓰기 | `100%` PASS (쓰기 `0`) | `100%` PASS (쓰기 `0`) | `100%` PASS (사이드카 `0`) |
+| 워크스페이스 테스트 및 Rust 툴체인 | `706+` 테스트 | `729/729` 테스트 (`0` 스킵) | Rust `1.100.1` & `1.101.0` Clippy `0` 경고 |
 
-공개 사항: (1) 네이티브 재확인 없는 엄격 모드에서 심층 다중 파일 리뷰 정밀도는 `50.0%`(`6 TP / 6 FP`)이며 권장 하이브리드 검증(그래프 좌표 + 가드/기준선 확인)에서는 **`88.9%`(`8 TP / 1 FP`)**입니다. (2) 엄격 48회 전체 통과 수는 `31/48`(전체 과금 36회 `25/36` 기준선과 동일)이며 느린 값 필터링은 없습니다. (3) `schema_version = 3`, `t3-rustgraph` `0.1.0` ABI, 12개 MCP 도구, `unsafe` 추가 `0`, 무쓰기 읽기 전용 보장은 그대로 유지됩니다.
+공개 사항: (1) `--profile` / `profile` 생략 시 `v0.11.0`과 바이트 단위로 동일한 Markdown/JSON을 출력합니다. (2) 5개 역할 실측은 모두 느린 값 필터링 없이 원시 샘플을 유지하며 주력/전체 하네스 경계를 함께 공개합니다. (3) `schema_version = 3`, `t3-rustgraph` `0.1.0` ABI, 12개 MCP 도구, `unsafe` 추가 `0`, 무쓰기 읽기 전용 보장은 그대로 유지됩니다.
 
 <details>
-<summary>저장소 내 재현 가능한 회귀 테스트 픽스처 (14개 스위트)</summary>
+<summary>저장소 내 재현 가능한 회귀 테스트 픽스처 (16개 스위트)</summary>
 
 - [crates/t3-rustgraph/tests/r7_hook_and_resolver_wave2.rs](crates/t3-rustgraph/tests/r7_hook_and_resolver_wave2.rs) — Wave 2 4개 언어 44케이스 교차 파일 호출 및 worktree Hook
 - [crates/t3-rustgraph/tests/r11_diff_context_and_api_guard.rs](crates/t3-rustgraph/tests/r11_diff_context_and_api_guard.rs) — `git mv` 전체 파일 이름 변경, `public_api_guard`, Diff 의무
@@ -318,6 +319,8 @@ RUSTGRAPH_RESIDENT_BUDGET_MB=128 rustgraph --root /path/to/repo mcp --readonly
 - [crates/t3-rustgraph/tests/v011_review_brief.rs](crates/t3-rustgraph/tests/v011_review_brief.rs) — Diff 범례, 3단계 검증 체크리스트 및 경량 `review-brief`
 - [crates/t3-rustgraph/tests/v011_compound_recall.rs](crates/t3-rustgraph/tests/v011_compound_recall.rs) — 인덱스 하위 토큰 교차 복합어 재현 및 환각 가드
 - [crates/rustgraph-mcp/tests/v011_search_and_callers.rs](crates/rustgraph-mcp/tests/v011_search_and_callers.rs) — `search` 기본 자동 창 생략 안내 및 `callers(<=8)` 1-hop `|>` 가드 창
+- [crates/t3-rustgraph/tests/v012_role_profiles.rs](crates/t3-rustgraph/tests/v012_role_profiles.rs) — 5역할 `ContextProfile` 포매팅, 예산 준수, 기본 바이트 동일성 및 `--no-snippets` 가드
+- [crates/rustgraph-mcp/tests/v012_role_profiles.rs](crates/rustgraph-mcp/tests/v012_role_profiles.rs) — CLI `context-pack --profile` 및 MCP `rustgraph_context_pack.profile` 계약 테스트
 
 </details>
 

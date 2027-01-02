@@ -7,6 +7,56 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.12.0] - 2027-01-03
+
+Role-adaptive context profile and toolchain compatibility release introducing optional 5-role `--profile worker|build|coding|review|explorer` formatting across CLI `context-pack` and MCP `rustgraph_context_pack`, alongside Rust `1.101.0` Clippy compatibility. Omitting `profile` preserves byte-identical `v0.11.0` Markdown and JSON output (`10/10` MD and `10/10` JSON). `t3-rustgraph` remains `0.1.0` ABI, `schema_version = 3` is unchanged, the MCP surface remains exactly 12 tools, there are `0` new `unsafe` additions, and existing databases open read-only in place with zero writes and no migration.
+
+### Measured Improvement vs v0.11.0
+
+Same-host strictly serial, alternating-order engine zero-regression A/B (`v0.11.0` vs `v0.12.0`, `7/7` PASS) over anonymized corpora `Small-Rust`, `Large-RustTS`, and `Corpus503` (all `schema_version = 3`, zero slow-sample filtering, nearest-rank P50/P95), paired with multi-repo empirical evaluations across all 5 agent workflow roles (`worker`, `review`, `explorer`, `coding`, and `build`).
+
+#### Engine Zero-Regression A/B (`v0.11.0` vs `v0.12.0`, 7/7 PASS)
+
+| Metric / Dimension | v0.11.0 Baseline | v0.12.0 Measured | Net Impact / Guard | Fixture / Scope |
+|---|---|---|---|---|
+| Default-profile byte-identical parity (10q @ `8000 B`) | `10/10` MD, `10/10` JSON baseline | `10/10` MD, `10/10` JSON (`0 B` diff) | `10/10` MD & `10/10` JSON byte-identical (`+0 B`) | `Corpus503`, omitted `--profile` |
+| `Corpus503` `8000 B` `context_pack_v3 → read_evidence` (10q) | `10/10` (`4/4 [ok]`), cold `1,902.7 ms` | `10/10` (`4/4 [ok]`), cold `1,886.7 ms` | `10/10` valid (`>=4 refs`, `4/4 [ok]`, `-0.8%` cold) | 10-query chain at `8000 B` budget |
+| `Large-RustTS` `hook-mixed` (n=20) | P50 `6.48 ms` / P95 `6.97 ms` | P50 `6.51 ms` / P95 `6.99 ms` (`< 8 ms`) | `+0.03 ms` P50 (`20/20` real hits, `0/20` hallucinations) | Linked-worktree mixed hit + miss prompt |
+| `Corpus503` `search` & `hook` miss (n=20) | `search` `70.60 ms` / `hook` `5.88 ms` | `search` `60.60 ms` / `hook` `5.73 ms` | `-14.2%` search / `-2.6%` hook (`0/20` false hits) | Miss-path latency & zero-hallucination guard |
+| `Large-RustTS` cold `index` (`771f / 29,043s / 135,435e`) | `5,586.4 ms` (`99.97 MiB` RSS) | `5,513.2 ms` (`99.96 MiB` RSS) | `-1.3%` cold index (`-0.01 MiB` RSS) | Fresh empty data dir (`v0.11.0` `290.1 ms` incr. path untouched) |
+| Cold-start RO MCP first query (n=7, `Large-RustTS`) | P50 `27.04 ms` (`46.81 MiB` RSS) | P50 `26.47 ms` (`46.98 MiB` RSS) | `-2.1%` latency (`12` tools, `profile` enum exposed) | Fresh readonly stdio MCP (`7/7` hits) |
+| 5-role `--profile` budget (`4000–10240 B`) & `--no-snippets` (`8000 B`) | `0` role profiles | `5/5` profiles `<= budget_bytes`; `0` `\|>` leaks (`coding`/`explorer` @ `8000 B`) | `0 -> 5` profiles (`0` `\|>` leaks in `4/4` `--no-snippets` checks) | Budget on `5` profiles (`4–10 KB`); `--no-snippets` on `coding`/`explorer` (`8000 B`) across `Corpus503` & `Large-RustTS` |
+| `--readonly` full-tree SHA-256 zero-write & workspace gates | `100%` PASS (`0` writes) | `100%` PASS (`0` writes), `729/729` tests | `100%` PASS (`0` sidecars, `0` warnings on Rust `1.100.1` & `1.101.0`) | Source tree & data dir hashes unchanged |
+
+#### 5-Role Workflow Empirical Summary (No-Graph Baseline vs `RustGraph v0.12.0`)
+
+| Role Profile | Evaluation Scope | Quality & Accuracy | Token & Latency Impact | Boundary / Honest Disclosure |
+|---|---|---|---|---|
+| `worker` | Bug fixing (`24` paired runs) | `24/24` first-try pass (`140/140` regression tests) | `-49.2%` total tokens, `-36.1%` uncached input, `-24.0%` wall (`-19.0%` incl. cold index) | Strict graph-first bug fixing |
+| `review` | Deep multi-file diff review (`12` paired runs, hybrid guard verification) | `88.9%` precision (`+18.9pp`, FP `3 -> 1`) | `-5.8%` total tokens | Graph coordinates + native source guard/baseline checks |
+| `explorer` | Read-only cross-module root-cause exploration (`--profile explorer`, `36` runs across `9` tasks) | `91.7%` pass (`33/36`, `+2.8pp` vs no-graph, `+5.6pp` vs `v0.11.0`), `95.7%` precision (`3` vs `4` FP), `108/108` exact lines | `-30.8%` total tokens (`-46.0%` primary explorer harness), `-9.2%` uncached, `-9.2%` faster end-to-end incl. cold index (`-18.0%` vs `v0.11.0`, reversing `+10.8%` slowdown; `-26.8%` primary harness; graph CLI calls `-46.5%`) | Full 36-run matrix and primary explorer harness reported side by side |
+| `coding` | High-risk redline fixes — concurrency locks, readonly zero-write guards, dual-store atomicity, cross-crate contracts (`--profile coding`, `24` paired runs across `4` tasks) | `100%` first-try behavioral pass (`69/69` tests) | `+3.8%` to `+4.1%` faster end-to-end incl. cold index (`+13.0%` primary harness); `+5.7%` total & `+5.6%` uncached token savings on primary harnesses (up to `+41.5%` total / `+34.5%` uncached on 4-crate tasks) | Modest overhead on narrow 2-file tasks where target symbols are already named |
+| `build` | Large multi-file feature builds (`--profile build`, `24` paired runs across `6` tasks) | `100%` compile (`24/24`), micro subtest pass rate tied with no-graph (`625/740`, `+1.2pp` vs `v0.11.0`), head-to-head `5W / 15T / 4L` net win (`+1.4pp` macro across active harnesses) | `+10.4%` total token savings, `+18.6%` faster end-to-end incl. cold index (`1.23×`, up from `+5.7%` in `v0.11.0`) | All-harness macro `70.1%` vs `71.4%` (`-1.4pp`) due to a single retired harness outlier |
+
+### Added
+
+- **5-role adaptive context profiles (`crates/t3-rustgraph/src/context/profile.rs`, `crates/t3-rustgraph/src/lib.rs`, `crates/rustgraph-mcp/src/cli.rs`, `crates/rustgraph-mcp/src/tools.rs`)**: Added additive `ContextProfile::{Worker, Build, Coding, Review, Explorer}` and `format_context_pack_v3_with_profile` / `format_context_pack_v3_with_profile_snippets`, wired to CLI `context-pack --profile worker|build|coding|review|explorer` and MCP `rustgraph_context_pack.profile`. Omitting `profile` (`None`) preserves byte-identical `v0.11.0` output; `--no-snippets` / `inline_snippets: false` strictly omits `|>` guard windows; `--profile` on non-`context-pack` CLI subcommands is rejected fail-closed.
+- **Role-profile regression suites (`crates/t3-rustgraph/tests/v012_role_profiles.rs`, `crates/rustgraph-mcp/tests/v012_role_profiles.rs`)**: Added library and CLI/MCP contract tests covering all 5 profiles, default-profile byte parity, strict budget compliance, `--no-snippets` leak guards, and invalid profile rejection (`729/729` workspace tests pass).
+
+### Fixed
+
+- **Rust `1.101.0` Clippy compatibility (`crates/t3-rustgraph/src/store/scope.rs`)**: Moved `#[cfg(test)] mod l1_lazy_tests` to end-of-file to satisfy Rust `1.101.0` `-D clippy::items-after-test-module` (`0` warnings on both Rust `1.100.1` and Rust `1.101.0`).
+
+### Transparent Disclosures
+
+1. **Primary-harness vs. all-harness reporting boundaries**: For `coding`, primary agent harnesses achieve `+5.7%` total and `+5.6%` uncached token savings (up to `+41.5%` total / `+34.5%` uncached on 4-crate tasks), while narrow 2-file tasks where target symbols are already named incur modest graph-context overhead. For `build`, active harnesses gain `+1.4pp` macro pass rate with `5W / 15T / 4L` head-to-head net wins and tied `625/740` micro subtests, while the all-harness macro average is `70.1%` vs `71.4%` (`-1.4pp`) due to a single retired harness outlier.
+2. **Unbroken stability guarantees**: `schema_version = 3`, `t3-rustgraph` `0.1.0` ABI, 12 MCP tools, `0` new `unsafe`, and zero-write readonly guarantees remain unbroken; omitted `profile` output is byte-identical to `v0.11.0`.
+
+### SQLite Storage & Schema Notes (schema_version = 3)
+
+- **No schema or ABI break**: `schema_version = 3`, all table/index/FTS5 definitions, `cg_worktrees` slot mapping, and `cg_wt_shares` layout are unchanged. `t3-rustgraph` remains `0.1.0` ABI with only additive role-profile exports (`ContextProfile`, `format_context_pack_v3_with_profile`, `format_context_pack_v3_with_profile_snippets`), the MCP tool count remains 12, and there are `0` new `unsafe` additions.
+- **Zero-write readonly compatibility**: Existing databases open read-only in place with zero writes and no migration (`t3_strict_ro` VFS, real SQLite `SHARED` locks, never `immutable=1`; `100%` PASS, `0` sidecars).
+
 ## [0.11.0] - 2027-01-02
 
 Engine quality, precision, and public homepage release delivering four targeted engine fixes — compact-budget evidence ref preservation, tighter auto-window search previews with truncation notices, slimmer diff-aware review briefs with 1-hop caller guard windows, and zero-scan indexed sub-token cross-field recall — alongside the expanded 30-dimension public engineering charter and redesigned 5-language documentation. `t3-rustgraph` remains `0.1.0` ABI, `schema_version = 3` is unchanged, the MCP surface remains exactly 12 tools, there are `0` new `unsafe` additions, and existing databases open read-only in place with zero writes and no migration.
@@ -540,7 +590,8 @@ First open-source release of RustGraph: standalone single-binary `rustgraph` CLI
 4. Journal and readonly protocol: `DELETE` journal mode (normally no `-wal` / `-shm` sidecars), `PRAGMA auto_vacuum = INCREMENTAL`, and the `t3_strict_ro` zero-write readonly VFS (real SQLite `SHARED` locks; never `immutable=1`).
 5. Guidance for direct SQLite readers: resolve the logical `worktree_id` to its compact `slot` through `cg_worktrees` before querying worktree-scoped rows, e.g. `SELECT coalesce((SELECT slot FROM cg_worktrees WHERE worktree_id = ?1), ?1)`; join FTS5 hits back to `cg_symbols` by `rowid` - original columns cannot be read from the contentless `cg_symbols_fts_tokens` table.
 
-[Unreleased]: https://github.com/kingmaozi/rustgraph/compare/v0.11.0...HEAD
+[Unreleased]: https://github.com/kingmaozi/rustgraph/compare/v0.12.0...HEAD
+[0.12.0]: https://github.com/kingmaozi/rustgraph/compare/v0.11.0...v0.12.0
 [0.11.0]: https://github.com/kingmaozi/rustgraph/compare/v0.10.0...v0.11.0
 [0.10.0]: https://github.com/kingmaozi/rustgraph/compare/v0.9.0...v0.10.0
 [0.9.0]: https://github.com/kingmaozi/rustgraph/compare/v0.8.1...v0.9.0

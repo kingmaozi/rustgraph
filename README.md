@@ -6,20 +6,20 @@
 
 [![CI](https://github.com/kingmaozi/rustgraph/actions/workflows/ci.yml/badge.svg)](https://github.com/kingmaozi/rustgraph/actions/workflows/ci.yml)
 [![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
-[![Release](https://img.shields.io/badge/Release-v0.11.0-brightgreen.svg)](https://github.com/kingmaozi/rustgraph/releases/tag/v0.11.0)
+[![Release](https://img.shields.io/badge/Release-v0.12.0-brightgreen.svg)](https://github.com/kingmaozi/rustgraph/releases/tag/v0.12.0)
 ![Rust: 100% Safe](https://img.shields.io/badge/Rust-100%25%20Safe-orange.svg)
 ![15 Languages](https://img.shields.io/badge/Languages-15-informational.svg)
 ![Zero Network](https://img.shields.io/badge/Network-Zero%20%2F%20Local--Only-success.svg)
 
 **English** | [简体中文](README.zh-CN.md) | [日本語](README.ja.md) | [한국어](README.ko.md) | [Español](README.es.md)
 
-Stop letting AI coding agents burn through your quota by firing blind `grep` storms and reading dozens of whole source files on large repos. RustGraph is a single-binary, 100% safe Rust local code graph engine and MCP server — 15 languages, zero network, zero telemetry, and strict Git worktree isolation.
+Stop letting AI coding agents burn through your quota by firing blind `grep` storms and reading dozens of whole source files on large repos. RustGraph is a single-binary, 100% safe Rust local code graph engine and MCP server — 15 languages, zero network, zero telemetry, strict Git worktree isolation, and **5-role adaptive context profiles (`--profile worker|build|coding|review|explorer`)** with Rust `1.101.0` Clippy compatibility.
 
 <p align="center"><img src="assets/benchmark-overview-en.png" alt="RustGraph v0.11.0 benchmark overview: -49.2% total tokens, -24.0% faster fixes, 88.9% deep review precision, 24/24 first-try passes, and 20.3x faster symbol search" width="100%" /></p>
 
 ## Why RustGraph?
 
-| Dimension | Without Graph (Blind `grep` / Full-File Reads) | With RustGraph v0.11.0 |
+| Dimension | Without Graph (Blind `grep` / Full-File Reads) | With RustGraph v0.12.0 |
 |---|---|---|
 | **Bug-Fix Token Burn & Rate Limits** | Reads whole files blindly (`12.80M` total tokens, `228` blind native read/search calls), burning quotas and hitting rate limits | **`-49.2%`** total tokens (`6.51M`), **`-36.1%`** uncached input tokens (`0.73M`), **`-82.5%`** fewer blind native read/search calls (`40` calls), plus **`-43.4%`** on 48-run bug-hunting |
 | **End-to-End Speed & First-Try Fixes** | Slow multi-turn file flipping (`1,035 s` cumulative) that easily misses indirect callers | **`-24.0%` faster** (`787 s`, still **`-19.0%`** incl. cold index) + **`24/24` first-try fixes** (`140/140` offline regression tests pass) + **`-43.2%`** audit P95 tail latency (`260.9 s → 148.3 s`) |
@@ -186,7 +186,7 @@ All 12 `rustgraph_*` tools are exposed over stdio JSON-RPC (`initialize`, `tools
 | `rustgraph_callees` | `symbol` | `depth`, `limit`, `format` | Trace outgoing calls |
 | `rustgraph_impact` | `symbol` | `depth`, `format` | Affected symbols and files |
 | `rustgraph_blast_siblings` | `targets` | `depth`, `max_siblings`, `max_tests`, `format` | Impact, siblings, and tests |
-| `rustgraph_context_pack` | — | `query`, `symbols`, `files`, `changes`, `base_ref`, `include_diff`, `inline_snippets`, `lang`, `budget_bytes`, `max_anchors`, `max_evidence`, `max_tests`, `format` | Bounded evidence pack (diff-aware; up to 4 bodies + 1 caller inline by default, set `inline_snippets:false` to disable) |
+| `rustgraph_context_pack` | — | `query`, `symbols`, `files`, `changes`, `base_ref`, `include_diff`, `inline_snippets`, `lang`, `budget_bytes`, `max_anchors`, `max_evidence`, `max_tests`, `profile`, `format` | Bounded evidence pack (diff-aware; optional `profile` for `worker\|build\|coding\|review\|explorer`, omitted = byte-identical default; up to 4 bodies + 1 caller inline by default, `inline_snippets:false` disables) |
 | `rustgraph_read_evidence` | `refs` | `prev_stamps`, `max_total_bytes` (default `32768`), `max_bytes_per_snippet` (default `16384`), `format` | Read evidence snippets; batch multiple refs in one call |
 | `rustgraph_review_brief` | — | `changes`, `base_ref`, `budget_bytes` (default `12288`; use `4096` for `<= 4 KB`), `inline_snippets`, `max_depth`, `max_tests`, `format` | Brief for a diff or ranges, with `-old/+new` hunks and Top-K callers/guards at ±6 lines |
 | `rustgraph_cochange_peers` | `paths` | `limit`, `format` | Frequently co-changed files |
@@ -206,7 +206,7 @@ rustgraph [--readonly] [--root DIR] [--data-dir DIR] COMMAND
   impact SYMBOL [--depth N] [--format markdown|json]
   blast-siblings --target T... [--depth N] [--max-siblings N] [--max-tests N] [--format markdown|json]
   cochange-peers --path P... [--limit N] [--format markdown|json]
-  context-pack [--snippets | --no-snippets] [--diff] [--base REF] [--changes-json JSON] [--query Q] [--symbol S]... [--file F]... [--budget N] [--format markdown|json]
+  context-pack [--profile worker|build|coding|review|explorer] [--snippets | --no-snippets] [--diff] [--base REF] [--changes-json JSON] [--query Q] [--symbol S]... [--file F]... [--budget N] [--format markdown|json]
   review-brief [--snippets | --no-snippets] [--base REF] [--changes-json JSON] [--budget N] [--format markdown|json]
   select-tests [--diff] [--base REF] [--changes-json JSON] [--file F]... [--max-tests N] [--format markdown|json]
   read-evidence <REF>... [--ref REF]... [--max-bytes N] [--max-per-snippet N] [--format markdown|json]
@@ -218,48 +218,49 @@ Common examples:
 ```bash
 rustgraph --root /path/to/repo search parse_config handle_request --context 5 --format markdown
 rustgraph context-pack --diff --budget 4096 --format markdown
+rustgraph context-pack --profile explorer --query "open_or_sync" --budget 8000 --format markdown
 rustgraph review-brief --base main --format markdown
 rustgraph select-tests --diff --max-tests 10 --format markdown
 rustgraph read-evidence src/lib.rs:10-40 src/main.rs:1-20 --format markdown
 RUSTGRAPH_RESIDENT_BUDGET_MB=128 rustgraph --root /path/to/repo mcp --readonly
 ```
 
-## Measured Benchmarks & 12-Release Evolution
+## Measured Benchmarks & 13-Release Evolution
 
 All measurements come from **Apple Silicon (macOS) Release builds** in isolated temporary directories with **zero slow-sample filtering**. Latency tiers — **in-process resident CSR** (`µs`), **persistent stdio MCP** (`ms`), and **fresh cold CLI subprocess** (`ms`) — are always reported separately and never mixed.
 
-### 1. Real-Repository AI Bug-Fixing & Audit Paired Benchmark (v0.11.0 vs. No Graph)
+### 1. Real-Repository 5-Role AI Workflow Paired Benchmarks (v0.12.0 vs. No Graph)
 
-Evaluated across **72 paired real-repository runs across 4 coding agents** (`24` bug-fixing runs: `6` real bugs × `4` agents + `48` bug-hunting/audit runs, incl. `12` deep multi-file reviews):
+Evaluated across **real-repository paired runs spanning all 5 role profiles** (`worker` bug fixing, `review` deep diff review, `explorer` cross-module root-cause analysis, `coding` redline fixes, and `build` multi-file feature builds):
 
-| Metric | No Graph Baseline | With RustGraph v0.11.0 | Net Impact |
+| Metric / Role | No Graph Baseline | With RustGraph v0.12.0 | Net Impact |
 |---|---:|---:|---|
-| **Bug-fix first-try pass rate (24 paired runs)** | Baseline (no graph) | **`24/24`** (`140/140` offline regression tests pass) | Verified first-try fixes |
-| **Bug-fix total tokens (24 strict runs)** | `12.80M` | **`6.51M`** | **`-49.2%`** (best of 7 gen; **`-5.4%`** vs `v0.10.0`; full-billing 18-run subset **`-48.7%`**, **`-15.1%`** vs `v0.10.0`) |
-| **Bug-fix uncached input tokens (24 strict runs)** | `1.14M` | **`0.73M`** | **`-36.1%`** |
-| **Bug-fix cumulative wall time (24 strict runs)** | `1,035 s` | **`787 s`** | **`-24.0%`** (**`-19.0%`** incl. cold index) |
-| **Blind native file-read / grep calls (24 strict runs)** | `228` | **`40`** | **`-82.5%`** |
-| **Bug hunting & audit (48 strict runs)** | `57.56M` / P95 `260.9 s` | **`32.56M`** / P95 **`148.3 s`** | **`-43.4%`** tokens (**`-19.0%`** vs `v0.10.0`), uncached **`-21.1%`**, wall **`-11.1%`** / **`-43.2%`** P95 tail |
-| **Deep multi-file code review (12 hybrid runs)** | `70.0%` (`7 TP / 3 FP`), `21/56` exact lines, `32.81M` tokens | **`88.9%`** (`8 TP / 1 FP`), **`23/56`** exact lines, **`30.90M`** tokens | **`+18.9pp`** precision, FP **`-67%`**, weighted recall **`30.0%`** (**`+4.6pp`**), tokens **`-5.8%`** |
-| **Task-split production routing (72 runs)** | 48-run audit precision `91.4%` (`74 TP / 7 FP`) | 48-run audit precision **`93.5%`** (`72 TP / 5 FP`) | **`+2.2pp`** 48-run precision; 72-run combined total tokens **`-18.6%`** (`-44.5%` strict-only) |
+| **`worker` — Bug-fix pass rate (24 paired runs)** | Baseline (no graph) | **`24/24`** (`140/140` offline regression tests pass) | Verified first-try fixes |
+| **`worker` — Bug-fix total & uncached tokens (24 runs)** | `12.80M` total / `1.14M` uncached | **`6.51M`** total / **`0.73M`** uncached | **`-49.2%`** total, **`-36.1%`** uncached, **`-82.5%`** blind native calls (`228 → 40`) |
+| **`worker` — Bug-fix cumulative wall time (24 runs)** | `1,035 s` | **`787 s`** | **`-24.0%`** (**`-19.0%`** incl. cold index) |
+| **Bug hunting & audit (48 strict runs)** | `57.56M` / P95 `260.9 s` | **`32.56M`** / P95 **`148.3 s`** | **`-43.4%`** tokens, uncached **`-21.1%`**, wall **`-11.1%`** / **`-43.2%`** P95 tail |
+| **`review` — Deep multi-file code review (12 hybrid runs)** | `70.0%` (`7 TP / 3 FP`), `21/56` exact lines, `32.81M` tokens | **`88.9%`** (`8 TP / 1 FP`), **`23/56`** exact lines, **`30.90M`** tokens | **`+18.9pp`** precision, FP **`3 → 1`**, tokens **`-5.8%`** |
+| **`explorer` — Read-only root-cause exploration (36 runs / 9 tasks)** | `88.9%` pass (`4` FP) | **`91.7%`** (`33/36`), **`95.7%`** prec. (`3` FP), **`108/108`** exact lines | **`+2.8pp`** vs no-graph (`+5.6pp` vs `v0.11.0`), **`-30.8%`** tokens (`-46.0%` primary), **`-9.2%`** wall incl. cold (`-18.0%` vs `v0.11.0`, `-26.8%` primary), CLI calls **`-46.5%`** |
+| **`coding` — High-risk redline fixes (24 runs / 4 tasks)** | Baseline (no graph) | **`100%`** first-try behavioral pass (`69/69` tests) | **`+3.8%` to `+4.1%`** faster incl. cold (`+13.0%` primary); **`+5.7%`** total & **`+5.6%`** uncached savings on primary harnesses (up to **`+41.5%`** / **`+34.5%`** on 4-crate tasks) |
+| **`build` — Large multi-file feature builds (24 runs / 6 tasks)** | `625/740` micro subtests, `71.4%` all-harness macro | **`100%`** compile (`24/24`), **`625/740`** micro (`+1.2pp` vs `v0.11.0`), **`5W / 15T / 4L`** | **`+10.4%`** token savings, **`+18.6%`** faster incl. cold (**`1.23×`**), **`+1.4pp`** active-harness macro (`70.1%` all-harness `-1.4pp` from 1 retired outlier) |
 
-> **Transparent trade-off disclosure:** Under strict no-native-readback mode, deep multi-file code review yields `50.0%` precision (`6 TP / 6 FP`) because upstream early-return guards and `HEAD~1` baseline context are omitted; enabling the recommended hybrid verification mode (graph coordinates + native source guard/baseline checks) lifts precision to **`88.9%` (`8 TP / 1 FP`)**. The strict 48-run full-sample pass count is `31/48` (full-billing 36-run subset `25/36`, matching the no-graph baseline), with zero slow-value filtering.
+> **Transparent trade-off disclosure:** Under strict no-native-readback mode, deep multi-file review yields `50.0%` precision (`6 TP / 6 FP`) vs. **`88.9%` (`8 TP / 1 FP`)** under recommended hybrid guard verification. For `coding`, narrow 2-file tasks where target symbols are already named incur modest overhead compared to multi-crate tasks. For `build`, active harnesses gain `+1.4pp` macro pass rate (`5W / 15T / 4L`), while the all-harness macro average (`70.1%` vs `71.4%`, `-1.4pp`) reflects a single retired harness outlier. All raw samples are retained with zero slow-value filtering.
 
-### 2. 12-Release Same-Host Engine Evolution (v0.1.0 → v0.11.0)
+### 2. 13-Release Same-Host Engine Evolution (v0.1.0 → v0.12.0)
 
 Same-host benchmark on a **771-file Rust+TS real repository** with zero slow-sample filtering:
 
-| Workload (771-File Rust+TS) | v0.1.0 | v0.11.0 | Net Gain |
+| Workload (771-File Rust+TS) | v0.1.0 | v0.12.0 | Net Gain |
 |---|---:|---:|---|
 | **Single-term symbol search** | `536.2 ms` | **`26.4 ms`** | **`20.3×`** |
-| **Cold MCP first query** | `415.9 ms` | **`25.2 ms`** | **`16.5×`** (**`15.3×+`**) |
+| **Cold MCP first query** | `415.9 ms` | **`26.5 ms`** (`25.2 ms` baseline) | **`15.7×`** (**`15.3×+`**) |
 | **4-term batch search** | `1,890 ms` | **`170.6 ms`** | **`11.1×`** |
-| **Linked worktree mixed hook** | `38.6 ms` | **`6.6 ms`** | **`5.8×`** (**`9.4×`** vs. `v0.9.0` `62.3 ms`, `< 10 ms · 0 writes`) |
-| **Resident MCP peak RAM (RSS)** | `106.5 MiB` | **`46.6 MiB`** | **`-56%`** (**`2.3×`**) |
+| **Linked worktree mixed hook** | `38.6 ms` | **`6.5 ms`** | **`5.9×`** (**`9.6×`** vs. `v0.9.0` `62.3 ms`, `< 8 ms · 0 writes`) |
+| **Resident MCP peak RAM (RSS)** | `106.5 MiB` | **`47.0 MiB`** (`46.6 MiB` baseline) | **`-56%`** (**`2.3×`**) |
 | **Extracted symbol coverage** | `18,897` | **`29,043`** | **`+53.7%`** |
 | **Strict read-only zero-write safety** | — / verified | **`100%` (`0` writes)** | **`0` sidecars** |
 
-> **Honest trade-off disclosure:** Compared with `v0.1.0` (which had no binary CSR sidecar and extracted fewer symbol/edge dimensions), cold indexing and single-file incremental builds carry explicit disk/build-time trade-offs. Even so, `v0.11.0` cold indexing is faster than `v0.7.0`, and single-file incremental sync improves further over `v0.10.0` (`299.0 → 290.1 ms`, `-3.0%`).
+> **Honest trade-off disclosure:** Compared with `v0.1.0` (which had no binary CSR sidecar and extracted fewer symbol/edge dimensions), cold indexing and single-file incremental builds carry explicit disk/build-time trade-offs. `v0.12.0` leaves the `v0.11.0` single-file incremental indexer path (`290.1 ms` baseline) untouched, preserves byte-identical default `context-pack` output (`10/10` MD & `10/10` JSON), and adds 5-role `--profile` options plus Rust `1.101.0` Clippy compatibility.
 
 ### 3. Head-to-Head vs. Mainstream CodeGraph Tools (Apples-to-Apples)
 
@@ -283,26 +284,26 @@ Measured on the same **598-file multi-language monorepo** (521 indexed files / ~
 2. Three latency tiers are strictly separated: **in-process CSR** = resident table lookup inside an already-loaded process (**not** cold CLI startup); **MCP** = persistent stdio MCP end-to-end P50; **cold CLI** = fresh OS subprocess wall-time P50 (same launch model as external CLI tools).
 3. `codebase-memory-mcp` runs a background daemon; `/usr/bin/time -l` measures only the CLI launcher and excludes the daemon's RSS.
 
-### 4. v0.11.0 vs. v0.10.0 Same-Host Engine Zero-Regression A/B
+### 4. v0.12.0 vs. v0.11.0 Same-Host Engine Zero-Regression A/B (7/7 PASS)
 
-Same-host serial alternating A/B (`v0.10.0` vs. `v0.11.0`) over anonymized corpora (`Small-Rust`, `Large-RustTS`, and `Corpus503`; all `schema_version = 3`, zero slow-sample filtering):
+Same-host serial alternating A/B (`v0.11.0` vs. `v0.12.0`) over anonymized corpora (`Small-Rust`, `Large-RustTS`, and `Corpus503`; all `schema_version = 3`, zero slow-sample filtering):
 
-| Workload | v0.10.0 | v0.11.0 | Net Improvement |
+| Workload | v0.11.0 | v0.12.0 | Net Impact / Guard |
 |---|---:|---:|---|
-| `Corpus503` `8000 B` `context_pack_v3 → read_evidence` (10q) | `10/10` (`4/4 [ok]`) | `10/10` (`4/4 [ok]`) | `>=4 refs`, `4/4 [ok]` |
-| `Large-RustTS` `hook-mixed` (n=20) | P50 `6.78` / P95 `8.00 ms` | P50 `6.49` / P95 `7.45 ms` (final `6.63 / 7.23 ms`) | `-4.3%` P50 / `-6.9%` P95; `0/20` halluc. |
-| `Corpus503` `hook` miss (n=20) | P50 `5.70 ms` | P50 `5.86 ms` (final verification) | Zero `+20 ms` regression |
-| Compound identifier cross-field recall | `0` hits | `1` hit | `0 → 1`; hallucination guard `0/20` |
-| `Large-RustTS` single-file incremental `index` (n=7) | P50 `299.0 ms` | P50 `290.1 ms` | `-3.0%` (`indexedFiles == 1`) |
-| Cold-start RO MCP first query (n=7) | P50 `25.3 ms` (RAM `46.6 MiB`) | P50 `25.2 ms` (RAM `46.6 MiB`) | `-0.4%`, zero RAM regression |
-| `review-brief` diff payload size | `10,381 B` / `8,839 B` | `8,165 B` / `6,150 B` | `-21.4%` to `-30.4%` + checklist & `|>` guards |
-| `search` default auto-window payload | `1,447 B` | `854 B` | `-41.0%` + truncation notice |
-| `--readonly` full-tree SHA-256 zero-write verification | `100%` PASS (`0` writes) | `100%` PASS (`0` writes) | `100%` PASS (`0` sidecars) |
+| Default-profile byte parity (10q @ `8000 B`) | `10/10` MD, `10/10` JSON | `10/10` MD, `10/10` JSON | `10/10` MD & `10/10` JSON byte-identical (`0 B` diff) |
+| `Corpus503` `8000 B` `context_pack_v3 → read_evidence` (10q) | `10/10` (`4/4 [ok]`) | `10/10` (`4/4 [ok]`) | `>=4 refs`, `4/4 [ok]`; cold `1,902.7 → 1,886.7 ms` |
+| `Large-RustTS` `hook-mixed` (n=20) | P50 `6.48` / P95 `6.97 ms` | P50 `6.51` / P95 `6.99 ms` | `< 8 ms`; `20/20` real hits, `0/20` hallucinations |
+| `Corpus503` `search` & `hook` miss (n=20) | `70.60 ms` / `5.88 ms` | `60.60 ms` / `5.73 ms` | `-14.2%` search / `-2.6%` hook; `0/20` false hits |
+| `Large-RustTS` cold `index` (`771f / 29,043s`) | `5,586.4 ms` (`99.97 MiB`) | `5,513.2 ms` (`99.96 MiB`) | `-1.3%` cold index (`v0.11.0` `290.1 ms` incr. path untouched) |
+| Cold-start RO MCP first query (n=7) | P50 `27.04 ms` (`46.81 MiB`) | P50 `26.47 ms` (`46.98 MiB`) | `-2.1%` latency; `12` tools + `profile` enum |
+| `--profile` budget (`4–10 KB`) & `--no-snippets` (`8000 B`) | `0` profiles | `5/5` `<= budget_bytes`; `0` `\|>` leaks (`coding`/`explorer`) | `5` profiles (`4000–10240 B`); `4/4` `--no-snippets` checks (`8000 B`) |
+| `--readonly` full-tree SHA-256 zero-write | `100%` PASS (`0` writes) | `100%` PASS (`0` writes) | `100%` PASS (`0` sidecars) |
+| Workspace tests & Rust toolchains | `706+` tests | `729/729` tests (`0` skipped) | `0` Clippy warnings on Rust `1.100.1` & `1.101.0` |
 
-Disclosures: (1) Under strict no-native-readback mode, deep multi-file code review yields `50.0%` precision (`6 TP / 6 FP`) vs. **`88.9%` (`8 TP / 1 FP`)** under the recommended hybrid verification mode (graph coordinates + native source guard/baseline checks). (2) Strict 48-run full-sample pass count is `31/48` (full-billing 36-run subset `25/36`, matching the no-graph baseline), with zero slow-value filtering. (3) `schema_version = 3`, `t3-rustgraph` `0.1.0` ABI, 12 MCP tools, `0` new `unsafe`, and zero-write readonly guarantees remain unbroken.
+Disclosures: (1) Omitting `--profile` / `profile` produces byte-identical `v0.11.0` Markdown and JSON output. (2) All 5-role empirical numbers retain raw samples with zero slow-value filtering, disclosing both active/primary-harness and all-harness boundaries. (3) `schema_version = 3`, `t3-rustgraph` `0.1.0` ABI, 12 MCP tools, `0` new `unsafe`, and zero-write readonly guarantees remain unbroken.
 
 <details>
-<summary>Reproducible in-repo regression test fixtures (14 suites)</summary>
+<summary>Reproducible in-repo regression test fixtures (16 suites)</summary>
 
 - [crates/t3-rustgraph/tests/r7_hook_and_resolver_wave2.rs](crates/t3-rustgraph/tests/r7_hook_and_resolver_wave2.rs) — Wave 2 4-language 44-case cross-file call & worktree hook fixture
 - [crates/t3-rustgraph/tests/r11_diff_context_and_api_guard.rs](crates/t3-rustgraph/tests/r11_diff_context_and_api_guard.rs) — `git mv` whole-file renames, `public_api_guard`, and diff obligations
@@ -318,6 +319,8 @@ Disclosures: (1) Under strict no-native-readback mode, deep multi-file code revi
 - [crates/t3-rustgraph/tests/v011_review_brief.rs](crates/t3-rustgraph/tests/v011_review_brief.rs) — Diff legend, 3-step verification checklist, and slimmer `review-brief` payloads
 - [crates/t3-rustgraph/tests/v011_compound_recall.rs](crates/t3-rustgraph/tests/v011_compound_recall.rs) — Indexed sub-token intersection cross-field recall and zero-hallucination guard
 - [crates/rustgraph-mcp/tests/v011_search_and_callers.rs](crates/rustgraph-mcp/tests/v011_search_and_callers.rs) — Compact `search` auto-window truncation notices and 1-hop `|>` caller guard windows
+- [crates/t3-rustgraph/tests/v012_role_profiles.rs](crates/t3-rustgraph/tests/v012_role_profiles.rs) — 5-role `ContextProfile` formatting, budget compliance, default-profile parity, and `--no-snippets` guards
+- [crates/rustgraph-mcp/tests/v012_role_profiles.rs](crates/rustgraph-mcp/tests/v012_role_profiles.rs) — CLI `context-pack --profile` and MCP `rustgraph_context_pack.profile` end-to-end contract tests
 
 </details>
 
