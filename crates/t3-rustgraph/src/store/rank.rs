@@ -14,7 +14,7 @@ pub(super) fn compute_and_store_pagerank(
     aliases: &InheritedRebindings,
     cold: Option<ColdGraph<'_>>,
 ) -> T3Result<()> {
-    let scope = VisibleScope::for_conn(tx, wt)?;
+    let scope = VisibleScope::with_shares(wt, !wt.is_empty() && !aliases.shared_sources.is_empty());
     let stored;
     let ids = if let Some(graph) = &cold {
         graph.ids.as_slice()
@@ -71,13 +71,12 @@ pub(super) fn compute_and_store_pagerank(
         for &(src, dst, kind) in &graph.edges {
             add(src, dst, kind);
         }
-    } else {
+    } else if wt.is_empty() {
         // Base edges dominate a typical database. Read them in row order to avoid
         // random table lookups for every destination in the partial index.
-        let scan = if wt.is_empty() { "NOT INDEXED" } else { "" };
         let mut edges = tx
             .prepare(&format!(
-                "SELECT src_symbol_id,dst_symbol_id,edge_kind FROM cg_edges {scan}
+                "SELECT src_symbol_id,dst_symbol_id,edge_kind FROM cg_edges NOT INDEXED
          WHERE dst_symbol_id IS NOT NULL AND {}",
                 scope.edge_visible("cg_edges", 1)
             ))
@@ -90,6 +89,69 @@ pub(super) fn compute_and_store_pagerank(
                 text_field(row, 2)?,
             );
             add(src, dst, kind);
+        }
+    } else {
+        let wt_count: i64 = tx
+            .query_row("SELECT COUNT(DISTINCT worktree_id) FROM cg_files", [], |r| {
+                r.get(0)
+            })
+            .map_err(sqlite_err)?;
+        if wt_count <= 3 {
+            // Single sequential scan avoids idx_cg_edges_dst_id random lookups on linked worktrees.
+            let mut edges = tx
+                .prepare(
+                    "SELECT worktree_id,src_rel_path,src_symbol_id,dst_symbol_id,edge_kind
+                     FROM cg_edges NOT INDEXED
+                     WHERE dst_symbol_id IS NOT NULL",
+                )
+                .map_err(sqlite_err)?;
+            let mut rows = edges.query([]).map_err(sqlite_err)?;
+            let mut last_wt = String::new();
+            let mut last_path = String::new();
+            let mut last_valid = false;
+            let mut last_vis = false;
+            while let Some(row) = rows.next().map_err(sqlite_err)? {
+                let edge_wt = text_field(row, 0)?;
+                let path = text_field(row, 1)?;
+                let visible = if last_valid && last_wt == edge_wt && last_path == path {
+                    last_vis
+                } else {
+                    let vis = aliases.is_edge_visible(wt, edge_wt, path);
+                    last_wt.clear();
+                    last_wt.push_str(edge_wt);
+                    last_path.clear();
+                    last_path.push_str(path);
+                    last_valid = true;
+                    last_vis = vis;
+                    vis
+                };
+                if !visible {
+                    continue;
+                }
+                let (src, dst, kind) = (
+                    text_field(row, 2)?,
+                    text_field(row, 3)?,
+                    text_field(row, 4)?,
+                );
+                add(src, dst, kind);
+            }
+        } else {
+            let mut edges = tx
+                .prepare(&format!(
+                    "SELECT src_symbol_id,dst_symbol_id,edge_kind FROM cg_edges NOT INDEXED
+             WHERE dst_symbol_id IS NOT NULL AND {}",
+                    scope.edge_visible("cg_edges", 1)
+                ))
+                .map_err(sqlite_err)?;
+            let mut rows = edges.query([wt]).map_err(sqlite_err)?;
+            while let Some(row) = rows.next().map_err(sqlite_err)? {
+                let (src, dst, kind) = (
+                    text_field(row, 0)?,
+                    text_field(row, 1)?,
+                    text_field(row, 2)?,
+                );
+                add(src, dst, kind);
+            }
         }
     }
     let key = scope_key("pagerank_graph_hash", wt);

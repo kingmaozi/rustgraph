@@ -9,7 +9,9 @@ pub(crate) mod walk;
 use crate::census::module_bucket_for_path;
 use crate::schema::sqlite_err;
 use crate::store::RustGraph;
-use crate::store::scope::{InheritedRebindings, ReadSnapshot, SnapshotStamp, VisibleScope};
+use crate::store::scope::{
+    LazyRebindings, ReadSnapshot, SnapshotStamp, TargetRebind, VisibleScope,
+};
 use crate::types::{
     BloatReport, DuplicateWheelGroup, EdgeHit, ImpactReport, ModuleCycle, ModuleSummary,
     OversizedFileSignal, OversizedSymbolSignal, ProjectSkeleton, RustGraphStatus, SymbolHit,
@@ -78,8 +80,11 @@ impl RustGraph {
         kind: Option<&str>,
         limit: usize,
     ) -> T3Result<Vec<SymbolHit>> {
+        if query.trim().is_empty() {
+            return Ok(Vec::new());
+        }
         let _snapshot = self.read_snapshot()?;
-        let rebindings = InheritedRebindings::load(&self.conn, &self.storage_wt())?;
+        let rebindings = LazyRebindings::open_lazy(&self.conn, &self.storage_wt())?;
         self.search_with_rebindings(query, lang, kind, limit, &rebindings)
     }
 
@@ -89,7 +94,7 @@ impl RustGraph {
         lang: Option<&str>,
         kind: Option<&str>,
         limit: usize,
-        rebindings: &InheritedRebindings,
+        rebindings: &LazyRebindings,
     ) -> T3Result<Vec<SymbolHit>> {
         let trimmed = query.trim();
         if trimmed.is_empty() {
@@ -168,7 +173,7 @@ impl RustGraph {
              JOIN cg_files f ON f.worktree_id=s.worktree_id AND f.rel_path=s.rel_path
              WHERE +e.edge_kind IN ('route_handler','sql_table') AND e.dst_name=?1
                AND {} AND {} AND (?3 IS NULL OR f.lang=?3) AND (?4 IS NULL OR s.kind=?4) {}",
-                edge_scopes(wt, 2, !rebindings.shared_sources.is_empty()),
+                edge_scopes(wt, 2, rebindings.has_shared_sources()),
                 scope.symbol_visible("+s", 2),
                 probe_limit(wt, 50)
             ))
@@ -180,7 +185,7 @@ impl RustGraph {
         while remaining > 0
             && let Some(row) = rows.next().map_err(sqlite_err)?
         {
-            if !visible_row(row, 2, 3, wt, rebindings)? {
+            if !visible_row(&self.conn, row, 2, 3, wt, rebindings)? {
                 continue;
             }
             remaining -= 1;
@@ -213,19 +218,22 @@ impl RustGraph {
                     "SELECT e.src_symbol_id,e.worktree_id,e.src_rel_path FROM cg_edges e
                  WHERE e.dst_symbol_id=?1 AND +e.edge_kind IN ('extends','implements')
                    AND {}",
-                    edge_scopes(wt, 2, !rebindings.shared_sources.is_empty())
+                    edge_scopes(wt, 2, rebindings.has_shared_sources())
                 ))
                 .map_err(sqlite_err)?;
+            let mut ensured_up_to = 0usize;
             let mut cursor = 0;
             while cursor < family.len() && family.len() < 512 {
+                if cursor >= ensured_up_to {
+                    rebindings.ensure_for_symbol_ids(&self.conn, &family[ensured_up_to..])?;
+                    ensured_up_to = family.len();
+                }
                 let current = family[cursor].clone();
                 cursor += 1;
-                let probes = std::iter::once((current.as_str(), false)).chain(
-                    rebindings
-                        .originals(&current)
-                        .iter()
-                        .map(|id| (id.as_str(), true)),
-                );
+                let ensured = rebindings.ensure_for_symbol_ids(&self.conn, &[])?;
+                let originals = ensured.originals(&current);
+                let probes = std::iter::once((current.as_str(), false))
+                    .chain(originals.iter().map(|id| (id.as_str(), true)));
                 for (probe, inherited_only) in probes {
                     if family.len() == 512 {
                         break;
@@ -234,7 +242,7 @@ impl RustGraph {
                     while family.len() < 512
                         && let Some(row) = rows.next().map_err(sqlite_err)?
                     {
-                        if !visible_row(row, 1, 2, wt, rebindings)?
+                        if !visible_row(&self.conn, row, 1, 2, wt, rebindings)?
                             || (inherited_only
                                 && row.get::<_, String>(1).map_err(sqlite_err)? == wt)
                         {
@@ -473,8 +481,11 @@ impl RustGraph {
 
     /// Finds incoming callers / dependants of `target` (symbol ID, qualified name, or short name).
     pub fn callers(&self, target: &str, max_depth: u32, limit: usize) -> T3Result<Vec<EdgeHit>> {
+        if target.trim().is_empty() {
+            return Ok(Vec::new());
+        }
         let _snapshot = self.read_snapshot()?;
-        let rebindings = InheritedRebindings::load(&self.conn, &self.storage_wt())?;
+        let rebindings = LazyRebindings::open_lazy(&self.conn, &self.storage_wt())?;
         self.callers_with_rebindings(target, max_depth, limit, &rebindings)
     }
 
@@ -483,15 +494,18 @@ impl RustGraph {
         target: &str,
         max_depth: u32,
         limit: usize,
-        rebindings: &InheritedRebindings,
+        rebindings: &LazyRebindings,
     ) -> T3Result<Vec<EdgeHit>> {
         self.traverse_edges(target, true, max_depth, limit, None, rebindings)
     }
 
     /// Finds outgoing callees / dependencies of `target`.
     pub fn callees(&self, target: &str, max_depth: u32, limit: usize) -> T3Result<Vec<EdgeHit>> {
+        if target.trim().is_empty() {
+            return Ok(Vec::new());
+        }
         let _snapshot = self.read_snapshot()?;
-        let rebindings = InheritedRebindings::load(&self.conn, &self.storage_wt())?;
+        let rebindings = LazyRebindings::open_lazy(&self.conn, &self.storage_wt())?;
         self.callees_with_rebindings(target, max_depth, limit, &rebindings)
     }
 
@@ -500,7 +514,7 @@ impl RustGraph {
         target: &str,
         max_depth: u32,
         limit: usize,
-        rebindings: &InheritedRebindings,
+        rebindings: &LazyRebindings,
     ) -> T3Result<Vec<EdgeHit>> {
         self.traverse_edges(target, false, max_depth, limit, None, rebindings)
     }
@@ -512,7 +526,7 @@ impl RustGraph {
         max_depth: u32,
         limit: usize,
         impact: Option<&[SymbolHit]>,
-        rebindings: &InheritedRebindings,
+        rebindings: &LazyRebindings,
     ) -> T3Result<Vec<EdgeHit>> {
         self.traverse_edges_with_limit(
             target,
@@ -532,7 +546,7 @@ impl RustGraph {
         max_depth: u32,
         (limit, step_limit): (usize, usize),
         impact: Option<&[SymbolHit]>,
-        rebindings: &InheritedRebindings,
+        rebindings: &LazyRebindings,
     ) -> T3Result<(Vec<EdgeHit>, bool)> {
         let trimmed = target.trim();
         if trimmed.is_empty() {
@@ -702,7 +716,7 @@ impl RustGraph {
         &self,
         limit: usize,
         target: &str,
-        rebindings: &InheritedRebindings,
+        rebindings: &LazyRebindings,
     ) -> T3Result<Vec<SymbolHit>> {
         let scope_id = self.storage_wt();
         let wt = scope_id.as_str();
@@ -711,6 +725,9 @@ impl RustGraph {
             .into_iter()
             .map(|s| s.id)
             .collect();
+        if ids.is_empty() {
+            return Ok(Vec::new());
+        }
         let mut symbols =
             hydrate_with_columns(&self.conn, &ids, wt, self.edge_features(), rebindings)?;
         Ok(ids.iter().filter_map(|id| symbols.remove(id)).collect())
@@ -719,7 +736,7 @@ impl RustGraph {
     /// Computes multi-hop reverse blast radius for a symbol or relative file path.
     pub fn impact(&self, target: &str, max_depth: u32) -> T3Result<ImpactReport> {
         let _snapshot = self.read_snapshot()?;
-        let rebindings = InheritedRebindings::load(&self.conn, &self.storage_wt())?;
+        let rebindings = LazyRebindings::open_lazy(&self.conn, &self.storage_wt())?;
         self.impact_with_rebindings(target, max_depth, &rebindings)
     }
 
@@ -727,7 +744,7 @@ impl RustGraph {
         &self,
         target: &str,
         max_depth: u32,
-        rebindings: &InheritedRebindings,
+        rebindings: &LazyRebindings,
     ) -> T3Result<ImpactReport> {
         let depth = max_depth.clamp(1, 4);
         let matched_symbols =
@@ -751,7 +768,7 @@ impl RustGraph {
         max_edges: usize,
     ) -> T3Result<(ImpactReport, bool)> {
         let _snapshot = self.read_snapshot()?;
-        let rebindings = InheritedRebindings::load(&self.conn, &self.storage_wt())?;
+        let rebindings = LazyRebindings::open_lazy(&self.conn, &self.storage_wt())?;
         self.impact_bounded_with_rebindings(target, max_depth, max_edges, &rebindings)
     }
 
@@ -760,7 +777,7 @@ impl RustGraph {
         target: &str,
         max_depth: u32,
         max_edges: usize,
-        rebindings: &InheritedRebindings,
+        rebindings: &LazyRebindings,
     ) -> T3Result<(ImpactReport, bool)> {
         let depth = max_depth.clamp(1, 4);
         let matched_symbols =
@@ -1538,18 +1555,19 @@ fn probe_limit(wt: &str, limit: usize) -> String {
 }
 
 fn visible_row(
+    conn: &Connection,
     row: &rusqlite::Row<'_>,
     scope: usize,
     path: usize,
     wt: &str,
-    rebindings: &InheritedRebindings,
+    rebindings: &LazyRebindings,
 ) -> T3Result<bool> {
     if wt.is_empty() {
         return Ok(true);
     }
     let edge_wt: String = row.get(scope).map_err(sqlite_err)?;
     let src: String = row.get(path).map_err(sqlite_err)?;
-    Ok(rebindings.is_edge_visible(wt, &edge_wt, &src))
+    rebindings.is_edge_visible(conn, wt, &edge_wt, &src)
 }
 
 fn incoming_sql_with_limit(
@@ -1694,7 +1712,7 @@ pub(crate) fn hydrate_symbols(
     wt: &str,
     has_q: bool,
     scope: bool,
-    rebindings: &InheritedRebindings,
+    rebindings: &LazyRebindings,
 ) -> T3Result<HashMap<String, SymbolHit>> {
     hydrate_with_columns(
         conn,
@@ -1712,7 +1730,7 @@ pub(crate) fn hydrate_with_columns(
     ids: &[String],
     wt: &str,
     has_q: EdgeFeatures,
-    rebindings: &InheritedRebindings,
+    rebindings: &LazyRebindings,
 ) -> T3Result<HashMap<String, SymbolHit>> {
     let mut hits = HashMap::with_capacity(ids.len());
     if ids.is_empty() {
@@ -1764,27 +1782,40 @@ pub(crate) fn hydrate_with_columns(
         ]));
         hits.insert(hit.id.clone(), hit);
     }
+    if hits.is_empty() {
+        return Ok(hits);
+    }
+    let rebinds = if rebindings.is_overlay() {
+        let keys: Vec<_> = hits
+            .values()
+            .map(|h| (h.rel_path.clone(), h.qualified_name.clone(), h.kind.clone()))
+            .collect();
+        rebindings.ensure_groups(conn, keys)?
+    } else {
+        rebindings.ensure_groups(conn, [])?
+    };
     // The old IN probes counted each key once, even for repeated input IDs.
-    let sources: Vec<_> = hits.keys().collect();
+    let sources: Vec<String> = hits.keys().cloned().collect();
     let mut destinations = sources.clone();
-    destinations.extend(
-        rebindings
-            .base_to_overlay
-            .iter()
-            .filter(|(base, target)| hits.contains_key(*target) && !hits.contains_key(*base))
-            .map(|(base, _)| base),
-    );
+    if rebindings.is_overlay() {
+        for target in &sources {
+            for base in rebinds.originals(target) {
+                if !hits.contains_key(&base) {
+                    destinations.push(base);
+                }
+            }
+        }
+    }
     let [sources, destinations, unresolved] = [
         serde_json::json!(sources).to_string(),
         serde_json::json!(destinations).to_string(),
         serde_json::json!(unresolved).to_string(),
     ];
-    let [outgoing, resolved, lexical] =
-        count_probes(wt, has_q, !rebindings.shared_sources.is_empty());
+    let [outgoing, resolved, lexical] = count_probes(wt, has_q, rebindings.has_shared_sources());
     let mut stmt = conn.prepare_cached(&lexical).map_err(sqlite_err)?;
     let mut rows = stmt.query(params![unresolved, wt]).map_err(sqlite_err)?;
     while let Some(row) = rows.next().map_err(sqlite_err)? {
-        if !visible_row(row, 1, 2, wt, rebindings)? {
+        if !visible_row(conn, row, 1, 2, wt, rebindings)? {
             continue;
         }
         let id: String = row.get(0).map_err(sqlite_err)?;
@@ -1820,14 +1851,19 @@ pub(crate) fn hydrate_with_columns(
                 let edge_wt: String = row.get(1).map_err(sqlite_err)?;
                 let path: String = row.get(2).map_err(sqlite_err)?;
                 // Only inherited base edges may reference a shadowed original ID.
-                if !rebindings.is_edge_visible(wt, &edge_wt, &path)
+                if !rebinds.is_edge_visible(conn, wt, &edge_wt, &path)?
                     || (edge_wt == wt && !hits.contains_key(&id))
                 {
                     continue;
                 }
                 1
             };
-            let target = rebindings.base_to_overlay.get(&id).unwrap_or(&id);
+            let mapped = if rebindings.is_overlay() {
+                rebinds.base_to_overlay(&id)
+            } else {
+                None
+            };
+            let target = mapped.as_deref().unwrap_or(&id);
             if let Some(hit) = hits.get_mut(target) {
                 let total = if is_outgoing {
                     &mut hit.callee_count
@@ -1859,7 +1895,7 @@ fn edge_hit(r: &rusqlite::Row<'_>) -> rusqlite::Result<EdgeHit> {
 type RankedEdge = (EdgeHit, bool);
 fn query_incoming_edges_with_limit(
     conn: &Connection,
-    rebindings: &InheritedRebindings,
+    rebindings: &LazyRebindings,
     wt: &str,
     dst_symbol_id: &str,
     dst_name: &str,
@@ -1903,7 +1939,7 @@ fn query_incoming_edges_with_limit(
         // Count visible rows per statement, before ID deduplication and impact filtering.
         let mut stmt_rows = 0;
         while let Some(r) = rows.next().map_err(sqlite_err)? {
-            if !visible_row(r, 10, 4, wt, rebindings)? {
+            if !visible_row(conn, r, 10, 4, wt, rebindings)? {
                 continue;
             }
             if let Some(t) = target {
@@ -1962,7 +1998,7 @@ fn query_incoming_edges_with_limit(
                 "e.dst_name=?1",
                 None,
                 sql_limit,
-                !rebindings.shared_sources.is_empty(),
+                rebindings.has_shared_sources(),
                 site_column,
             ),
             params![dst_name, wt],
@@ -1977,7 +2013,7 @@ fn query_incoming_edges_with_limit(
             "e.dst_symbol_id=?1",
             None,
             sql_limit,
-            !rebindings.shared_sources.is_empty(),
+            rebindings.has_shared_sources(),
             site_column,
         ),
         params![dst_symbol_id, wt],
@@ -1987,7 +2023,21 @@ fn query_incoming_edges_with_limit(
         return Ok(finish(out, tests, true));
     }
     if let Some(meta) = load_target_symbol_meta(conn, dst_symbol_id)? {
-        for base_id in rebindings.originals(dst_symbol_id) {
+        let originals = if rebindings.is_overlay() {
+            rebindings
+                .ensure_groups(
+                    conn,
+                    [(
+                        meta.rel_path.clone(),
+                        meta.qualified_name.clone(),
+                        meta.kind.clone(),
+                    )],
+                )?
+                .originals(dst_symbol_id)
+        } else {
+            Vec::new()
+        };
+        for base_id in originals {
             if base_id != dst_symbol_id
                 && probe(
                     &incoming_sql_with_limit(
@@ -1995,7 +2045,7 @@ fn query_incoming_edges_with_limit(
                         "e.dst_symbol_id=?1 AND +e.worktree_id<>?2",
                         None,
                         sql_limit,
-                        !rebindings.shared_sources.is_empty(),
+                        rebindings.has_shared_sources(),
                         site_column,
                     ),
                     params![base_id, wt],
@@ -2011,7 +2061,7 @@ fn query_incoming_edges_with_limit(
                 wt,
                 has_qualifier,
                 sql_limit,
-                !rebindings.shared_sources.is_empty(),
+                rebindings.has_shared_sources(),
                 site_column,
             ),
             params![
@@ -2099,7 +2149,7 @@ fn outgoing_sql(wt: &str, has_q: bool, shared: bool, sites: &str) -> String {
         (sources.as_str(), "wts CROSS JOIN", "wts.wt")
     };
     format!("{cte} SELECT e.id,e.edge_kind,e.src_symbol_id,COALESCE(s.qualified_name,e.src_rel_path),
-            e.src_rel_path,e.dst_name,e.dst_symbol_id,e.dst_rel_path,e.line,e.confidence,ds.qualified_name,e.worktree_id,{sites},ds.signature
+            e.src_rel_path,e.dst_name,e.dst_symbol_id,e.dst_rel_path,e.line,e.confidence,ds.qualified_name,e.worktree_id,{sites},ds.signature,ds.rel_path,ds.kind
             FROM {driver} cg_edges e
             LEFT JOIN cg_symbols s ON s.id=e.src_symbol_id LEFT JOIN cg_symbols ds ON ds.id=e.dst_symbol_id
             WHERE e.worktree_id={scope} AND e.src_symbol_id=?1 AND (e.edge_kind NOT IN ('imports','type_ref'){dynamic}) {external}")
@@ -2138,7 +2188,7 @@ pub fn edge_probe_sql(wt: &str, has_q: bool) -> [String; 6] {
 
 fn query_outgoing_edges(
     conn: &Connection,
-    rebindings: &InheritedRebindings,
+    rebindings: &LazyRebindings,
     wt: &str,
     src_symbol_id: &str,
     has_q: bool,
@@ -2151,7 +2201,7 @@ fn query_outgoing_edges(
         .prepare_cached(&outgoing_sql(
             wt,
             has_q,
-            !rebindings.shared_sources.is_empty(),
+            rebindings.has_shared_sources(),
             crate::store::site_column(conn)?,
         ))
         .map_err(sqlite_err)?;
@@ -2163,41 +2213,54 @@ fn query_outgoing_edges(
     while base_count < 100
         && let Some(row) = rows.next().map_err(sqlite_err)?
     {
-        if visible_row(row, 11, 4, wt, rebindings)? {
+        if visible_row(conn, row, 11, 4, wt, rebindings)? {
             let mut hit = edge_hit(row).map_err(sqlite_err)?;
             let mut canonical = row.get::<_, Option<String>>(10).map_err(sqlite_err)?;
             // Rebindings preserve path and qualified name, but can change
             // attributes. A hidden declaration contributes no metadata.
-            let rebound = hit
-                .dst_symbol_id
-                .as_ref()
-                .and_then(|id| rebindings.base_to_overlay.get(id));
-            let test = if let Some(mapped) = rebound {
-                hit.dst_symbol_id = Some(mapped.clone());
-                prefer_prod && rebindings.rebound_tests.contains(mapped)
+            let state = if let Some(id) = hit.dst_symbol_id.as_deref() {
+                if let (Some(rel_path), Some(qname), Some(kind)) = (
+                    row.get::<_, Option<String>>(14).map_err(sqlite_err)?,
+                    canonical.as_ref(),
+                    row.get::<_, Option<String>>(15).map_err(sqlite_err)?,
+                ) {
+                    rebindings.lookup_outgoing_target(conn, id, &(rel_path, qname.clone(), kind))?
+                } else {
+                    TargetRebind::Hidden
+                }
             } else {
-                let hidden = hit
-                    .dst_symbol_id
-                    .as_ref()
-                    .is_some_and(|id| rebindings.hidden.contains(id) || canonical.is_none());
-                if hidden {
+                TargetRebind::Normal
+            };
+            let test = match state {
+                TargetRebind::Mapped {
+                    id: mapped,
+                    is_rebound_test,
+                } => {
+                    hit.dst_symbol_id = Some(mapped);
+                    prefer_prod && is_rebound_test
+                }
+                TargetRebind::Hidden => {
                     hit.dst_symbol_id = None;
                     hit.dst_rel_path = None;
                     canonical = None;
+                    prefer_prod
+                        && priority::test_parts(
+                            hit.dst_rel_path.as_deref().unwrap_or_default(),
+                            canonical.as_deref().unwrap_or(&hit.dst_name),
+                            "",
+                        )
                 }
-                prefer_prod
-                    && priority::test_parts(
-                        hit.dst_rel_path.as_deref().unwrap_or_default(),
-                        canonical.as_deref().unwrap_or(&hit.dst_name),
-                        if hidden {
-                            ""
-                        } else {
+                TargetRebind::Normal => {
+                    prefer_prod
+                        && priority::test_parts(
+                            hit.dst_rel_path.as_deref().unwrap_or_default(),
+                            canonical.as_deref().unwrap_or(&hit.dst_name),
                             row.get_ref(13)
                                 .map_err(sqlite_err)?
                                 .as_str()
-                                .unwrap_or_default()
-                        },
-                    )
+                                .unwrap_or_default(),
+                        )
+                }
             };
             let dest = if test {
                 if test_count >= 100 {
@@ -2335,18 +2398,29 @@ impl RustGraph {
         ids: &[String],
         incoming: bool,
         limit: usize,
-        rebindings: &InheritedRebindings,
+        rebindings: &LazyRebindings,
     ) -> T3Result<HashMap<String, Vec<EdgeHit>>> {
         let scope_id = self.storage_wt();
         let wt = scope_id.as_str();
+        let incoming_ensured = if incoming && rebindings.is_overlay() && !ids.is_empty() {
+            Some(rebindings.ensure_for_symbol_ids(&self.conn, ids)?)
+        } else {
+            None
+        };
         let mut pairs = Vec::new();
-        for id in ids {
-            pairs.push((id, id));
-            if incoming {
-                pairs.extend(rebindings.originals(id).iter().map(|base| (id, base)));
+        let mut orig_holders: Vec<Vec<String>> = Vec::new();
+        if let Some(ensured) = incoming_ensured {
+            for id in ids {
+                orig_holders.push(ensured.originals(id));
             }
         }
-        let visible = edge_scopes(wt, 2, !rebindings.shared_sources.is_empty());
+        for (idx, id) in ids.iter().enumerate() {
+            pairs.push((id.as_str(), id.as_str()));
+            if let Some(origs) = orig_holders.get(idx) {
+                pairs.extend(origs.iter().map(|base| (id.as_str(), base.as_str())));
+            }
+        }
+        let visible = edge_scopes(wt, 2, rebindings.has_shared_sources());
         let driver = if incoming {
             "e.dst_symbol_id=p.probe"
         } else {
@@ -2358,7 +2432,7 @@ impl RustGraph {
                 unresolved_qualifier(self.has_qualifier(), "t.qualified_name", "t.rel_path");
             let lexical = self.edge_features().lexical_columns();
             format!("UNION ALL SELECT e.id,e.edge_kind,e.src_symbol_id,s.qualified_name,e.src_rel_path,e.dst_name,NULL,NULL,e.line,e.confidence,e.worktree_id,p.target,
- {lexical},t.rel_path,tf.lang,t.kind,t.is_exported,f.lang
+ {lexical},t.rel_path,tf.lang,t.kind,t.is_exported,f.lang,NULL,NULL
  FROM p CROSS JOIN cg_symbols t ON t.id=p.target
  JOIN cg_files tf ON tf.worktree_id=t.worktree_id AND tf.rel_path=t.rel_path
  CROSS JOIN cg_edges e ON e.dst_name IN (t.name,t.qualified_name)
@@ -2370,7 +2444,7 @@ impl RustGraph {
         let sql=format!("WITH p(target,probe) AS (SELECT value->>0,value->>1 FROM json_each(?1))
  SELECT e.id,e.edge_kind,e.src_symbol_id,s.qualified_name,e.src_rel_path,
  CASE WHEN e.edge_kind='calls' THEN ds.qualified_name ELSE e.dst_name END,
- ds.id,ds.rel_path,e.line,e.confidence,e.worktree_id,p.target,NULL,NULL,NULL,NULL,NULL,NULL,NULL
+ ds.id,ds.rel_path,e.line,e.confidence,e.worktree_id,p.target,NULL,NULL,NULL,NULL,NULL,NULL,NULL,ds.qualified_name,ds.kind
  FROM p CROSS JOIN cg_edges e ON {driver} JOIN cg_symbols s ON s.id=e.src_symbol_id JOIN cg_symbols ds ON ds.id=e.dst_symbol_id
  WHERE {visible} AND {incoming_filter} AND (p.target=p.probe OR e.worktree_id<>?2) {unresolved}");
         let mut stmt = self.conn.prepare_cached(&sql).map_err(sqlite_err)?;
@@ -2378,20 +2452,57 @@ impl RustGraph {
             .query(params![serde_json::json!(pairs).to_string(), wt])
             .map_err(sqlite_err)?;
         let mut out = crate::context::bfs::Neighbors::default();
-        while let Some(row) = rows.next().map_err(sqlite_err)? {
-            if !visible_row(row, 10, 4, wt, rebindings)? {
-                continue;
-            }
-            let mut edge = edge_hit(row).map_err(sqlite_err)?;
-            let string = |i: usize| row.get::<_, String>(i).map_err(sqlite_err);
-            let key = string(11)?;
-            if let Some(dst) = edge.dst_symbol_id.as_mut() {
-                if let Some(mapped) = rebindings.base_to_overlay.get(dst) {
-                    dst.clone_from(mapped);
-                } else if rebindings.hidden.contains(dst) {
+        if let Some(ensured) = incoming_ensured {
+            while let Some(row) = rows.next().map_err(sqlite_err)? {
+                if !visible_row(&self.conn, row, 10, 4, wt, rebindings)? {
                     continue;
                 }
-            } else {
+                let mut edge = edge_hit(row).map_err(sqlite_err)?;
+                let string = |i: usize| row.get::<_, String>(i).map_err(sqlite_err);
+                let key = string(11)?;
+                if let Some(dst) = edge.dst_symbol_id.as_mut() {
+                    if let Some(mapped) = ensured.base_to_overlay(dst) {
+                        *dst = mapped;
+                    } else if ensured.hidden(dst) {
+                        continue;
+                    }
+                } else {
+                    let lang = string(15)?;
+                    let source = string(18)?;
+                    let family = LangFamily::from_storage(&lang);
+                    if !(matches!(edge.edge_kind.as_str(), "route_handler" | "rpc_dispatch")
+                        || (edge.edge_kind == "sql_table" && lang == "sql")
+                        || source == lang
+                        || (family != LangFamily::Other
+                            && family == LangFamily::from_storage(&source)))
+                        || !lexical_match(
+                            row,
+                            12,
+                            &edge.src_rel_path,
+                            &string(14)?,
+                            &lang,
+                            &string(16)?,
+                            row.get(17).map_err(sqlite_err)?,
+                        )
+                        .map_err(sqlite_err)?
+                    {
+                        continue;
+                    }
+                }
+                crate::context::add_neighbor(&mut out, &key, edge, incoming, limit);
+            }
+            return Ok(out.finish());
+        }
+        let mut pending_rows = Vec::new();
+        let mut pending_keys = Vec::new();
+        while let Some(row) = rows.next().map_err(sqlite_err)? {
+            if !visible_row(&self.conn, row, 10, 4, wt, rebindings)? {
+                continue;
+            }
+            let edge = edge_hit(row).map_err(sqlite_err)?;
+            let string = |i: usize| row.get::<_, String>(i).map_err(sqlite_err);
+            let key = string(11)?;
+            if edge.dst_symbol_id.is_none() {
                 let lang = string(15)?;
                 let source = string(18)?;
                 let family = LangFamily::from_storage(&lang);
@@ -2412,8 +2523,32 @@ impl RustGraph {
                 {
                     continue;
                 }
+            } else if rebindings.is_overlay()
+                && let Some(rel_path) = edge.dst_rel_path.as_deref()
+                && rebindings.is_rebind_relevant_path(&self.conn, rel_path)?
+            {
+                let qname: String = row.get(19).map_err(sqlite_err)?;
+                let kind: String = row.get(20).map_err(sqlite_err)?;
+                pending_keys.push((rel_path.to_owned(), qname, kind));
             }
-            crate::context::add_neighbor(&mut out, &key, edge, incoming, limit);
+            if !rebindings.is_overlay() {
+                crate::context::add_neighbor(&mut out, &key, edge, incoming, limit);
+            } else {
+                pending_rows.push((key, edge));
+            }
+        }
+        if rebindings.is_overlay() {
+            let ensured = rebindings.ensure_groups(&self.conn, pending_keys)?;
+            for (key, mut edge) in pending_rows {
+                if let Some(dst) = edge.dst_symbol_id.as_mut() {
+                    if let Some(mapped) = ensured.base_to_overlay(dst) {
+                        *dst = mapped;
+                    } else if ensured.hidden(dst) {
+                        continue;
+                    }
+                }
+                crate::context::add_neighbor(&mut out, &key, edge, incoming, limit);
+            }
         }
         Ok(out.finish())
     }

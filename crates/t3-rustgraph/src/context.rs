@@ -20,7 +20,7 @@ use crate::query::hydrate_symbols;
 use crate::resident::GraphSnapshot;
 use crate::schema::{has_table, sqlite_err};
 use crate::store::is_test_rel_path;
-use crate::store::scope::{InheritedRebindings, ReadSnapshot, SnapshotStamp, VisibleScope};
+use crate::store::scope::{LazyRebindings, ReadSnapshot, SnapshotStamp, VisibleScope};
 use crate::types::{
     EdgeHit, ImpactReport, LangFamily, ModuleCycle, ModuleSummary, ProjectSkeleton,
     RustGraphStatus, SymbolHit, extract_prompt_code_tokens,
@@ -656,7 +656,7 @@ fn legacy_score(index: usize) -> f64 {
 
 fn legacy_search(
     graph: &RustGraph,
-    rebindings: &InheritedRebindings,
+    rebindings: &LazyRebindings,
     query: &str,
     lang: Option<&str>,
     kind: Option<&str>,
@@ -900,7 +900,7 @@ fn legacy_skeleton(
 // Created inside with_adapter's read transaction and never shared across snapshots.
 struct StoreContextSession<'a> {
     graph: &'a RustGraph,
-    rebindings: OnceCell<InheritedRebindings>,
+    rebindings: OnceCell<LazyRebindings>,
 }
 
 impl<'a> StoreContextSession<'a> {
@@ -915,11 +915,11 @@ impl<'a> StoreContextSession<'a> {
         Ok(self.graph.has_core_tables())
     }
 
-    fn rebindings(&self) -> T3Result<&InheritedRebindings> {
+    fn rebindings(&self) -> T3Result<&LazyRebindings> {
         if let Some(cached) = self.rebindings.get() {
             return Ok(cached);
         }
-        let loaded = InheritedRebindings::load(&self.graph.conn, &self.graph.storage_wt())?;
+        let loaded = LazyRebindings::open_lazy(&self.graph.conn, &self.graph.storage_wt())?;
         Ok(self.rebindings.get_or_init(|| loaded))
     }
 }

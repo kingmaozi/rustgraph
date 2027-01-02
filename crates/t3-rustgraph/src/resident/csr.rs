@@ -542,10 +542,19 @@ pub(super) fn duplicates(bodies: &[DupGroup], csr: &Csr) -> Vec<crate::Duplicate
 #[derive(Default)]
 struct Hubs {
     rows: u32,
+    all_scores: Vec<f64>,
     candidates: Vec<(f64, u32, u32, u32)>,
 }
 impl Hubs {
-    fn add(&mut self, node: u32, s: &SymbolRecord, score: f64, count: u32, weighted: bool) {
+    fn add(
+        &mut self,
+        node: u32,
+        s: &SymbolRecord,
+        score: f64,
+        count: u32,
+        weighted: bool,
+        row_idx: u32,
+    ) {
         if count > 0 {
             let weight = if weighted && s.flags & 2 != 0 {
                 0.25
@@ -553,7 +562,7 @@ impl Hubs {
                 1.
             };
             self.candidates
-                .push((score * weight, count, node, self.rows));
+                .push((score * weight, count, node, row_idx));
         }
     }
     fn finish(
@@ -574,8 +583,23 @@ impl Hubs {
                 .then_with(|| key(a.2).cmp(&key(b.2)))
         });
         // The SQL LIMIT precedes test weighting, even for ties across row 384.
+        // Rows were scanned in WITHOUT ROWID PK order (worktree_id, symbol_id),
+        // matching idx_cg_pagerank_wt_rank (worktree_id, rank DESC, symbol_id ASC).
         let positions = if window && (self.rows > 384 || symbols.len() > 384) {
-            self.candidates.iter().map(|v| v.3).collect()
+            let mut order: Vec<u32> = (0..self.rows).collect();
+            order.sort_unstable_by(|&a, &b| {
+                self.all_scores[b as usize]
+                    .total_cmp(&self.all_scores[a as usize])
+                    .then_with(|| a.cmp(&b))
+            });
+            let mut rank_pos = vec![0u32; self.rows as usize];
+            for (rank_idx, &orig_idx) in order.iter().enumerate() {
+                rank_pos[orig_idx as usize] = (rank_idx + 1) as u32;
+            }
+            self.candidates
+                .iter()
+                .map(|v| rank_pos[v.3 as usize])
+                .collect()
         } else {
             Box::default()
         };
@@ -668,14 +692,23 @@ pub(super) fn load(
         hidden.sort_unstable();
     }
     let rebindings = InheritedRebindings::load(c, wt)?;
+    let sym_scope =
+        VisibleScope::with_shares(wt, !wt.is_empty() && !rebindings.shared_sources.is_empty());
+    let wt_count: i64 = c
+        .query_row("SELECT COUNT(DISTINCT worktree_id) FROM cg_files", [], |r| {
+            r.get(0)
+        })
+        .map_err(sqlite_err)?;
     let file_bytes =
         files.len() * size_of::<FileRecord>() + map_bytes(&file_shas) + hidden.len() * 4;
     let mut bodies = HashMap::<String, Body>::new();
+    let sym_scan = if wt_count <= 3 { "NOT INDEXED" } else { "" };
     let mut stmt = c
         .prepare(&format!(
             "SELECT s.id,s.rel_path,s.name,s.qualified_name,s.kind,s.signature,
-             s.line_start,s.line_end,s.line_span,s.param_count,s.visibility,s.is_exported,s.body_hash FROM cg_symbols s WHERE {} ORDER BY s.rowid",
-            scope.symbol_visible("s", 1)
+             s.line_start,s.line_end,s.line_span,s.param_count,s.visibility,s.is_exported,s.body_hash
+             FROM cg_symbols s {sym_scan} WHERE {} ORDER BY s.rowid",
+            sym_scope.symbol_visible("s", 1)
         ))
         .map_err(sqlite_err)?;
     let mut rows = stmt.query([wt]).map_err(sqlite_err)?;
@@ -692,10 +725,43 @@ pub(super) fn load(
     let mut lower = String::new();
     let mut last_file = NONE;
     let mut path_terms = Vec::new();
+    let mut path_id_tokens = Vec::new();
+    let mut sym_tok_ids = Vec::with_capacity(48);
+    let mut last_path = String::new();
+    let folded_id = |word: &str, pool: &mut Intern, lower: &mut String| -> u32 {
+        if word.bytes().any(|b| b.is_ascii_uppercase()) {
+            lower.clear();
+            lower.push_str(word);
+            lower.make_ascii_lowercase();
+            pool.put(lower)
+        } else {
+            pool.put(word)
+        }
+    };
+    let lower_id = |word: &str, pool: &mut Intern, lower: &mut String| -> u32 {
+        if word.is_ascii() {
+            if word.bytes().any(|b| b.is_ascii_uppercase()) {
+                lower.clear();
+                lower.push_str(word);
+                lower.make_ascii_lowercase();
+                pool.put(lower)
+            } else {
+                pool.put(word)
+            }
+        } else {
+            *lower = word.to_lowercase();
+            pool.put(lower)
+        }
+    };
     while let Some(r) = rows.next().map_err(sqlite_err)? {
         let path = text(r, 1)?;
-        let Some(&file) = paths.get(path) else {
-            continue;
+        let file = if last_file != NONE && last_path == path {
+            last_file
+        } else {
+            let Some(&f) = paths.get(path) else {
+                continue;
+            };
+            f
         };
         let (id, name, qname, signature) = (text(r, 0)?, text(r, 2)?, text(r, 3)?, text(r, 5)?);
         let number = |i: usize| {
@@ -709,38 +775,71 @@ pub(super) fn load(
         f.symbol_count += 1;
         let node = symbols.len() as u32;
         by_file.push((f.path_str, node));
-        let mut folded = |word: &str| {
-            if word.bytes().any(|b| b.is_ascii_uppercase()) {
+        let name_has_upper = name.bytes().any(|b| b.is_ascii_uppercase());
+        let name_key = if name_has_upper {
+            lower.clear();
+            lower.push_str(name);
+            lower.make_ascii_lowercase();
+            pool.put(&lower)
+        } else {
+            pool.put(name)
+        };
+        let (qname_has_upper, qname_key) = if name == qname {
+            (name_has_upper, name_key)
+        } else {
+            let up = qname.bytes().any(|b| b.is_ascii_uppercase());
+            let key = if up {
                 lower.clear();
-                lower.push_str(word);
+                lower.push_str(qname);
                 lower.make_ascii_lowercase();
                 pool.put(&lower)
             } else {
-                pool.put(word)
-            }
-        };
-        let name_key = folded(name);
-        let qname_key = if name == qname {
-            name_key
-        } else {
-            folded(qname)
+                pool.put(qname)
+            };
+            (up, key)
         };
         names.push((name_key, node));
         qnames.push((qname_key, node));
-        if tokens {
-            let fields = if name == qname {
-                [name, path, ""]
-            } else {
-                [name, qname, path]
-            };
-            for t in IdentifierTokens::new(&fields).parts() {
-                by_token.push((folded(t), node));
-            }
-        }
         if last_file != file {
             last_file = file;
+            last_path.clear();
+            last_path.push_str(path);
             path_terms.clear();
-            path_terms.extend(lexemes(path).map(|word| pool.put(&word.to_lowercase())));
+            for word in lexemes(path) {
+                path_terms.push(lower_id(word, &mut pool, &mut lower));
+            }
+            if tokens {
+                path_id_tokens.clear();
+                for t in IdentifierTokens::new(&[path]).parts() {
+                    path_id_tokens.push(folded_id(t, &mut pool, &mut lower));
+                }
+            }
+        }
+        if tokens {
+            // IdentifierTokens caps at 48 parts and deduplicates by eq_ignore_ascii_case,
+            // which is exact equality on ASCII-folded interned IDs.
+            sym_tok_ids.clear();
+            let sym_fields: &[&str] = if name == qname {
+                &[name]
+            } else {
+                &[name, qname]
+            };
+            for t in IdentifierTokens::new(sym_fields).parts() {
+                let tid = folded_id(t, &mut pool, &mut lower);
+                sym_tok_ids.push(tid);
+                by_token.push((tid, node));
+            }
+            if sym_tok_ids.len() < 48 {
+                for &pid in &path_id_tokens {
+                    if !sym_tok_ids.contains(&pid) {
+                        sym_tok_ids.push(pid);
+                        by_token.push((pid, node));
+                        if sym_tok_ids.len() == 48 {
+                            break;
+                        }
+                    }
+                }
+            }
         }
         sym_terms.clear();
         sym_terms.extend_from_slice(&path_terms);
@@ -757,14 +856,7 @@ pub(super) fn load(
         let fields = [name, qname, signature];
         for text in &fields[if simple { 2 } else { 0 }..] {
             for word in lexemes(text) {
-                lower.clear();
-                if word.is_ascii() {
-                    lower.push_str(word);
-                    lower.make_ascii_lowercase()
-                } else {
-                    lower = word.to_lowercase();
-                }
-                sym_terms.push(pool.put(&lower));
+                sym_terms.push(lower_id(word, &mut pool, &mut lower));
                 length += 1;
             }
         }
@@ -781,11 +873,23 @@ pub(super) fn load(
         }
         doc_lengths.push(length);
         total += length as usize;
+        let name_str = if name_has_upper {
+            pool.put(name)
+        } else {
+            name_key
+        };
+        let qname_str = if name == qname {
+            name_str
+        } else if qname_has_upper {
+            pool.put(qname)
+        } else {
+            qname_key
+        };
         symbols.push(SymbolRecord {
             id_str: pool.put(id),
             file,
-            name_str: pool.put(name),
-            qname_str: pool.put(qname),
+            name_str,
+            qname_str,
             kind_str: pool.put(text(r, 4)?),
             sig_str: pool.put(signature),
             vis_str: pool.put(text(r, 10)?),
@@ -847,23 +951,28 @@ pub(super) fn load(
         Vec::new()
     };
     if rank {
+        let track_scores = fan_in && has_deps;
         let sql = if fan_in {
-            "SELECT symbol_id,rank,fan_in FROM cg_pagerank WHERE worktree_id=?1 ORDER BY rank DESC"
+            "SELECT symbol_id,rank,fan_in FROM cg_pagerank NOT INDEXED WHERE worktree_id=?1"
         } else {
-            "SELECT symbol_id,rank FROM cg_pagerank WHERE worktree_id=?1"
+            "SELECT symbol_id,rank FROM cg_pagerank NOT INDEXED WHERE worktree_id=?1"
         };
         let mut stmt = c.prepare(sql).map_err(sqlite_err)?;
         let mut rows = stmt.query([wt]).map_err(sqlite_err)?;
         while let Some(r) = rows.next().map_err(sqlite_err)? {
+            let row_idx = hubs.rows;
             hubs.rows += 1;
+            let score: f64 = r.get(1).map_err(sqlite_err)?;
+            if track_scores {
+                hubs.all_scores.push(score);
+            }
             let Some(&node) = nodes.get(text(r, 0)?) else {
                 continue;
             };
-            let score: f64 = r.get(1).map_err(sqlite_err)?;
             let s = &mut symbols[node as usize];
             s.rank_bits = (score as f32).to_bits();
-            if fan_in && has_deps {
-                hubs.add(node, s, score, r.get(2).map_err(sqlite_err)?, true);
+            if track_scores {
+                hubs.add(node, s, score, r.get(2).map_err(sqlite_err)?, true, row_idx);
             } else if let Some(value) = legacy_rank.get_mut(node as usize) {
                 *value = score;
             }
@@ -902,14 +1011,48 @@ pub(super) fn load(
     } else {
         "''"
     };
-    let site_column = crate::store::site_column(c)?;
-    let mut extra = HashMap::new();
-    let sql = format!(
+    let has_edge_sites_table = crate::schema::has_table(c, "cg_edge_sites")?;
+    let bulk_sites = has_edge_sites_table
+        && c.prepare_cached("SELECT edge_id FROM cg_edge_sites LIMIT 0")
+            .is_ok();
+    let mut extra = HashMap::<i64, Box<[u32]>>::new();
+    if bulk_sites {
+        let mut s_stmt = c
+            .prepare("SELECT edge_id,lines FROM cg_edge_sites")
+            .map_err(sqlite_err)?;
+        let mut s_rows = s_stmt.query([]).map_err(sqlite_err)?;
+        let mut extra_value_bytes = 0usize;
+        while let Some(sr) = s_rows.next().map_err(sqlite_err)? {
+            let edge_id: i64 = sr.get(0).map_err(sqlite_err)?;
+            let lines: Vec<u32> = match sr.get_ref(1).map_err(sqlite_err)?.as_str() {
+                Ok(raw) if !raw.is_empty() && raw != "[]" => {
+                    serde_json::from_str(raw).unwrap_or_default()
+                }
+                _ => Vec::new(),
+            };
+            if !lines.is_empty() {
+                extra_value_bytes = extra_value_bytes.saturating_add(lines.len() * size_of::<u32>());
+                extra.insert(edge_id, lines.into_boxed_slice());
+                if !grow(symbol_bytes + pool.mem_bytes() + extra_value_bytes + map_bytes(&extra)) {
+                    return Ok(None);
+                }
+            }
+        }
+    }
+    let site_column = if bulk_sites {
+        None
+    } else if has_edge_sites_table {
+        Some(crate::store::site_column(c)?)
+    } else {
+        None
+    };
+    let site_select = site_column.map_or(String::new(), |col| format!(",{col}"));
+    let single_pass_edges = wt_count <= 3;
+    let base_select = format!(
         "SELECT e.src_symbol_id,e.src_rel_path,e.dst_symbol_id,e.dst_name,
-        e.dst_rel_path,{qualifier},e.edge_kind,e.line,e.confidence,{scope_rel},e.id,e.worktree_id,{site_column}
-        FROM cg_edges e WHERE e.worktree_id=?1"
+        e.dst_rel_path,{qualifier},e.edge_kind,e.line,e.confidence,{scope_rel},e.id,e.worktree_id{site_select}"
     );
-    let mut stmt = c.prepare(&sql).map_err(sqlite_err)?;
+    let empty = pool.put("");
     let mut ordered = Vec::with_capacity(edge_count);
     let mut anchors = HashMap::new();
     let mut test_imports = Vec::new();
@@ -919,169 +1062,267 @@ pub(super) fn load(
     let mut reexport_edges = Vec::new();
     let mut export_names = std::collections::HashSet::new();
     let mut external = std::collections::HashSet::new();
-    for scope_id in std::iter::once(wt)
-        .chain((!wt.is_empty()).then_some(""))
-        .chain(rebindings.shared_sources.iter().map(String::as_str))
-    {
-        let mut rows = stmt.query([scope_id]).map_err(sqlite_err)?;
-        while let Some(r) = rows.next().map_err(sqlite_err)? {
-            let edge_wt = text(r, 11)?;
-            let path = text(r, 1)?;
-            if !rebindings.is_edge_visible(wt, edge_wt, path) {
-                continue;
-            }
-            visible_edges += 1;
-            let dst = optional_text(r, 2)?;
-            if !counts.is_empty()
-                && let Some(id) = dst
-            {
-                // Legacy skeletons without a dependency table join raw IDs only.
-                let bound = if has_deps {
-                    rebindings
-                        .base_to_overlay
-                        .get(id)
-                        .map_or(id, String::as_str)
-                } else {
-                    id
-                };
-                if let Some(&node) = nodes.get(bound) {
-                    counts[node as usize] += 1;
-                }
-            }
-            let Some(&src_file) = paths.get(path) else {
-                continue;
+    let mut last_vis_wt = String::new();
+    let mut last_vis_path = String::new();
+    let mut last_vis_valid = false;
+    let mut last_vis_ok = false;
+    let mut last_e_path = String::new();
+    let mut last_e_path_valid = false;
+    let mut last_src_file = NONE;
+    let mut last_is_test = false;
+    let mut last_is_ext_lang = false;
+    let mut last_src = String::new();
+    let mut last_src_valid = false;
+    let mut last_src_node = NONE;
+    let mut process_edge_row = |r: &rusqlite::Row<'_>| -> T3Result<bool> {
+        let edge_wt = text(r, 11)?;
+        let path = text(r, 1)?;
+        let visible = if wt.is_empty() {
+            edge_wt.is_empty()
+        } else if last_vis_valid && last_vis_wt == edge_wt && last_vis_path == path {
+            last_vis_ok
+        } else {
+            let vis = rebindings.is_edge_visible(wt, edge_wt, path);
+            last_vis_wt.clear();
+            last_vis_wt.push_str(edge_wt);
+            last_vis_path.clear();
+            last_vis_path.push_str(path);
+            last_vis_valid = true;
+            last_vis_ok = vis;
+            vis
+        };
+        if !visible {
+            return Ok(true);
+        }
+        visible_edges += 1;
+        let dst = optional_text(r, 2)?;
+        if !counts.is_empty()
+            && let Some(id) = dst
+        {
+            // Legacy skeletons without a dependency table join raw IDs only.
+            let bound = if has_deps {
+                rebindings
+                    .base_to_overlay
+                    .get(id)
+                    .map_or(id, String::as_str)
+            } else {
+                id
             };
-            let src = text(r, 0)?;
-            let src_node = nodes.get(src).copied().unwrap_or(NONE);
-            if src_node == NONE {
-                anchors.insert(src_file, pool.put(src));
+            if let Some(&node) = nodes.get(bound) {
+                counts[node as usize] += 1;
             }
+        }
+        let (src_file, is_test_src, external_lang) = if last_e_path_valid && last_e_path == path {
+            (last_src_file, last_is_test, last_is_ext_lang)
+        } else {
+            let Some(&sf) = paths.get(path) else {
+                return Ok(true);
+            };
+            let is_test = crate::context::test_select::is_test_path(path);
+            let ext_lang = files.get(sf as usize).is_some_and(|f| {
+                matches!(
+                    pool.str_of(f.lang_str),
+                    "go" | "python" | "typescript" | "tsx" | "javascript"
+                )
+            });
+            last_e_path.clear();
+            last_e_path.push_str(path);
+            last_e_path_valid = true;
+            last_src_file = sf;
+            last_is_test = is_test;
+            last_is_ext_lang = ext_lang;
+            (sf, is_test, ext_lang)
+        };
+        let src = text(r, 0)?;
+        let src_node = if last_src_valid && last_src == src {
+            last_src_node
+        } else {
+            let n = nodes.get(src).copied().unwrap_or(NONE);
+            last_src.clear();
+            last_src.push_str(src);
+            last_src_valid = true;
+            last_src_node = n;
+            n
+        };
+        if src_node == NONE {
+            anchors.insert(src_file, pool.put(src));
+        }
 
-            let name = text(r, 3)?;
-            let rel = optional_text(r, 4)?;
-            let qual = text(r, 5)?;
-            let kind = text(r, 6)?;
-            let mut kind_bits = KINDS
-                .iter()
-                .position(|&k| k == kind)
-                .ok_or_else(|| T3Error::Other(format!("unknown edge kind {kind}")))?
-                as u16;
-            if dst.is_none() && kind == "calls" {
-                kind_bits |= match r
-                    .get_ref(9)
-                    .map_err(sqlite_err)?
-                    .as_str()
-                    .unwrap_or_default()
-                {
-                    "@method" => METHOD_SCOPE,
-                    "@method:generic" => METHOD_GENERIC_SCOPE,
-                    "@pattern" => VARIANT_SCOPE,
-                    s if s.starts_with("@variant:")
-                        || s.starts_with("@field:")
-                        || (path.ends_with(".rs") && s.starts_with("@factory:")) =>
-                    {
-                        VARIANT_SCOPE
-                    }
-                    _ => 0,
-                };
-            }
-            let mapped = dst
-                .filter(|_| edge_wt != wt)
-                .and_then(|id| rebindings.base_to_overlay.get(id));
-            if mapped.is_some() {
-                kind_bits |= REBOUND
-            }
-            let node = mapped
-                .map(String::as_str)
-                .or(dst)
-                .and_then(|id| nodes.get(id))
-                .copied()
-                .unwrap_or(NONE);
-            if dst.is_some() && node == NONE {
-                kind_bits |= HIDDEN;
-            }
-            let dst_qual_str = pool.put(qual);
-            let dst_rel_str = rel
-                .filter(|_| kind_bits & HIDDEN == 0)
-                .map_or(NONE, |p| pool.put(p));
-            // File imports survive symbol ID changes, but not file tombstones.
-            if kind == "imports"
-                && !name.starts_with("export:")
-                && crate::context::test_select::is_test_path(path)
-                && let Some(&target_file) = rel.and_then(|p| paths.get(p))
+        let name = text(r, 3)?;
+        let rel = optional_text(r, 4)?;
+        let qual = text(r, 5)?;
+        let kind = text(r, 6)?;
+        let mut kind_bits = match kind {
+            "calls" => 0u16,
+            "imports" => 1,
+            "implements" => 2,
+            "extends" => 3,
+            "contains" => 4,
+            "references" => 5,
+            "type_ref" => 6,
+            "route_handler" => 7,
+            "rpc_dispatch" => 8,
+            "sql_table" => 9,
+            _ => return Err(T3Error::Other(format!("unknown edge kind {kind}"))),
+        };
+        if dst.is_none() && kind == "calls" {
+            kind_bits |= match r
+                .get_ref(9)
+                .map_err(sqlite_err)?
+                .as_str()
+                .unwrap_or_default()
             {
-                let dst_path_str = files[target_file as usize].path_str;
-                test_imports.push((dst_path_str, src_file));
-            }
-            if g.has_qualifier() && kind == "imports" && dst.is_none() {
-                let key = (src_file, dst_qual_str);
-                imports
-                    .entry(key)
-                    .and_modify(|v| {
-                        if *v != dst_rel_str {
-                            *v = NONE
-                        }
-                    })
-                    .or_insert(dst_rel_str);
-                let external_lang = files.get(src_file as usize).is_some_and(|f| {
-                    matches!(
-                        pool.str_of(f.lang_str),
-                        "go" | "python" | "typescript" | "tsx" | "javascript"
-                    )
-                });
-                if external_lang
-                    && rel.is_none()
-                    && !name.starts_with('.')
-                    && !text(r, 9)?.starts_with('.')
+                "@method" => METHOD_SCOPE,
+                "@method:generic" => METHOD_GENERIC_SCOPE,
+                "@pattern" => VARIANT_SCOPE,
+                s if s.starts_with("@variant:")
+                    || s.starts_with("@field:")
+                    || (path.ends_with(".rs") && s.starts_with("@factory:")) =>
                 {
-                    external.insert(key);
+                    VARIANT_SCOPE
                 }
+                _ => 0,
+            };
+        }
+        let mapped = dst
+            .filter(|_| edge_wt != wt)
+            .and_then(|id| rebindings.base_to_overlay.get(id));
+        if mapped.is_some() {
+            kind_bits |= REBOUND
+        }
+        let node = mapped
+            .map(String::as_str)
+            .or(dst)
+            .and_then(|id| nodes.get(id))
+            .copied()
+            .unwrap_or(NONE);
+        if dst.is_some() && node == NONE {
+            kind_bits |= HIDDEN;
+        }
+        let dst_qual_str = if qual.is_empty() {
+            empty
+        } else {
+            pool.put(qual)
+        };
+        let need_target = kind_bits & HIDDEN == 0 || (kind == "imports" && is_test_src);
+        let target_file_opt = if need_target {
+            rel.and_then(|p| paths.get(p).copied())
+        } else {
+            None
+        };
+        let dst_rel_str = if kind_bits & HIDDEN != 0 {
+            NONE
+        } else {
+            match (rel, target_file_opt) {
+                (None, _) => NONE,
+                (Some(_), Some(tf)) => files[tf as usize].path_str,
+                (Some(p), None) => pool.put(p),
             }
-            if kind == "imports" && name.starts_with("export:") {
-                export_names.insert(pool.put(name));
-                reexport_files.insert(files[src_file as usize].path_str);
+        };
+        // File imports survive symbol ID changes, but not file tombstones.
+        if kind == "imports"
+            && !name.starts_with("export:")
+            && is_test_src
+            && let Some(target_file) = target_file_opt
+        {
+            let dst_path_str = files[target_file as usize].path_str;
+            test_imports.push((dst_path_str, src_file));
+        }
+        if g.has_qualifier() && kind == "imports" && dst.is_none() {
+            let key = (src_file, dst_qual_str);
+            imports
+                .entry(key)
+                .and_modify(|v| {
+                    if *v != dst_rel_str {
+                        *v = NONE
+                    }
+                })
+                .or_insert(dst_rel_str);
+            if external_lang
+                && rel.is_none()
+                && !name.starts_with('.')
+                && !text(r, 9)?.starts_with('.')
+            {
+                external.insert(key);
             }
-            let dst_name_str = pool.put(name);
-            let dst_qname_str = symbols
-                .get(node as usize)
-                .map_or(dst_name_str, |s| s.qname_str);
+        }
+        let (dst_name_str, dst_qname_str) = if let Some(s) = symbols.get(node as usize) {
+            let ns = if name == pool.str_of(s.name_str) {
+                s.name_str
+            } else {
+                pool.put(name)
+            };
+            (ns, s.qname_str)
+        } else {
+            let ns = pool.put(name);
+            (ns, ns)
+        };
+        if kind == "imports" && name.starts_with("export:") {
+            export_names.insert(dst_name_str);
+            reexport_files.insert(files[src_file as usize].path_str);
+        }
+        let row_id = r.get::<_, i64>(10).map_err(sqlite_err)?;
+        if site_column.is_some() {
             let lines = crate::store::site_lines(r, 12)?;
             if !lines.is_empty() {
-                extra.insert(
-                    r.get::<_, i64>(10).map_err(sqlite_err)?,
-                    lines.into_boxed_slice(),
-                );
+                extra.insert(row_id, lines.into_boxed_slice());
             }
-            ordered.push((
-                r.get::<_, i64>(10).map_err(sqlite_err)?,
-                EdgeRecord {
-                    src_node,
-                    dst_node_or_none: node,
-                    src_file,
-                    dst_name_str,
-                    dst_qname_str,
-                    dst_rel_str,
-                    dst_qual_str,
-                    line: r.get(7).map_err(sqlite_err)?,
-                    kind_bits,
-                    conf_x1000: (r.get::<_, f64>(8).map_err(sqlite_err)? * 1000.).round() as u16,
-                },
-            ));
-            if !grow(
-                symbol_bytes
-                    + pool.mem_bytes()
-                    + ordered.len() * 36
-                    + map_bytes(&imports)
-                    + map_bytes(&anchors),
-            ) {
+        }
+        ordered.push((
+            row_id,
+            EdgeRecord {
+                src_node,
+                dst_node_or_none: node,
+                src_file,
+                dst_name_str,
+                dst_qname_str,
+                dst_rel_str,
+                dst_qual_str,
+                line: r.get(7).map_err(sqlite_err)?,
+                kind_bits,
+                conf_x1000: (r.get::<_, f64>(8).map_err(sqlite_err)? * 1000.).round() as u16,
+            },
+        ));
+        Ok(grow(
+            symbol_bytes
+                + pool.mem_bytes()
+                + ordered.len() * 36
+                + map_bytes(&imports)
+                + map_bytes(&anchors),
+        ))
+    };
+    if single_pass_edges {
+        let sql = if wt.is_empty() {
+            format!("{base_select} FROM cg_edges e NOT INDEXED WHERE e.worktree_id=''")
+        } else {
+            format!("{base_select} FROM cg_edges e NOT INDEXED")
+        };
+        let mut stmt = c.prepare(&sql).map_err(sqlite_err)?;
+        let mut rows = stmt.query([]).map_err(sqlite_err)?;
+        while let Some(r) = rows.next().map_err(sqlite_err)? {
+            if !process_edge_row(r)? {
                 return Ok(None);
+            }
+        }
+    } else {
+        let sql = format!("{base_select} FROM cg_edges e WHERE e.worktree_id=?1");
+        let mut stmt = c.prepare(&sql).map_err(sqlite_err)?;
+        for scope_id in std::iter::once(wt)
+            .chain((!wt.is_empty()).then_some(""))
+            .chain(rebindings.shared_sources.iter().map(String::as_str))
+        {
+            let mut rows = stmt.query([scope_id]).map_err(sqlite_err)?;
+            while let Some(r) = rows.next().map_err(sqlite_err)? {
+                if !process_edge_row(r)? {
+                    return Ok(None);
+                }
             }
         }
     }
     drop((nodes, paths, rebindings));
     for (node, count) in counts.into_iter().enumerate() {
         let score = legacy_rank.get(node).copied().unwrap_or(f64::from(count));
-        hubs.add(node as u32, &symbols[node], score, count, has_deps);
+        hubs.add(node as u32, &symbols[node], score, count, has_deps, 0);
     }
     drop(legacy_rank);
     let (hub_symbols, hub_positions) =
@@ -1123,7 +1364,6 @@ pub(super) fn load(
     else {
         return Ok(None);
     };
-    let empty = pool.put("");
     // Assign CSR positions while the original SQLite edge order is still available
     // for equal-destination incoming probes. File anchors follow real nodes.
     let outgoing_offsets = offsets(symbols.len(), ordered.iter().map(|(_, e)| e.src_node));
@@ -1254,8 +1494,29 @@ pub(super) fn load(
     let hidden_scope = if wt.is_empty() {
         "s.worktree_id > ?1".to_owned()
     } else {
-        format!("NOT {}", scope.symbol_visible("s", 1))
+        format!("NOT {}", sym_scope.symbol_visible("s", 1))
     };
+    let mut buckets = [(0usize, 0usize); 256];
+    {
+        let mut prev = None::<u8>;
+        let mut start = 0usize;
+        for (i, &id) in dictionary.iter().enumerate() {
+            if let Some(&b) = pool.get(id).as_bytes().first()
+                && prev != Some(b)
+            {
+                if let Some(p) = prev {
+                    buckets[p as usize] = (start, i);
+                }
+                prev = Some(b);
+                start = i;
+            }
+        }
+        if let Some(p) = prev {
+            buckets[p as usize] = (start, dictionary.len());
+        }
+    }
+    let mut lower = String::new();
+    let mut counted = std::collections::HashSet::<(u32, usize)>::new();
     let mut other = c
         .prepare(&format!(
             "SELECT name,qualified_name,signature,rel_path FROM cg_symbols s WHERE {hidden_scope}"
@@ -1264,25 +1525,47 @@ pub(super) fn load(
     let mut other_rows = other.query([wt]).map_err(sqlite_err)?;
     while let Some(row) = other_rows.next().map_err(sqlite_err)? {
         corpus_size += 1;
-        let mut counted = std::collections::HashSet::new();
+        counted.clear();
         for (i, field) in [0, 0, 1, 2].into_iter().enumerate() {
             for word in lexemes(text(row, i)?) {
                 total += 1;
-                let word = word.to_lowercase();
-                for len in word
+                let folded: &str = if word.is_ascii() {
+                    if word.bytes().any(|b| b.is_ascii_uppercase()) {
+                        lower.clear();
+                        lower.push_str(word);
+                        lower.make_ascii_lowercase();
+                        lower.as_str()
+                    } else {
+                        word
+                    }
+                } else {
+                    lower = word.to_lowercase();
+                    lower.as_str()
+                };
+                let Some(&b0) = folded.as_bytes().first() else {
+                    continue;
+                };
+                let (mut lo, hi) = buckets[b0 as usize];
+                if lo == hi {
+                    continue;
+                }
+                for len in folded
                     .char_indices()
-                    .map(|(i, _)| i)
-                    .chain([word.len()])
+                    .map(|(idx, _)| idx)
+                    .chain([folded.len()])
                     .filter(|&n| n >= 2)
                 {
-                    let prefix = &word[..len];
-                    let pos = dictionary.partition_point(|&id| pool.get(id) < prefix);
-                    let Some(&first) = dictionary
-                        .get(pos)
-                        .filter(|&&id| pool.get(id).starts_with(prefix))
-                    else {
-                        break;
-                    };
+                    let prefix = &folded[..len];
+                    let cur = pool.get(dictionary[lo]);
+                    if !cur.starts_with(prefix) {
+                        if cur < prefix {
+                            lo += dictionary[lo..hi].partition_point(|&id| pool.get(id) < prefix);
+                        }
+                        if lo >= hi || !pool.get(dictionary[lo]).starts_with(prefix) {
+                            break;
+                        }
+                    }
+                    let first = dictionary[lo];
                     if counted.insert((first, len)) {
                         for count in &mut extra_df.entry((first, len)).or_default()[field..] {
                             *count += 1;
