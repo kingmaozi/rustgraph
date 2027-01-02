@@ -3600,10 +3600,7 @@ impl Index {
         }
     }
 
-    #[allow(
-        clippy::too_many_arguments,
-        reason = "mirrors Index::resolve arguments plus original edge kind"
-    )]
+    #[allow(clippy::too_many_arguments, reason = "mirrors resolve args")]
     fn resolve_and_check_suppress(
         &mut self,
         tx: &Connection,
@@ -3927,10 +3924,7 @@ pub(super) fn resolve_edges(
     )
 }
 
-#[allow(
-    clippy::too_many_arguments,
-    reason = "internal wrapper adding LoadMode for eager-vs-lazy differential tests"
-)]
+#[allow(clippy::too_many_arguments, reason = "internal LoadMode wrapper")]
 fn resolve_edges_with_mode(
     tx: &Connection,
     (manifest, guard, aliases): (&ManifestIndex, &SafePathGuard, &mut InheritedRebindings),
@@ -5142,96 +5136,6 @@ mod l2a_diff_tests {
             run_both_modes(&db_path, root, wt, &dirty, label);
         }
 
-        let _ = fs::remove_dir_all(&base);
-    }
-
-    #[test]
-    #[ignore = "25K-symbol benchmark; run manually with --ignored --nocapture"]
-    fn bench_25k_symbols_eager_vs_lazy() {
-        let base = temp_dir("bench25k");
-        let repo = base.join("repo");
-        let hub = base.join("hub");
-        fs::create_dir_all(&repo).expect("mkdir repo");
-        write(
-            &repo,
-            "Cargo.toml",
-            "[workspace]\nmembers = [\"crates/big\"]\n",
-        );
-        write(
-            &repo,
-            "crates/big/Cargo.toml",
-            "[package]\nname = \"big\"\nversion = \"0.1.0\"\n",
-        );
-        write(
-            &repo,
-            "crates/big/src/lib.rs",
-            "pub fn root_helper() -> i32 { 7 }\n",
-        );
-        // 1000 files * 26 symbols = 26,000+ symbols
-        for i in 0..1000 {
-            let mut body = String::new();
-            for j in 0..26 {
-                body.push_str(&format!("pub fn f_{i}_{j}(x: i32) -> i32 {{ x + {j} }}\n"));
-            }
-            write(&repo, &format!("crates/big/src/m_{i}.rs"), &body);
-        }
-        // Plus a TS file & a Python file
-        write(
-            &repo,
-            "web/helper.ts",
-            "export function tsHelp() { return 1; }\nexport default function tsDef() {}\n",
-        );
-        write(
-            &repo,
-            "web/main.ts",
-            "import tsDef, { tsHelp } from './helper';\nexport function run() { tsHelp(); tsDef(); }\n",
-        );
-        write(&repo, "py/util.py", "def py_help():\n    return 1\n");
-        write(
-            &repo,
-            "py/main.py",
-            "from util import py_help\ndef run():\n    return py_help()\n",
-        );
-
-        let (g, _) =
-            RustGraph::open_or_sync(&hub, &Identity::bind(&repo).expect("id")).expect("sync");
-        let db_path = g.db_path().to_path_buf();
-        drop(g);
-
-        let sym_count: i64 =
-            Connection::open_with_flags(&db_path, OpenFlags::SQLITE_OPEN_READ_ONLY)
-                .expect("open")
-                .query_row("SELECT count(*) FROM cg_symbols", [], |r| r.get(0))
-                .expect("count");
-        eprintln!("[bench25k] total cg_symbols={sym_count}");
-
-        let _guard = SafePathGuard::open_existing_dir_no_follow(&repo).expect("guard");
-        let manifest = ManifestIndex::load(&repo);
-        for (label, file) in [
-            ("bench_py_main", "py/main.py"),
-            ("bench_ts_main", "web/main.ts"),
-            ("bench_rs_m0", "crates/big/src/m_0.rs"),
-        ] {
-            let dirty: HashSet<String> = [file.to_owned()].into_iter().collect();
-            let measure = |mode: LoadMode| -> f64 {
-                let conn = Connection::open_with_flags(&db_path, OpenFlags::SQLITE_OPEN_READ_ONLY)
-                    .expect("open ro");
-                let t0 = Instant::now();
-                let (mut idx, _) =
-                    Index::load_with_mode(&conn, "", &manifest, Some(&dirty), mode).expect("load");
-                let dt = t0.elapsed().as_secs_f64() * 1000.0;
-                let _ = idx.flush_misses(&conn);
-                dt
-            };
-            // Warm OS page cache first
-            let _ = measure(LoadMode::ForceEager);
-            let e_ms = measure(LoadMode::ForceEager);
-            let l_ms = measure(LoadMode::ForceLazy);
-            eprintln!(
-                "[{label}] index_load eager={e_ms:.2}ms lazy={l_ms:.2}ms speedup={:.1}x",
-                e_ms / l_ms.max(0.01)
-            );
-        }
         let _ = fs::remove_dir_all(&base);
     }
 }
