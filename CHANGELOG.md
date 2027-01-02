@@ -7,6 +7,48 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.10.0] - 2027-01-02
+
+Performance and public engineering charter release combining the L4 public charter and G2 full-suffix scan closure (`253973b`) with R31 `L1` + `L2` (knives 1/2/3) + `L2a` (`4a010a4`). `t3-rustgraph` remains `0.1.0` ABI (only a backward-compatible addition, `RustGraph::open_or_sync_with_pool`), `schema_version = 3` is unchanged, the MCP surface remains exactly 12 tools, there are `0` new `unsafe` additions, and existing databases open read-only in place with zero writes and no migration.
+
+### Measured Improvement vs v0.9.0
+
+Same-host strictly serial, alternating-order three-version A/B (`v0.7.0`, `v0.9.0`, and R31 candidate `712185d`, finalized at `4a010a4` after formatting and test cleanup) over anonymized corpora `Small-Rust`, `Large-RustTS` (with linked worktree `P1a-wt`), `Large-Polyglot`, and `Corpus503` (all `schema_version = 3`). All raw samples are retained with zero slow-value filtering; P50/P95 use nearest-rank.
+
+| Metric / Dimension | v0.9.0 Baseline | v0.10.0 Measured | Net Improvement | Fixture / Scope |
+|---|---|---|---|---|
+| `hook-mixed` (`Large-RustTS` linked wt, n=25) | P50 `59.475 ms`, P95 `61.215 ms` | P50 `7.678 ms`, P95 `8.294 ms` | `59.475 → 7.678 ms` (`-87.1%` / `7.75×` vs `v0.9.0`; `5.97×` vs `v0.7.0` `45.823 ms`) | P95 `61.215 → 8.294 ms`; byte-identical output |
+| `impact(depth=3)` Store RO (CSR deleted, n=10) | `hot_sym_1` P50 `293.258 ms` / P95 `300.908 ms`; `hot_sym_2` P50 `296.123 ms` / P95 `310.531 ms` | `hot_sym_1` P50 `238.711 ms` / P95 `247.721 ms`; `hot_sym_2` P50 `239.475 ms` / P95 `251.941 ms` | `hot_sym_1` P50 `-18.60%` / P95 `-17.68%`; `hot_sym_2` P50 `-19.13%` / P95 `-18.87%` | Raw and JSON output byte-identical |
+| Single-file incremental `index` P50 (n=10) | `Large-RustTS` `419.909 ms`; `Large-Polyglot` `320.135 ms`; `P1a-wt` `627.568 ms`; `Small-Rust` `153.188 ms` | `276.969 ms`; `212.560 ms`; `453.425 ms`; `139.002 ms` | `-34.04%` (`-34.0%`), `-33.60%` (`-33.6%`), `-27.75%` (`-27.8%`), `-9.26%` (`-9.3%`) | `Small-Rust` faster than `v0.7.0` (`151.117 ms`); `indexedFiles == 1` |
+| P4 persistent MCP `edit → search` (`Large-RustTS`, n=12) | Comment edit P50 `427.558 ms` / P95 `440.965 ms`; added `pub fn` P50 `1,370.574 ms` / P95 `1,407.911 ms` | Comment edit P50 `258.347 ms` / P95 `264.692 ms`; added `pub fn` P50 `1,297.670 ms` / P95 `1,324.777 ms` | Comment `-39.58%` (`-39.6%`); added `pub fn` `-5.32%` (`-5.3%`) | Added `pub fn` triggers full reparse; `12/12` fresh hits |
+| Four-term batch search P50 (n=10) | `Large-RustTS` `220.658 ms`; `Small-Rust` `37.547 ms`; `Large-Polyglot` `140.308 ms` | `181.807 ms`; `34.917 ms`; `132.558 ms` | `-17.6%` (`9.49×` vs `v0.7.0` `1,725.182 ms`); `-7.0%`; `-5.5%` | 4/4 terms hit in `10/10` rounds; output identical |
+| Cold index P50 (n=3) & cold RO MCP first query (n=10) | Cold: `Large-RustTS` `3,628.271 ms`, `Large-Polyglot` `1,389.292 ms`, `Small-Rust` `370.552 ms`; MCP first: `25.333 ms` | Cold: `3,514.593 ms`, `1,378.895 ms`, `373.920 ms`; MCP first: `24.962 ms` | Cold `-3.1%` (`-30.7%` vs `v0.7.0` `5,070.835 ms`), `-0.75%`, `+0.91%` (disclosed); MCP `25.333 → 24.962 ms` (`<= 35 ms`) | Worst-repo MCP RSS P50 `46.516 MiB` / max `48.578 MiB` |
+| `hook-bare` wall clock (n=25) | `Small-Rust` P50 `5.669 ms`; `Large-RustTS` P50 `5.969 ms` | `Small-Rust` P50 `5.464 ms` (P95 `6.085 ms`); `Large-RustTS` P50 `5.843 ms` (P95 `6.604 ms`) | `5.669 → 5.464 ms` (`P95(bare)-P95(version) = 0.737 ms`); `5.969 → 5.843 ms` (`1.346 ms`) | Raw wall clock, OS spawn/teardown not subtracted |
+| Redlines & equivalence guards | `v0.9.0` baseline: `Corpus503` 8 KB chain `40/40` | `706/706` tests (`0 skipped`); `13/13` native contract; L2a `0` semantic edge diff; `Store == Resident` `0` diff; `Corpus503` `40/40`; `t3_strict_ro` `34/34` | `0` semantic edge diffs across 4 groups (`incr` vs `cold` & vs `v0.9.0 incr`); `0` writes in `34/34` probes | `Corpus503` medians: `6` anchors / `4` refs; 7-tool parity |
+
+### Added
+
+- **Public engineering charter and G2 full-suffix scan closure (`253973b`)**: Added `.t3/{principles.md,goals.json,arch-rules.toml}` and `.agents/skills/{design-principles,empirical-research,project-goals,t3-autoloop-100x}/SKILL.md`, and extended `scripts/release-check.sh` with G2 full-suffix charter/doc scanning (fail-closed against symlinks, binary files, non-regular index modes, and internal references).
+- **Zero-reread resident handoff (`RustGraph::open_or_sync_with_pool`, `a0e0eae`)**: Added a backward-compatible API allowing P4 persistent MCP edits to hand off directly into the managed resident pool without re-reading SQLite (`store.rs`, `resident/snapshot.rs`, `resident/budget.rs`, `rustgraph-mcp/src/tools.rs`).
+
+### Changed
+
+- **L1 lazy rebindings (`store/scope.rs`, `query.rs`, `context.rs`, `f11d761`)**: Avoids eager full rebinding work on readonly/mixed hook and Store RO impact paths, cutting `hook-mixed` by `87.1%` (`7.75×`) and `impact(depth=3)` Store RO P95 by `17.7%–18.9%`.
+- **L2 knives 1/3 CSR and PageRank root-cause speedups (`resident/csr.rs`, `store/rank.rs`, `f11d761`)**: Streamlines CSR loading/building and PageRank computation while preserving `Store == Resident` parity across all 7 audited tools.
+- **L2a lazy resolve index for small local increments (`store/resolve.rs`, `712185d`)**: Uses a lazy resolve index on small local incremental updates while preserving `0` semantic edge diffs across all 4 tested corpora (`R31 incr` vs `R31 cold` and vs `v0.9.0 incr`).
+
+### Transparent Disclosures
+
+1. **Remaining gap on 3 `.t3/goals.json` long-term targets**: Targets `220 / 180 / 250 ms` currently measure `277.0 / 212.6 / 258.3 ms` (down `33.6%–39.6%` vs `v0.9.0`; remaining time comes from the single-builder `csr::load` path and atomic persistence).
+2. **`hook-bare` wall clock includes OS spawn/teardown floor**: Measured `5.46–5.84 ms` wall clock includes `~4.3–4.8 ms` macOS process launch/exit overhead (Rust `main` takes `~1.02 ms`); no OS constant is subtracted.
+3. **`P1a-wt` 1-ULP IEEE-754 f64 summation-order delta**: On the linked worktree `P1a-wt` (`53,320` `cg_pagerank` rows), `max_rank_diff` is `1.355e-20` vs `v0.9.0` (`1.735e-18` vs cold); `fan_in` and `community_id` differences are `0`, and all 3 main repositories report `max_rank_diff == 0.0`.
+
+### SQLite Storage & Schema Notes (schema_version = 3)
+
+- **No schema or ABI break**: `schema_version = 3`, all table/index/FTS5 definitions, `cg_worktrees` slot mapping, and `cg_wt_shares` layout are unchanged. `t3-rustgraph` remains `0.1.0` ABI with only the backward-compatible addition of `RustGraph::open_or_sync_with_pool`. The MCP surface remains exactly 12 tools, and there are `0` new `unsafe` additions.
+- **Zero-write in-place readonly opens**: Existing databases open read-only in place with zero writes and no migration (`t3_strict_ro` VFS, real SQLite `SHARED` locks, never `immutable=1`; `34/34` zero-write verification passed with no `-wal`/`-shm`/`-journal` residue).
+- **L2a semantic equivalence and `P1a-wt` 1-ULP note**: Across all 4 corpora (`Small-Rust_main`, `Large-RustTS_main`, `P1a-wt_linked`, `Large-Polyglot_main`), `R31 incr` vs `R31 cold` (excluding SQLite autoincrement `cg_edges.id` and run timestamps) and `R31 incr` vs `v0.9.0 incr` (including `cg_edges.id`) report `0` edge differences. `cg_pagerank` matches exactly (`0.0`) on the 3 main repos, with the IEEE-754 f64 summation-order delta of `1.355e-20` vs `v0.9.0` (`1.735e-18` vs cold) on `P1a-wt_linked` and `0` diff in `fan_in` / `community_id`.
+
 ## [0.9.0] - 2027-01-02
 
 Performance release (`744a9207`) cutting cold-build symbol-write cost and wasted declaration scans, and scheduling parse work ahead of the serial writer without changing write order. `t3-rustgraph` remains `0.1.0`, `schema_version = 3` is unchanged, the MCP surface remains exactly 12 tools, and existing v0.7.0/v0.8.0/v0.8.1 databases open read-only in place with no writes and no migration. Measured results and trade-offs are in the table below; baselines are labelled per row.
@@ -444,7 +486,8 @@ First open-source release of RustGraph: standalone single-binary `rustgraph` CLI
 4. Journal and readonly protocol: `DELETE` journal mode (normally no `-wal` / `-shm` sidecars), `PRAGMA auto_vacuum = INCREMENTAL`, and the `t3_strict_ro` zero-write readonly VFS (real SQLite `SHARED` locks; never `immutable=1`).
 5. Guidance for direct SQLite readers: resolve the logical `worktree_id` to its compact `slot` through `cg_worktrees` before querying worktree-scoped rows, e.g. `SELECT coalesce((SELECT slot FROM cg_worktrees WHERE worktree_id = ?1), ?1)`; join FTS5 hits back to `cg_symbols` by `rowid` - original columns cannot be read from the contentless `cg_symbols_fts_tokens` table.
 
-[Unreleased]: https://github.com/kingmaozi/rustgraph/compare/v0.9.0...HEAD
+[Unreleased]: https://github.com/kingmaozi/rustgraph/compare/v0.10.0...HEAD
+[0.10.0]: https://github.com/kingmaozi/rustgraph/compare/v0.9.0...v0.10.0
 [0.9.0]: https://github.com/kingmaozi/rustgraph/compare/v0.8.1...v0.9.0
 [0.8.1]: https://github.com/kingmaozi/rustgraph/compare/v0.8.0...v0.8.1
 [0.8.0]: https://github.com/kingmaozi/rustgraph/compare/v0.7.0...v0.8.0
