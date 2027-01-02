@@ -78,6 +78,7 @@ const TOOLS: [(&str, &str, &[&str], &[&str]); 12] = [
             "max_anchors",
             "max_evidence",
             "max_tests",
+            "profile",
             "format",
         ],
     ),
@@ -133,6 +134,9 @@ fn schema(key: &str) -> Value {
         "sync" | "include_diff" => json!({"type":"boolean"}),
         "format" => {
             json!({"type":"string","enum":["markdown","json"],"description":"Compact Markdown saves tokens. JSON returns structured data."})
+        }
+        "profile" => {
+            json!({"type":"string","enum":["worker","build","coding","review","explorer"],"description":"Optional role profile tailoring context sections."})
         }
         "query" | "lang" | "symbol" | "kind" | "base_ref" => json!({"type":"string","minLength":1}),
         "queries" => json!({"type":"array","items":{"type":"string","minLength":1},"maxItems":8}),
@@ -243,6 +247,7 @@ pub struct Args {
     budget_bytes: Option<u32>,
     max_anchors: Option<u32>,
     max_evidence: Option<u32>,
+    profile: Option<String>,
     format: String,
     refs: Vec<graph::EvidenceRef>,
     prev_stamps: BTreeMap<String, String>,
@@ -553,6 +558,14 @@ fn parse_args(name: &str, mut value: Value) -> Result<Args> {
             .is_some_and(|s| !diff::validate_base(s))
     {
         return Err("invalid format or base_ref".into());
+    }
+    if let Some(ref p) = a.profile
+        && graph::ContextProfile::parse(p).is_none()
+    {
+        return Err(format!(
+            "invalid profile '{p}'; expected one of: worker, build, coding, review, explorer"
+        )
+        .into());
     }
     if name == "search" && a.queries.is_empty() && a.query.trim().is_empty() {
         return Err("provide query or queries".into());
@@ -1443,11 +1456,27 @@ fn pack(view: ContextView<'_>, a: Args, root: &Path, auto_diff: bool) -> Result<
         max_tests: size(a.max_tests, d.max_tests),
         ..d
     };
+    let profile = a.profile.as_deref().and_then(graph::ContextProfile::parse);
     let pack = context::tool_context_pack(view, &req)?;
     if a.format == "json" {
-        encode(pack)
+        match profile {
+            None => encode(pack),
+            Some(p) => {
+                let mut value = serde_json::to_value(&pack)?;
+                if let Some(obj) = value.as_object_mut() {
+                    obj.insert("profile".into(), Value::String(p.as_str().into()));
+                }
+                encode(value)
+            }
+        }
     } else {
-        Ok(graph::format_context_pack_v3(&pack, req.budget_bytes))
+        Ok(graph::format_context_pack_v3_with_profile_snippets(
+            view,
+            &pack,
+            req.budget_bytes,
+            profile,
+            req.inline_snippets,
+        )?)
     }
 }
 fn review(view: ContextView<'_>, a: Args, root: &Path, auto_diff: bool) -> Result<String> {

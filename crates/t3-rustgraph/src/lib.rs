@@ -34,8 +34,9 @@ pub use types::{
 pub const CRATE_VERSION: &str = env!("CARGO_PKG_VERSION");
 pub use arch_rules::*;
 pub use context::{
-    ContextPackV3, ContextRequestV3, EvidenceRef, EvidenceSnippet, ReadEvidenceReport,
-    TieredSummaryItem, arch_rules, context_pack_v3, format_context_pack_v3, obligations,
+    ContextPackV3, ContextProfile, ContextRequestV3, EvidenceRef, EvidenceSnippet,
+    ReadEvidenceReport, TieredSummaryItem, arch_rules, context_pack_v3, format_context_pack_v3,
+    format_context_pack_v3_with_profile, format_context_pack_v3_with_profile_snippets, obligations,
     parse_evidence_shorthand, read_evidence, read_evidence_fair, test_select,
 };
 pub use context::{

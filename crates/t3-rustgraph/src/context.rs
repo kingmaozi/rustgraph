@@ -2868,11 +2868,13 @@ mod inline;
 pub use inline::{expand_points, match_bodies, match_windows, search_bodies};
 #[path = "obligations.rs"]
 pub mod obligations;
+mod profile;
 #[path = "test_select.rs"]
 pub mod test_select;
 mod v3;
 pub use arch_rules::*;
 pub use obligations::*;
+pub use profile::*;
 pub use test_select::*;
 pub use v3::*;
 

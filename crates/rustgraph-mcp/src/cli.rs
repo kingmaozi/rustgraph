@@ -13,7 +13,7 @@ const HELP: &str = "rustgraph [--readonly] [--root DIR] [--data-dir DIR] COMMAND
   impact SYMBOL [--depth N] [--format markdown|json]
   blast-siblings --target T... [--depth N] [--max-siblings N] [--max-tests N] [--format markdown|json]
   cochange-peers --path P... [--limit N] [--format markdown|json]
-  context-pack [--snippets | --no-snippets] [--diff] [--base REF] [--changes-json JSON] [--query Q] [--symbol S]... [--file F]... [--budget N] [--format markdown|json]
+  context-pack [--profile worker|build|coding|review|explorer] [--snippets | --no-snippets] [--diff] [--base REF] [--changes-json JSON] [--query Q] [--symbol S]... [--file F]... [--budget N] [--format markdown|json]
   review-brief [--snippets | --no-snippets] [--base REF] [--changes-json JSON] [--budget N] [--format markdown|json]
   select-tests [--diff] [--base REF] [--changes-json JSON] [--file F]... [--max-tests N] [--format markdown|json]
   read-evidence <REF>... [--ref REF]... [--max-bytes N] [--max-per-snippet N] [--format markdown|json]
@@ -76,7 +76,9 @@ pub fn run() -> Result<()> {
             "--diff" => params["include_diff"] = true.into(),
             "--base" => params["base_ref"] = next()?.into(),
             "--changes-json" => params["changes"] = serde_json::from_str(&next()?)?,
-            "--query" | "--lang" | "--kind" | "--format" => params[&arg[2..]] = next()?.into(),
+            "--query" | "--lang" | "--kind" | "--format" | "--profile" => {
+                params[&arg[2..]] = next()?.into();
+            }
             "--depth" | "--limit" | "--budget" | "--max-tests" | "--max-modules" | "--max-hubs"
             | "--max-siblings" | "--max-bytes" | "--max-per-snippet" | "--context" => {
                 let key = match arg.as_str() {
@@ -103,7 +105,10 @@ pub fn run() -> Result<()> {
     if command.is_empty() {
         return Err(HELP.into());
     }
-    if readonly && command == "index" || prompt.is_some() && command != "hook" {
+    if readonly && command == "index"
+        || prompt.is_some() && command != "hook"
+        || params.get("profile").is_some() && command != "context_pack"
+    {
         return Err("invalid command options".into());
     }
     if !refs.is_empty() {

@@ -764,6 +764,145 @@ impl LazyRebindings {
     }
 }
 
+#[derive(Default)]
+pub(crate) struct InheritedRebindings {
+    pub(crate) base_to_overlay: HashMap<String, String>,
+    pub(crate) shared_sources: Vec<String>,
+    shared_paths: HashMap<String, String>,
+    owned_files: HashSet<String>,
+    edge_override_paths: HashSet<String>,
+    overlay_to_bases: HashMap<String, Vec<String>>,
+    pub(crate) hidden: HashSet<String>,
+    pub(crate) rebound_tests: HashSet<String>,
+}
+impl InheritedRebindings {
+    pub(crate) fn has_override(&self, path: &str) -> bool {
+        self.edge_override_paths.contains(path)
+    }
+    pub(super) fn shared_path(&self, path: &str) -> &str {
+        self.shared_paths.get(path).map_or("", String::as_str)
+    }
+    pub(super) fn overrides(&self) -> HashSet<String> {
+        self.edge_override_paths
+            .difference(&self.owned_files)
+            .cloned()
+            .collect()
+    }
+    pub(super) fn set_overrides(&mut self, paths: HashSet<String>) {
+        self.edge_override_paths = paths;
+    }
+    // Mirrors VisibleScope::edge_visible, including paths overridden by edges alone.
+    pub(crate) fn is_edge_visible(&self, wt: &str, edge_wt: &str, path: &str) -> bool {
+        edge_wt == wt
+            || (!self.owned_files.contains(path)
+                && !self.has_override(path)
+                && edge_wt == self.shared_paths.get(path).map_or("", String::as_str))
+    }
+
+    pub(crate) fn load(conn: &Connection, wt: &str) -> T3Result<Self> {
+        Self::load_full(conn, wt)
+    }
+
+    pub(crate) fn load_full(conn: &Connection, wt: &str) -> T3Result<Self> {
+        let mut out = Self::default();
+        if wt.is_empty() {
+            return Ok(out);
+        }
+        let paths = |sql: &str| {
+            conn.prepare_cached(sql)
+                .and_then(|mut q| q.query_map([wt], |r| r.get(0))?.collect())
+                .map_err(sqlite_err)
+        };
+        out.owned_files = paths("SELECT rel_path FROM cg_files WHERE worktree_id=?1")?;
+        out.edge_override_paths =
+            paths("SELECT DISTINCT src_rel_path FROM cg_edges WHERE worktree_id=?1")?;
+        if has_table(conn, "cg_wt_shares")? {
+            out.shared_paths = conn
+                .prepare_cached("SELECT rel_path,source_wt FROM cg_wt_shares WHERE worktree_id=?1")
+                .and_then(|mut q| q.query_map([wt], |r| Ok((r.get(0)?, r.get(1)?)))?.collect())
+                .map_err(sqlite_err)?;
+            out.shared_sources
+                .extend(out.shared_paths.values().cloned());
+            out.shared_sources.sort_unstable();
+            out.shared_sources.dedup();
+        }
+        // Keep indexed, two-pass probes for ordinary overlays, including
+        // legacy databases where the sharing table does not exist.
+        let owned = "SELECT s.id,s.rel_path,s.qualified_name,s.kind,0,s.signature,s.line_start,s.worktree_id
+             FROM cg_files f JOIN cg_symbols s
+               ON s.worktree_id=f.worktree_id AND s.rel_path=f.rel_path
+             WHERE f.worktree_id=?1 AND f.deleted=0 ORDER BY s.line_start,s.id";
+        let base = "SELECT b.id,b.rel_path,b.qualified_name,b.kind,1,b.signature,b.line_start,b.worktree_id
+             FROM cg_files f JOIN cg_symbols b ON b.worktree_id='' AND b.rel_path=f.rel_path
+             WHERE f.worktree_id=?1 ORDER BY b.line_start,b.id";
+        // Only load base replacements for paths missing from a borrowed slot.
+        let shared="WITH files AS (
+            SELECT rel_path,worktree_id,deleted FROM cg_files WHERE worktree_id=?1
+            UNION ALL SELECT rel_path,source_wt,0 FROM cg_wt_shares WHERE worktree_id=?1
+        ), missing AS (
+            SELECT f.rel_path,f.worktree_id FROM cg_files f
+            WHERE f.worktree_id IN (SELECT source_wt FROM cg_wt_shares WHERE worktree_id=?1)
+            AND f.deleted=0 AND NOT EXISTS (SELECT 1 FROM cg_wt_shares sh WHERE sh.worktree_id=?1
+            AND sh.rel_path=f.rel_path AND sh.source_wt=f.worktree_id)
+        ), candidates(rel_path,wt,original) AS (
+            SELECT rel_path,worktree_id,0 FROM files WHERE deleted=0
+            UNION SELECT rel_path,'',0 FROM missing WHERE rel_path NOT IN (SELECT rel_path FROM files)
+            UNION SELECT rel_path,'',1 FROM files
+            UNION SELECT rel_path,worktree_id,1 FROM missing)
+        SELECT s.id,s.rel_path,s.qualified_name,s.kind,c.original,s.signature,s.line_start,s.worktree_id
+        FROM candidates c JOIN cg_symbols s ON s.worktree_id=c.wt AND s.rel_path=c.rel_path
+        ORDER BY c.original,s.line_start,s.id";
+        let queries: &[&str] = if out.shared_sources.is_empty() {
+            &[owned, base]
+        } else {
+            &[shared]
+        };
+        let mut groups = HashMap::<RebindGroupKey, RebindGroup>::new();
+        for &sql in queries {
+            let mut q = conn.prepare_cached(sql).map_err(sqlite_err)?;
+            let mut rows = q.query([wt]).map_err(sqlite_err)?;
+
+            while let Some(row) = rows.next().map_err(sqlite_err)? {
+                let id = text_field(row, 0)?.to_owned();
+                let key = (
+                    text_field(row, 1)?.to_owned(),
+                    text_field(row, 2)?.to_owned(),
+                    text_field(row, 3)?.to_owned(),
+                );
+                let group = groups.entry(key).or_default();
+                let symbol = (
+                    id,
+                    text_field(row, 5)?.to_owned(),
+                    row.get(6).map_err(sqlite_err)?,
+                );
+                if row.get::<_, bool>(4).map_err(sqlite_err)? {
+                    group
+                        .old
+                        .entry(text_field(row, 7)?.to_owned())
+                        .or_default()
+                        .push(symbol);
+                } else {
+                    group.live.push(symbol);
+                }
+            }
+        }
+        let mut maps = RebindMaps::default();
+        for ((path, name, _), group) in groups {
+            match_rebind_group(&path, &name, group, &mut maps);
+        }
+        out.base_to_overlay = maps.base_to_overlay;
+        out.overlay_to_bases = maps.overlay_to_bases;
+        out.hidden = maps.hidden;
+        out.rebound_tests = maps.rebound_tests;
+        Ok(out)
+    }
+
+    #[allow(dead_code, reason = "kept for InheritedRebindings API compatibility")]
+    pub(crate) fn originals(&self, id: &str) -> &[String] {
+        self.overlay_to_bases.get(id).map_or(&[], Vec::as_slice)
+    }
+}
+
 #[cfg(test)]
 mod l1_lazy_tests {
     use super::*;
@@ -1000,144 +1139,5 @@ mod l1_lazy_tests {
         assert_eq!(lazy.group_id_queries(), 0);
         assert_eq!(lazy.override_queries(), 0);
         Ok(())
-    }
-}
-
-#[derive(Default)]
-pub(crate) struct InheritedRebindings {
-    pub(crate) base_to_overlay: HashMap<String, String>,
-    pub(crate) shared_sources: Vec<String>,
-    shared_paths: HashMap<String, String>,
-    owned_files: HashSet<String>,
-    edge_override_paths: HashSet<String>,
-    overlay_to_bases: HashMap<String, Vec<String>>,
-    pub(crate) hidden: HashSet<String>,
-    pub(crate) rebound_tests: HashSet<String>,
-}
-impl InheritedRebindings {
-    pub(crate) fn has_override(&self, path: &str) -> bool {
-        self.edge_override_paths.contains(path)
-    }
-    pub(super) fn shared_path(&self, path: &str) -> &str {
-        self.shared_paths.get(path).map_or("", String::as_str)
-    }
-    pub(super) fn overrides(&self) -> HashSet<String> {
-        self.edge_override_paths
-            .difference(&self.owned_files)
-            .cloned()
-            .collect()
-    }
-    pub(super) fn set_overrides(&mut self, paths: HashSet<String>) {
-        self.edge_override_paths = paths;
-    }
-    // Mirrors VisibleScope::edge_visible, including paths overridden by edges alone.
-    pub(crate) fn is_edge_visible(&self, wt: &str, edge_wt: &str, path: &str) -> bool {
-        edge_wt == wt
-            || (!self.owned_files.contains(path)
-                && !self.has_override(path)
-                && edge_wt == self.shared_paths.get(path).map_or("", String::as_str))
-    }
-
-    pub(crate) fn load(conn: &Connection, wt: &str) -> T3Result<Self> {
-        Self::load_full(conn, wt)
-    }
-
-    pub(crate) fn load_full(conn: &Connection, wt: &str) -> T3Result<Self> {
-        let mut out = Self::default();
-        if wt.is_empty() {
-            return Ok(out);
-        }
-        let paths = |sql: &str| {
-            conn.prepare_cached(sql)
-                .and_then(|mut q| q.query_map([wt], |r| r.get(0))?.collect())
-                .map_err(sqlite_err)
-        };
-        out.owned_files = paths("SELECT rel_path FROM cg_files WHERE worktree_id=?1")?;
-        out.edge_override_paths =
-            paths("SELECT DISTINCT src_rel_path FROM cg_edges WHERE worktree_id=?1")?;
-        if has_table(conn, "cg_wt_shares")? {
-            out.shared_paths = conn
-                .prepare_cached("SELECT rel_path,source_wt FROM cg_wt_shares WHERE worktree_id=?1")
-                .and_then(|mut q| q.query_map([wt], |r| Ok((r.get(0)?, r.get(1)?)))?.collect())
-                .map_err(sqlite_err)?;
-            out.shared_sources
-                .extend(out.shared_paths.values().cloned());
-            out.shared_sources.sort_unstable();
-            out.shared_sources.dedup();
-        }
-        // Keep indexed, two-pass probes for ordinary overlays, including
-        // legacy databases where the sharing table does not exist.
-        let owned = "SELECT s.id,s.rel_path,s.qualified_name,s.kind,0,s.signature,s.line_start,s.worktree_id
-             FROM cg_files f JOIN cg_symbols s
-               ON s.worktree_id=f.worktree_id AND s.rel_path=f.rel_path
-             WHERE f.worktree_id=?1 AND f.deleted=0 ORDER BY s.line_start,s.id";
-        let base = "SELECT b.id,b.rel_path,b.qualified_name,b.kind,1,b.signature,b.line_start,b.worktree_id
-             FROM cg_files f JOIN cg_symbols b ON b.worktree_id='' AND b.rel_path=f.rel_path
-             WHERE f.worktree_id=?1 ORDER BY b.line_start,b.id";
-        // Only load base replacements for paths missing from a borrowed slot.
-        let shared="WITH files AS (
-            SELECT rel_path,worktree_id,deleted FROM cg_files WHERE worktree_id=?1
-            UNION ALL SELECT rel_path,source_wt,0 FROM cg_wt_shares WHERE worktree_id=?1
-        ), missing AS (
-            SELECT f.rel_path,f.worktree_id FROM cg_files f
-            WHERE f.worktree_id IN (SELECT source_wt FROM cg_wt_shares WHERE worktree_id=?1)
-            AND f.deleted=0 AND NOT EXISTS (SELECT 1 FROM cg_wt_shares sh WHERE sh.worktree_id=?1
-            AND sh.rel_path=f.rel_path AND sh.source_wt=f.worktree_id)
-        ), candidates(rel_path,wt,original) AS (
-            SELECT rel_path,worktree_id,0 FROM files WHERE deleted=0
-            UNION SELECT rel_path,'',0 FROM missing WHERE rel_path NOT IN (SELECT rel_path FROM files)
-            UNION SELECT rel_path,'',1 FROM files
-            UNION SELECT rel_path,worktree_id,1 FROM missing)
-        SELECT s.id,s.rel_path,s.qualified_name,s.kind,c.original,s.signature,s.line_start,s.worktree_id
-        FROM candidates c JOIN cg_symbols s ON s.worktree_id=c.wt AND s.rel_path=c.rel_path
-        ORDER BY c.original,s.line_start,s.id";
-        let queries: &[&str] = if out.shared_sources.is_empty() {
-            &[owned, base]
-        } else {
-            &[shared]
-        };
-        let mut groups = HashMap::<RebindGroupKey, RebindGroup>::new();
-        for &sql in queries {
-            let mut q = conn.prepare_cached(sql).map_err(sqlite_err)?;
-            let mut rows = q.query([wt]).map_err(sqlite_err)?;
-
-            while let Some(row) = rows.next().map_err(sqlite_err)? {
-                let id = text_field(row, 0)?.to_owned();
-                let key = (
-                    text_field(row, 1)?.to_owned(),
-                    text_field(row, 2)?.to_owned(),
-                    text_field(row, 3)?.to_owned(),
-                );
-                let group = groups.entry(key).or_default();
-                let symbol = (
-                    id,
-                    text_field(row, 5)?.to_owned(),
-                    row.get(6).map_err(sqlite_err)?,
-                );
-                if row.get::<_, bool>(4).map_err(sqlite_err)? {
-                    group
-                        .old
-                        .entry(text_field(row, 7)?.to_owned())
-                        .or_default()
-                        .push(symbol);
-                } else {
-                    group.live.push(symbol);
-                }
-            }
-        }
-        let mut maps = RebindMaps::default();
-        for ((path, name, _), group) in groups {
-            match_rebind_group(&path, &name, group, &mut maps);
-        }
-        out.base_to_overlay = maps.base_to_overlay;
-        out.overlay_to_bases = maps.overlay_to_bases;
-        out.hidden = maps.hidden;
-        out.rebound_tests = maps.rebound_tests;
-        Ok(out)
-    }
-
-    #[allow(dead_code, reason = "kept for InheritedRebindings API compatibility")]
-    pub(crate) fn originals(&self, id: &str) -> &[String] {
-        self.overlay_to_bases.get(id).map_or(&[], Vec::as_slice)
     }
 }
