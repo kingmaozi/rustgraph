@@ -7,6 +7,60 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.11.0] - 2027-01-02
+
+Engine quality, precision, and public homepage release delivering four targeted engine fixes — compact-budget evidence ref preservation, tighter auto-window search previews with truncation notices, slimmer diff-aware review briefs with 1-hop caller guard windows, and zero-scan indexed sub-token cross-field recall — alongside the expanded 30-dimension public engineering charter and redesigned 5-language documentation. `t3-rustgraph` remains `0.1.0` ABI, `schema_version = 3` is unchanged, the MCP surface remains exactly 12 tools, there are `0` new `unsafe` additions, and existing databases open read-only in place with zero writes and no migration.
+
+### Measured Improvement vs v0.10.0
+
+Same-host strictly serial, alternating-order engine A/B (`v0.10.0` vs `v0.11.0`) over anonymized corpora `Small-Rust`, `Large-RustTS`, and `Corpus503` (all `schema_version = 3`), paired with 72 real multi-repo 4-agent runs (no-graph baseline vs `RustGraph v0.11.0`). All raw samples are retained with zero slow-value filtering; P50/P95 use nearest-rank.
+
+#### Engine Zero-Regression A/B (`v0.10.0` vs `v0.11.0`)
+
+| Metric / Dimension | v0.10.0 Baseline | v0.11.0 Measured | Net Improvement / Guard | Fixture / Scope |
+|---|---|---|---|---|
+| `Corpus503` `8000 B` `context_pack_v3 → read_evidence` (10q) | `10/10` (`4/4 [ok]`) | `10/10` (`4/4 [ok]`) | `10/10` valid (`>=4 refs`, `4/4 [ok]`) | 10-query chain at `8000 B` budget |
+| `Large-RustTS` `hook-mixed` (n=20) | P50 `6.78 ms` / P95 `8.00 ms` | P50 `6.49 ms` / P95 `7.45 ms` (final `6.63 / 7.23 ms`) | `6.78 → 6.49 ms` (`-4.3%`), P95 `8.00 → 7.45 ms` (`-6.9%`) | Mixed miss + hit prompt; `0/20` hallucinations |
+| `Corpus503` `hook` miss (n=20) | P50 `5.70 ms` | P50 `5.86 ms` (final verification) | `5.70 → 5.86 ms` (zero `+20 ms` regression) | Miss prompt; `0/20` false hits |
+| Compound identifier cross-field recall | `0` hits | `1` hit | `0 → 1` (hallucination guard `0/20`) | Cross-field fixtures; zero full-table scan |
+| `Large-RustTS` single-file incremental `index` (n=7) | P50 `299.0 ms` | P50 `290.1 ms` | `299.0 → 290.1 ms` (`-3.0%`) | `indexedFiles == 1` in `7/7` rounds |
+| Cold-start RO MCP first query (n=7) | P50 `25.3 ms` (RAM `46.6 MiB`) | P50 `25.2 ms` (RAM `46.6 MiB`) | `25.3 → 25.2 ms` (`-0.4%`, RAM `46.6 MiB`) | Fresh readonly stdio MCP session |
+| `review-brief` diff payload size | `10,381 B` / `8,839 B` | `8,165 B` / `6,150 B` | `-21.4%` to `-30.4%` | Diff legend, 3-step checklist & guard windows |
+| `search` default auto-window payload | `1,447 B` | `854 B` | `1,447 B → 854 B` (`-41.0%`) | Low-fanout auto-window preview + notice |
+| `--readonly` full-tree SHA-256 zero-write verification | `100%` PASS (`0` writes) | `100%` PASS (`0` writes) | `100%` PASS (`0` sidecars) | Source tree & data dir hashes unchanged |
+
+#### Real Multi-Repo 4-Agent Paired Evaluation (No Graph Baseline vs `RustGraph v0.11.0`, 72 Paired Runs)
+
+| Evaluation Track | No Graph Baseline | RustGraph v0.11.0 | Net Improvement | Quality / Notes |
+|---|---|---|---|---|
+| Bug fixing (`6` tasks × `4` agents = `24` runs, graph-first strict) | `12.80M` total, `1.14M` uncached, `228` blind reads/searches, `1,035 s` | `6.51M` total, `0.73M` uncached, `40` blind reads/searches, `787 s` | `-49.2%` total (`-5.4%` vs `v0.10.0`; full-billing 18-run subset `-48.7%`, `-15.1%` vs `v0.10.0`); `-36.1%` uncached; `-82.5%` calls; `-24.0%` wall (`-19.0%` incl. cold index) | Best across 7 generations; `24/24` first-try pass; `140/140` offline regression tests |
+| Bug hunting & audit (`12` tasks × `4` agents = `48` runs, graph-first strict) | `57.56M` total, P95 `260.9 s` | `32.56M` total, P95 `148.3 s` | `-43.4%` total (`-19.0%` vs `v0.10.0`); uncached `-21.1%`; wall `-11.1%`; P95 `260.9 s → 148.3 s` (`-43.2%`, fastest recorded) | Full-sample zero slow-value filtering |
+| Deep multi-file code review (`3` tasks × `4` agents = `12` runs, hybrid verification) | `70.0%` (`7 TP / 3 FP`), `21/56` exact lines, `32.81M` tokens | `88.9%` (`8 TP / 1 FP`), `23/56` exact lines, `30.90M` tokens | `+18.9pp` precision, FP `-67%`, weighted recall `30.0%` (`+4.6pp`), tokens `-5.8%` | Graph coordinates + native source guard/baseline checks |
+| Task-split production routing (`72` runs: `24` strict fix + `36` strict hunt + `12` hybrid review) | `91.4%` 48-run overall audit precision (`74 TP / 7 FP`) | `93.5%` 48-run overall audit precision (`72 TP / 5 FP`) | `+2.2pp` precision (48-run); 72-run combined total tokens `-18.6%` (strict-only all `72` runs `-44.5%`) | Recommended production routing mix |
+
+### Changed
+
+- **Compact-budget evidence ref preservation (`crates/t3-rustgraph/src/context/v3.rs`)**: Prioritizes readable `evidence_refs` under tight `4KB–8KB` budgets so `context_pack_v3 → read_evidence` chains remain reliably navigable (`10/10` valid at `8000 B` with `>= 4` refs and `4/4 [ok]`).
+- **Tighter `search` auto-window previews and truncation notice (`crates/rustgraph-mcp/src/tools.rs`, `crates/t3-rustgraph/src/format.rs`)**: Shrinks default auto-window payload by `-41.0%` (`1,447 B → 854 B`) and appends a `_Preview-only (enclosing guards/branches omitted)..._` notice when preview context may omit enclosing control-flow guards.
+- **Slimmer diff-aware `review-brief` with guard windows (`crates/t3-rustgraph/src/context/review_brief.rs`, `crates/t3-rustgraph/src/context/foundation.rs`)**: Reduces `review-brief` diff payload by `-21.4%` to `-30.4%`, adds a base/head legend and 3-step verification checklist, and attaches 1-hop `|>` guard windows on `callers(<=8)`.
+- **Indexed sub-token intersection for compound identifiers (`crates/t3-rustgraph/src/query/hybrid.rs`, `crates/t3-rustgraph/src/query.rs`, `crates/t3-rustgraph/src/resident/snapshot.rs`)**: Restores cross-field compound identifier recall (`0 → 1`) with zero full-table scans, `0/20` hallucination hits, and exact `Store == Resident` parity (`0` diff).
+
+### Added
+
+- **Expanded 30-dimension public engineering charter (`.t3/goals.json`, `.t3/principles.md`)**: Extends tracked quantitative dimensions to 30 and records the four-dimensional quality/token/latency/safety contract.
+- **Redesigned 5-language GitHub homepages and `v0.11.0` benchmark overview visuals (`README.md`, `README.zh-CN.md`, `README.ja.md`, `README.ko.md`, `README.es.md`, `assets/benchmark-overview-en.png`, `assets/benchmark-overview-zh.png`)**: Updates hero cards, paired real-repo metrics, 12-release engine evolution, and zero-regression A/B tables symmetrically across all 5 languages.
+
+### Transparent Disclosures
+
+1. **Strict no-readback vs. hybrid deep review**: Deep multi-file code review under strict no-native-readback mode yields `50.0%` precision (`6 TP / 6 FP`) because upstream early-return guards and `HEAD~1` baseline context are omitted; under the recommended hybrid verification mode (graph coordinates + native source guard/baseline checks), precision rises to **`88.9%` (`8 TP / 1 FP`)**.
+2. **Strict 48-run pass count variance**: Strict 48-run full-sample pass count is `31/48` (full-billing 36-run subset `25/36`, matching the no-graph baseline; the 1-run delta vs no-graph `32/48` comes from variance on 2 tasks by a single agent); all raw samples are retained with zero slow-value filtering.
+3. **Unbroken stability guarantees**: `schema_version = 3`, `t3-rustgraph` `0.1.0` ABI, 12 MCP tools, `0` new `unsafe`, and zero-write readonly guarantees remain unbroken.
+
+### SQLite Storage & Schema Notes (schema_version = 3)
+
+- **No schema or ABI break**: `schema_version = 3`, all table/index/FTS5 definitions, `cg_worktrees` slot mapping, and `cg_wt_shares` layout are unchanged. `t3-rustgraph` remains `0.1.0` ABI, the MCP tool count remains 12, and there are `0` new `unsafe` additions.
+- **Zero-write readonly and `Store == Resident` parity**: Existing databases open read-only in place with zero writes and no migration (`t3_strict_ro` VFS, real SQLite `SHARED` locks, never `immutable=1`; `100% PASS`, `0` sidecars), and `Store == Resident` queries remain equivalent with `0` diff.
+
 ## [0.10.0] - 2027-01-02
 
 Performance and public engineering charter release combining the L4 public charter and G2 full-suffix scan closure (`253973b`) with R31 `L1` + `L2` (knives 1/2/3) + `L2a` (`4a010a4`). `t3-rustgraph` remains `0.1.0` ABI (only a backward-compatible addition, `RustGraph::open_or_sync_with_pool`), `schema_version = 3` is unchanged, the MCP surface remains exactly 12 tools, there are `0` new `unsafe` additions, and existing databases open read-only in place with zero writes and no migration.
@@ -486,7 +540,8 @@ First open-source release of RustGraph: standalone single-binary `rustgraph` CLI
 4. Journal and readonly protocol: `DELETE` journal mode (normally no `-wal` / `-shm` sidecars), `PRAGMA auto_vacuum = INCREMENTAL`, and the `t3_strict_ro` zero-write readonly VFS (real SQLite `SHARED` locks; never `immutable=1`).
 5. Guidance for direct SQLite readers: resolve the logical `worktree_id` to its compact `slot` through `cg_worktrees` before querying worktree-scoped rows, e.g. `SELECT coalesce((SELECT slot FROM cg_worktrees WHERE worktree_id = ?1), ?1)`; join FTS5 hits back to `cg_symbols` by `rowid` - original columns cannot be read from the contentless `cg_symbols_fts_tokens` table.
 
-[Unreleased]: https://github.com/kingmaozi/rustgraph/compare/v0.10.0...HEAD
+[Unreleased]: https://github.com/kingmaozi/rustgraph/compare/v0.11.0...HEAD
+[0.11.0]: https://github.com/kingmaozi/rustgraph/compare/v0.10.0...v0.11.0
 [0.10.0]: https://github.com/kingmaozi/rustgraph/compare/v0.9.0...v0.10.0
 [0.9.0]: https://github.com/kingmaozi/rustgraph/compare/v0.8.1...v0.9.0
 [0.8.1]: https://github.com/kingmaozi/rustgraph/compare/v0.8.0...v0.8.1

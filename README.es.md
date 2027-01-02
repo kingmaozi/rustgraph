@@ -6,7 +6,7 @@
 
 [![CI](https://github.com/kingmaozi/rustgraph/actions/workflows/ci.yml/badge.svg)](https://github.com/kingmaozi/rustgraph/actions/workflows/ci.yml)
 [![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
-[![Release](https://img.shields.io/badge/Release-v0.10.0-brightgreen.svg)](https://github.com/kingmaozi/rustgraph/releases/tag/v0.10.0)
+[![Release](https://img.shields.io/badge/Release-v0.11.0-brightgreen.svg)](https://github.com/kingmaozi/rustgraph/releases/tag/v0.11.0)
 ![Rust: 100% Safe](https://img.shields.io/badge/Rust-100%25%20Safe-orange.svg)
 ![15 Languages](https://img.shields.io/badge/Languages-15-informational.svg)
 ![Zero Network](https://img.shields.io/badge/Network-Zero%20%2F%20Local--Only-success.svg)
@@ -15,16 +15,16 @@
 
 Deja de permitir que tus agentes de IA quemen tu cuota lanzando ráfagas ciegas de `grep` y leyendo decenas de archivos completos en repositorios grandes. RustGraph es un motor local de grafos de código y servidor MCP en un único binario escrito en Rust 100% seguro: 15 lenguajes, cero red, cero telemetría y aislamiento estricto de Git worktrees.
 
-<p align="center"><img src="assets/benchmark-overview-en.png" alt="Resumen de benchmarks de RustGraph v0.10.0: -46.3% de tokens totales, -21.6% tiempo de corrección, 24/24 a la primera y búsqueda 20.3x más rápida" width="100%" /></p>
+<p align="center"><img src="assets/benchmark-overview-en.png" alt="Resumen de benchmarks de RustGraph v0.11.0: -49.2% de tokens totales, -24.0% tiempo de corrección, 88.9% precisión en revisión profunda, 24/24 a la primera y búsqueda 20.3x más rápida" width="100%" /></p>
 
 ## ¿Por qué RustGraph?
 
-| Dimensión | Sin grafo (`grep` ciego / lectura completa) | Con RustGraph v0.10.0 |
+| Dimensión | Sin grafo (`grep` ciego / lectura completa) | Con RustGraph v0.11.0 |
 |---|---|---|
-| **Consumo de tokens y límites de tasa** | Lee archivos enteros a ciegas (`12.80M` tokens totales, `228` lecturas/búsquedas nativas), agotando cuotas | **`-46.3%`** tokens totales (`6.88M`), **`-35.8%`** entrada no cacheada y **`-84.2%`** menos lecturas/`grep` (`36` llamadas) |
-| **Velocidad real y aciertos al primer intento** | Navegación lenta en varios turnos (`1,035 s` acumulados) que suele perder llamadores indirectos | **`-21.6%` más rápido** (`812 s`, aún **`-16.0%`** incl. índice en frío) + **`24/24` a la primera** (`140/140` tests de regresión en verde) |
-| **Llamadores, radio de impacto y revisión de diffs** | `grep` ignora cadenas entre archivos, re-exportaciones y aislamiento de worktrees | Búsqueda en **`26.4 ms`**, hook de solo lectura **`< 5 ms`** (`0.20–0.24 ms` en proceso), llamadores exactos y `review_brief` con diff |
-| **Tamaño, lenguajes y privacidad** | Daemons pesados de Node/Python/Docker/LLM (`209–336 MB` dist, `2–3 GB` RAM) | Un binario **`~30 MiB`** en Rust seguro (`~10 MiB` núcleo de 6 lenguajes), RSS MCP **`46.7 MiB`**, 15 lenguajes, cero red ni telemetría |
+| **Consumo de tokens y límites de tasa** | Lee archivos enteros a ciegas (`12.80M` tokens totales, `228` lecturas/búsquedas nativas), agotando cuotas | **`-49.2%`** tokens totales (`6.51M`), **`-36.1%`** entrada no cacheada (`0.73M`), **`-82.5%`** menos lecturas/`grep` (`40` llamadas), además de **`-43.4%`** en búsqueda de bugs (48 ejec.) |
+| **Velocidad real y aciertos al primer intento** | Navegación lenta en varios turnos (`1,035 s` acumulados) que suele perder llamadores indirectos | **`-24.0%` más rápido** (`787 s`, aún **`-19.0%`** incl. índice en frío) + **`24/24` a la primera** (`140/140` tests de regresión en verde) + **`-43.2%`** latencia P95 en auditoría (`260.9 s → 148.3 s`) |
+| **Llamadores, radio de impacto y revisión de diffs** | `grep` ignora cadenas entre archivos, re-exportaciones y aislamiento de worktrees | Búsqueda en **`26.4 ms`**, hook RO en worktree **`6.6 ms`** (`< 10 ms`, `0` escrituras; `0.20–0.24 ms` en proceso), **`88.9%`** precisión en revisión profunda (`+18.9pp`, `1 FP` vs `3 FP` en verificación híbrida) |
+| **Tamaño, lenguajes y privacidad** | Daemons pesados de Node/Python/Docker/LLM (`209–336 MB` dist, `2–3 GB` RAM) | Un binario **`~30 MiB`** en Rust seguro (`~10 MiB` núcleo de 6 lenguajes), RAM pico MCP **`46.6 MiB`**, primera consulta MCP en frío **`25.2 ms`**, 15 lenguajes, cero red ni telemetría |
 
 ## Instalación rápida y configuración MCP en 1 línea
 
@@ -224,41 +224,42 @@ rustgraph read-evidence src/lib.rs:10-40 src/main.rs:1-20 --format markdown
 RUSTGRAPH_RESIDENT_BUDGET_MB=128 rustgraph --root /path/to/repo mcp --readonly
 ```
 
-## Benchmarks medidos y evolución en 11 versiones
+## Benchmarks medidos y evolución en 12 versiones
 
 Todas las mediciones provienen de compilaciones **Release en Apple Silicon (macOS)** en directorios temporales aislados y **sin filtrar muestras lentas**. Los tres niveles de latencia —**CSR residente en proceso** (`µs`), **MCP stdio persistente** (`ms`) y **CLI en frío** (`ms`)— se reportan siempre por separado.
 
-### 1. Benchmark emparejado de corrección y auditoría en repo real (v0.10.0 vs. sin grafo)
+### 1. Benchmark emparejado de corrección y auditoría en repo real (v0.11.0 vs. sin grafo)
 
-Evaluado en **72 ejecuciones emparejadas en repositorio real con 4 agentes de programación** (24 correcciones de bugs: 6 bugs reales × 4 agentes + 48 investigaciones/auditorías):
+Evaluado en **72 ejecuciones emparejadas en repositorio real con 4 agentes de programación** (`24` correcciones de bugs: `6` bugs reales × `4` agentes + `48` búsquedas/auditorías, incl. `12` revisiones profundas multiarchivo):
 
-| Métrica | Base sin grafo | Con RustGraph v0.10.0 | Impacto neto |
+| Métrica | Base sin grafo | Con RustGraph v0.11.0 | Impacto neto |
 |---|---:|---:|---|
 | **Tasa de acierto al primer intento (24 ejecuciones)** | Base (sin grafo) | **`24/24`** (`140/140` tests offline en verde) | Correcciones verificadas |
-| **Tokens totales en corrección (24 ejecuciones)** | `12.80M` | **`6.88M`** | **`-46.3%`** |
-| **Tokens de entrada no cacheados (24 ejecuciones)** | `1.14M` | **`0.73M`** | **`-35.8%`** |
-| **Tiempo acumulado de corrección (24 ejecuciones)** | `1,035 s` | **`812 s`** | **`-21.6%`** (**`-16.0%`** incl. índice en frío) |
-| **Lecturas nativas / grep a ciegas (24 ejecuciones)** | `228` | **`36`** | **`-84.2%`** |
-| **Total combinado 72 ejecuciones (24 + 48)** | `56/72` aciertos | **`57/72` aciertos** | Tokens **`-33.1%`**, tiempo **`-11.3%`** |
-| **Latencia de cola P95 en auditoría multiarchivo** | P95 base | Cola reducida | **`-30.0%`** latencia P95 |
+| **Tokens totales en corrección (24 estrictas)** | `12.80M` | **`6.51M`** | **`-49.2%`** (mejor de 7 gen.; **`-5.4%`** vs `v0.10.0`; subconjunto facturación completa 18 ejec. **`-48.7%`**, **`-15.1%`** vs `v0.10.0`) |
+| **Tokens de entrada no cacheados (24 estrictas)** | `1.14M` | **`0.73M`** | **`-36.1%`** |
+| **Tiempo acumulado de corrección (24 estrictas)** | `1,035 s` | **`787 s`** | **`-24.0%`** (**`-19.0%`** incl. índice en frío) |
+| **Lecturas nativas / grep a ciegas (24 estrictas)** | `228` | **`40`** | **`-82.5%`** |
+| **Búsqueda de bugs y auditoría (48 estrictas)** | `57.56M` / P95 `260.9 s` | **`32.56M`** / P95 **`148.3 s`** | Tokens **`-43.4%`** (**`-19.0%`** vs `v0.10.0`), entrada no cacheada **`-21.1%`**, tiempo acumulado **`-11.1%`** / cola P95 **`-43.2%`** |
+| **Revisión profunda multiarchivo (12 híbridas)** | `70.0%` (`7 TP / 3 FP`), líneas exactas `21/56`, `32.81M` tokens | **`88.9%`** (`8 TP / 1 FP`), líneas exactas **`23/56`**, **`30.90M`** tokens | Precisión **`+18.9pp`**, FP **`-67%`**, recall ponderado **`30.0%`** (**`+4.6pp`**), tokens **`-5.8%`** |
+| **Enrutamiento productivo por tarea (72 ejec.)** | Precisión auditoría 48 ejec. `91.4%` (`74 TP / 7 FP`) | Precisión auditoría 48 ejec. **`93.5%`** (`72 TP / 5 FP`) | Precisión 48 ejec. **`+2.2pp`**; tokens combinados 72 ejec. **`-18.6%`** (`-44.5%` solo estricto) |
 
-> **Nota honesta de compromiso:** En revisiones a ciegas estrictamente de solo lectura, depender solo de resúmenes comprimidos del grafo sin invocar `read_evidence` para comprobar las guardas completas de flujo puede generar falsos positivos. Combina siempre el grafo con `read_evidence` en auditorías complejas.
+> **Nota honesta de compromiso:** En modo estricto sin relectura nativa, la revisión profunda multiarchivo alcanza `50.0%` de precisión (`6 TP / 6 FP`) al omitirse guardas tempranas aguas arriba y el contexto base `HEAD~1`; con la verificación híbrida recomendada (coordenadas del grafo + comprobación nativa de guardas/base), sube a **`88.9%` (`8 TP / 1 FP`)**. El conteo estricto de 48 ejecuciones es `31/48` (subconjunto de facturación completa `25/36`, igual que la línea base), sin filtrar muestras lentas.
 
-### 2. Evolución del motor en 11 versiones en el mismo host (v0.1.0 → v0.10.0)
+### 2. Evolución del motor en 12 versiones en el mismo host (v0.1.0 → v0.11.0)
 
 Mismo equipo (**repositorio real Rust+TS de 771 archivos**, sin filtrar muestras lentas):
 
-| Carga de trabajo (771 archivos Rust+TS) | v0.1.0 | v0.10.0 | Mejora neta |
+| Carga de trabajo (771 archivos Rust+TS) | v0.1.0 | v0.11.0 | Mejora neta |
 |---|---:|---:|---|
 | **Búsqueda de símbolo (1 término)** | `536.2 ms` | **`26.4 ms`** | **`20.3×`** |
-| **Primera consulta MCP en frío** | `415.9 ms` | **`27.3 ms`** | **`15.3×`** |
+| **Primera consulta MCP en frío** | `415.9 ms` | **`25.2 ms`** | **`16.5×`** (**`15.3×+`**) |
 | **Búsqueda en lote (4 términos)** | `1,890 ms` | **`170.6 ms`** | **`11.1×`** |
-| **Hook mixto en worktree enlazado** | `38.6 ms` | **`9.98 ms`** | **`3.9×`** (**`6.2×`** vs. `v0.9.0`) |
-| **RAM pico MCP residente (RSS)** | `106.5 MiB` | **`46.7 MiB`** | **`-56%`** (**`2.3×`**) |
+| **Hook mixto en worktree enlazado** | `38.6 ms` | **`6.6 ms`** | **`5.8×`** (**`9.4×`** vs. `v0.9.0` `62.3 ms`, `< 10 ms · 0 escrit.`) |
+| **RAM pico MCP residente (RSS)** | `106.5 MiB` | **`46.6 MiB`** | **`-56%`** (**`2.3×`**) |
 | **Cobertura de símbolos extraídos** | `18,897` | **`29,043`** | **`+53.7%`** |
-| **Seguridad sin escrituras (solo lectura)** | — / verificado | **`26/26` cero escrituras** | **`100%`** solo lectura |
+| **Seguridad sin escrituras (solo lectura)** | — / verificado | **`100%` (`0` escrituras)** | **`0` sidecars** |
 
-> **Nota honesta de compromiso:** Frente a `v0.1.0` (sin archivo lateral CSR binario y con menos dimensiones extraídas), la indexación en frío y la incremental por archivo asumen compromisos explícitos de espacio/tiempo; aun así, `v0.10.0` indexa en frío **`1.39×–2.00×`** más rápido que `v0.7.0` y la incremental es **`-34.8%`** más rápida que `v0.9.0`.
+> **Nota honesta de compromiso:** Frente a `v0.1.0` (sin archivo lateral CSR binario y con menos dimensiones extraídas), la indexación en frío y la incremental por archivo asumen compromisos explícitos de espacio/tiempo; aun así, `v0.11.0` indexa en frío más rápido que `v0.7.0` y la incremental mejora **`-3.0%`** sobre `v0.10.0` (`299.0 → 290.1 ms`).
 
 ### 3. Comparativa directa frente a herramientas CodeGraph populares
 
@@ -282,26 +283,26 @@ Mismo **monorepo multilenguaje de 598 archivos** (521 archivos indexados / ~12.5
 2. Tres niveles estrictamente separados: **CSR en proceso** = consulta en memoria ya cargada (no CLI fría); **MCP** = extremo a extremo stdio persistente; **CLI en frío** = subproceso nuevo (mismo modelo que herramientas externas).
 3. `codebase-memory-mcp` ejecuta un daemon en segundo plano; `/usr/bin/time -l` solo mide el lanzador CLI y excluye la RSS del daemon.
 
-### 4. A/B de tres versiones en el mismo host (v0.10.0 vs. v0.9.0)
+### 4. A/B de cero regresiones del motor en el mismo host (v0.11.0 vs. v0.10.0)
 
-A/B serial alternado (`v0.7.0` / `v0.9.0` / `v0.10.0`) sobre corpus anonimizados (`Small-Rust`, `Large-RustTS` con worktree enlazado `P1a-wt`, `Large-Polyglot`, `Corpus503`; todos `schema_version = 3`, sin filtrado de muestras lentas):
+A/B serial alternado (`v0.10.0` vs. `v0.11.0`) sobre corpus anonimizados (`Small-Rust`, `Large-RustTS` y `Corpus503`; todos `schema_version = 3`, sin filtrado de muestras lentas):
 
-| Carga de trabajo | v0.9.0 | v0.10.0 | Mejora neta |
+| Carga de trabajo | v0.10.0 | v0.11.0 | Mejora neta |
 |---|---:|---:|---|
-| `hook-mixed` (`Large-RustTS` wt enlazado, n=25) | P50 `59.475` / P95 `61.215 ms` | P50 `7.678` / P95 `8.294 ms` | `-87.1%` / `7.75×` (`5.97×` vs `v0.7.0`); idéntico byte a byte |
-| `impact(depth=3)` Store RO (sin CSR, n=10) | `hot_sym_1` `293.258 / 300.908`; `hot_sym_2` `296.123 / 310.531 ms` | `238.711 / 247.721`; `239.475 / 251.941 ms` | P95 `-17.68%` / `-18.87%` (P50 `-18.60%` / `-19.13%`); idéntico |
-| Incremental por archivo `index` P50 (n=10) | RustTS `419.909`; Polyglot `320.135`; `P1a-wt` `627.568`; Small `153.188 ms` | `276.969`; `212.560`; `453.425`; `139.002 ms` | `-34.0%` / `-33.6%` / `-27.8%` / `-9.3%` |
-| P4 MCP persistente `edit → search` (n=12) | Comentario `427.558` (P95 `440.965`); `pub fn` `1,370.574 ms` | `258.347` (P95 `264.692`); `1,297.670 ms` | Comentario `-39.6%`; `pub fn` nuevo `-5.3%` |
-| Búsqueda en lote de 4 términos P50 (n=10) | RustTS `220.658`; Small `37.547`; Polyglot `140.308 ms` | `181.807`; `34.917`; `132.558 ms` | `-17.6%` (`9.49×` vs `v0.7.0`) / `-7.0%` / `-5.5%`; 4/4 aciertos |
-| Índice en frío P50 (n=3) | RustTS `3,628.271`; Polyglot `1,389.292`; Small `370.552 ms` | `3,514.593`; `1,378.895`; `373.920 ms` | `-3.1%` (`-30.7%` vs `v0.7.0`) / `-0.75%` / `+0.91%` (divulgado) |
-| Primera consulta MCP RO en frío + RSS (n=10) | `Large-RustTS` `25.333 ms` (RSS `46.375 MiB`) | `24.962 ms` (RSS `46.516 MiB` / máx. `48.578 MiB`) | `-1.46%` (`<= 35 ms`, cero regresiones) |
-| Tiempo real `hook-bare` (n=25) | Small `5.669`; RustTS `5.969 ms` | Small `5.464` (P95 `6.085`); RustTS `5.843 ms` (P95 `6.604 ms`) | `P95(bare)-P95(ver)` = `0.737 ms` / `1.346 ms` |
-| Líneas rojas y guardas de equivalencia | `Corpus503` cadena 8 KB `40/40` | `706/706` tests; `13/13` contrato; L2a `0` dif.; `Store == Resident` `0`; `40/40`; RO `34/34` | `0` diferencias semánticas; `0` escrituras |
+| `Corpus503` `8000 B` `context_pack_v3 → read_evidence` (10q) | `10/10` (`4/4 [ok]`) | `10/10` (`4/4 [ok]`) | `>=4 refs`, `4/4 [ok]` |
+| `Large-RustTS` `hook-mixed` (n=20) | P50 `6.78` / P95 `8.00 ms` | P50 `6.49` / P95 `7.45 ms` (final `6.63 / 7.23 ms`) | P50 `-4.3%` / P95 `-6.9%`; aluc. `0/20` |
+| `Corpus503` `hook` miss (n=20) | P50 `5.70 ms` | P50 `5.86 ms` (verificación final) | Cero regresión `+20 ms` |
+| Recuperación cruzada de identificadores compuestos | `0` aciertos | `1` acierto | `0 → 1`; guarda anti-alucinación `0/20` |
+| Incremental por archivo `index` `Large-RustTS` (n=7) | P50 `299.0 ms` | P50 `290.1 ms` | `-3.0%` (`indexedFiles == 1`) |
+| Primera consulta MCP RO en frío (n=7) | P50 `25.3 ms` (RAM `46.6 MiB`) | P50 `25.2 ms` (RAM `46.6 MiB`) | `-0.4%`, cero regresión de RAM |
+| Tamaño del payload diff de `review-brief` | `10,381 B` / `8,839 B` | `8,165 B` / `6,150 B` | `-21.4%` a `-30.4%` + lista y guardas `|>` |
+| Tamaño de ventana automática por defecto de `search` | `1,447 B` | `854 B` | `-41.0%` + aviso de truncamiento |
+| Verificación `--readonly` SHA-256 sin escrituras | `100%` PASS (`0` escrit.) | `100%` PASS (`0` escrit.) | `100%` PASS (`0` sidecars) |
 
-Divulgaciones: (1) Tres objetivos a largo plazo en `.t3/goals.json` (`220 / 180 / 250 ms`) miden actualmente `277.0 / 212.6 / 258.3 ms`. (2) El reloj de pared de CLI `hook-bare` (`5.46–5.84 ms`) incluye `~4.3–4.8 ms` de sobrecarga de inicio/cierre de proceso en macOS (Rust `main` `~1.02 ms`, sin restar constantes del SO). (3) El worktree enlazado `P1a-wt` presenta un delta `1-ULP` de orden de suma IEEE-754 `f64` en `cg_pagerank` (`1.355e-20`) con `0` diferencias en `fan_in` y `community_id`.
+Divulgaciones: (1) En modo estricto sin relectura nativa, la revisión profunda multiarchivo obtiene `50.0%` (`6 TP / 6 FP`) frente a **`88.9%` (`8 TP / 1 FP`)** con verificación híbrida (coordenadas del grafo + guardas/base nativas). (2) El conteo estricto de 48 ejecuciones es `31/48` (subconjunto completo `25/36`, igual que la línea base), sin filtrar muestras lentas. (3) `schema_version = 3`, ABI `t3-rustgraph` `0.1.0`, 12 herramientas MCP, `0` nuevos `unsafe` y solo lectura sin escrituras permanecen intactos.
 
 <details>
-<summary>Suites de regresión reproducibles dentro del repositorio (10 fixtures)</summary>
+<summary>Suites de regresión reproducibles dentro del repositorio (14 fixtures)</summary>
 
 - [crates/t3-rustgraph/tests/r7_hook_and_resolver_wave2.rs](crates/t3-rustgraph/tests/r7_hook_and_resolver_wave2.rs) — Llamadas entre archivos en 4 lenguajes (44 casos) y hook de worktree
 - [crates/t3-rustgraph/tests/r11_diff_context_and_api_guard.rs](crates/t3-rustgraph/tests/r11_diff_context_and_api_guard.rs) — Renombres `git mv`, `public_api_guard` y obligaciones de diff
@@ -313,6 +314,10 @@ Divulgaciones: (1) Tres objetivos a largo plazo en `.t3/goals.json` (`220 / 180 
 - [crates/t3-rustgraph/tests/r18_resident_health_and_inc_speedup.rs](crates/t3-rustgraph/tests/r18_resident_health_and_inc_speedup.rs) — Caché de salud, aceleración incremental y llamadores de producción primero
 - [crates/t3-rustgraph/tests/r19_core_markdown_and_ergonomics.rs](crates/t3-rustgraph/tests/r19_core_markdown_and_ergonomics.rs) — Markdown compacto, `read_evidence` en vivo, alias tolerantes y `review_brief`
 - [crates/t3-rustgraph/tests/r20_fields_valuerefs_select_tests.rs](crates/t3-rustgraph/tests/r20_fields_valuerefs_select_tests.rs) — Campos en 4 lenguajes, referencias de valor, llamadas multilínea, `select_tests` y decaimiento `1/N`
+- [crates/t3-rustgraph/tests/v011_pack_budget.rs](crates/t3-rustgraph/tests/v011_pack_budget.rs) — Preservación de `evidence_refs` legibles en `context_pack_v3 → read_evidence` bajo presupuesto compacto
+- [crates/t3-rustgraph/tests/v011_review_brief.rs](crates/t3-rustgraph/tests/v011_review_brief.rs) — Leyenda diff, lista de verificación de 3 pasos y `review-brief` más ligero
+- [crates/t3-rustgraph/tests/v011_compound_recall.rs](crates/t3-rustgraph/tests/v011_compound_recall.rs) — Intersección de sub-tokens indexados para recuperación cruzada y guarda anti-alucinación
+- [crates/rustgraph-mcp/tests/v011_search_and_callers.rs](crates/rustgraph-mcp/tests/v011_search_and_callers.rs) — Avisos de truncamiento en `search` y ventanas de guarda `|>` de 1 salto en `callers(<=8)`
 
 </details>
 
@@ -323,7 +328,7 @@ RustGraph es un **analizador heurístico estático basado en Tree-sitter AST + h
 | Lo que RustGraph resuelve | Lo que RustGraph deliberadamente no adivina (delegar al compilador / LSP) |
 |---|---|
 | Indexación multilenguaje en milisegundos para 15 lenguajes sin compilar ni precalentar el workspace | Inferencia completa de tipos en crates externos, paquetes de terceros o límites genéricos/traits complejos |
-| Aislamiento estricto de Git worktrees enlazados y hooks de solo lectura sin escrituras en `< 5 ms` | Expansión de macros procedimentales/declarativas y generación de código en compilación |
+| Aislamiento estricto de Git worktrees enlazados y hooks de solo lectura sin escrituras en `< 10 ms` (`6.6 ms`) | Expansión de macros procedimentales/declarativas y generación de código en compilación |
 | Grafos de llamadas/impacto guiados por imports, re-exportaciones, alias y receptores, contexto acotado, `review_brief` (`12 KiB` por defecto) y selección mínima de tests | Despacho dinámico o reflexión en ejecución, suposiciones por nombre final entre módulos no relacionados o sustituir a `cargo check` / `tsc` / `go vet` / LSP |
 
 ## Documentación y licencia

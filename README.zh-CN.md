@@ -6,7 +6,7 @@
 
 [![CI](https://github.com/kingmaozi/rustgraph/actions/workflows/ci.yml/badge.svg)](https://github.com/kingmaozi/rustgraph/actions/workflows/ci.yml)
 [![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
-[![Release](https://img.shields.io/badge/Release-v0.10.0-brightgreen.svg)](https://github.com/kingmaozi/rustgraph/releases/tag/v0.10.0)
+[![Release](https://img.shields.io/badge/Release-v0.11.0-brightgreen.svg)](https://github.com/kingmaozi/rustgraph/releases/tag/v0.11.0)
 ![Rust: 100% Safe](https://img.shields.io/badge/Rust-100%25%20Safe-orange.svg)
 ![15 Languages](https://img.shields.io/badge/Languages-15-informational.svg)
 ![Zero Network](https://img.shields.io/badge/Network-Zero%20%2F%20Local--Only-success.svg)
@@ -15,16 +15,16 @@
 
 告别 AI 编程 Agent 在大仓库里盲扫 `grep`、狂读整文件烧光额度的痛点。RustGraph 是纯安全 Rust 编写的单二进制本地代码图谱引擎与 MCP Server——覆盖 15 种语言、0 联网、0 遥测，并原生支持严格的 Git worktree 隔离。
 
-<p align="center"><img src="assets/benchmark-overview-zh.png" alt="RustGraph v0.10.0 实测总览：修 Bug 总 Token -46.3%、端到端提速 -21.6%、首答 24/24 全过、符号搜索 20.3x 提速" width="100%" /></p>
+<p align="center"><img src="assets/benchmark-overview-zh.png" alt="RustGraph v0.11.0 实测总览：修 Bug 总 Token -49.2%、端到端提速 -24.0%、深度审查精确率 88.9%、首答 24/24 全过、符号搜索 20.3x 提速" width="100%" /></p>
 
 ## 为什么选择 RustGraph？
 
-| 对比维度 | 无图谱（裸 `grep` / 狂读整文件） | 装上 RustGraph v0.10.0 |
+| 对比维度 | 无图谱（裸 `grep` / 狂读整文件） | 装上 RustGraph v0.11.0 |
 |---|---|---|
-| **修 Bug Token 消耗与限流风险** | 盲读整文件（`12.80M` 总 Token、`228` 次原生盲读/搜索），烧光额度且极易触发限流 | 总 Token **`-46.3%`**（`6.88M`）、未缓存输入 **`-35.8%`**、盲目读/搜锐减 **`-84.2%`**（仅 `36` 次） |
-| **端到端速度与首答通过率** | 多轮慢速翻文件（累计 `1,035 s`），容易漏掉间接调用链 | **`-21.6%` 提速**（`812 s`，含冷建仍 **`-16.0%`**）+ **`24/24` 首答通过**（`140/140` 离线隐藏回归单测全绿） |
-| **跨文件调用链、影响面与 Diff 审查** | 裸 `grep` 容易漏掉跨文件调用链、重导出和链接 worktree 隔离 | **`26.4 ms`** 搜符号、**`< 5 ms`** 零写只读 Hook（进程内 `0.20–0.24 ms`）、精确调用链/同构兄弟与 Diff 感知 `review_brief` |
-| **体积、语言支持与隐私安全** | 依赖 Node/Python/Docker/本地 LLM 重型守护进程（分发 `209–336 MB`、内存 `2–3 GB`） | 单二进制 **`~30 MiB`** 纯安全 Rust（核心 6 语仅 `~10 MiB`）、常驻 MCP 仅 **`46.7 MiB`** RSS、15 语言、0 联网 0 遥测 |
+| **修 Bug Token 消耗与限流风险** | 盲读整文件（`12.80M` 总 Token、`228` 次原生盲读/搜索），烧光额度且极易触发限流 | 总 Token **`-49.2%`**（`6.51M`）、未缓存输入 **`-36.1%`**（`0.73M`）、盲目读/搜锐减 **`-82.5%`**（仅 `40` 次），48 路找 Bug 另省 **`-43.4%`** |
+| **端到端速度与首答通过率** | 多轮慢速翻文件（累计 `1,035 s`），容易漏掉间接调用链 | **`-24.0%` 提速**（`787 s`，含冷建仍 **`-19.0%`**）+ **`24/24` 首答通过**（`140/140` 离线隐藏回归单测全绿）+ 排查 P95 尾延迟 **`-43.2%`**（`260.9 s → 148.3 s`） |
+| **跨文件调用链、影响面与 Diff 审查** | 裸 `grep` 容易漏掉跨文件调用链、重导出和链接 worktree 隔离 | **`26.4 ms`** 搜符号、**`6.6 ms`** 链接 worktree 只读 Hook（`< 10 ms`，`0` 写入；进程内 `0.20–0.24 ms`）、深度多文件审查精确率 **`88.9%`**（混合守卫核验较裸审 **`+18.9pp`**，`1 FP` vs `3 FP`） |
+| **体积、语言支持与隐私安全** | 依赖 Node/Python/Docker/本地 LLM 重型守护进程（分发 `209–336 MB`、内存 `2–3 GB`） | 单二进制 **`~30 MiB`** 纯安全 Rust（核心 6 语仅 `~10 MiB`）、常驻 MCP 峰值内存 **`46.6 MiB`**、冷启 MCP 首查 **`25.2 ms`**、15 语言、0 联网 0 遥测 |
 
 ## 快速安装与 1 行 MCP 接入
 
@@ -224,41 +224,42 @@ rustgraph read-evidence src/lib.rs:10-40 src/main.rs:1-20 --format markdown
 RUSTGRAPH_RESIDENT_BUDGET_MB=128 rustgraph --root /path/to/repo mcp --readonly
 ```
 
-## 实测基准与 11 版演进
+## 实测基准与 12 版演进
 
 以下全部数据均来自 **Apple Silicon (macOS) Release 构建**与隔离临时目录，**零慢样本过滤**。**进程内常驻 CSR**（`µs`）、**持久 stdio MCP**（`ms`）与 **冷启 CLI 子进程**（`ms`）三档延迟严格分列，绝不混报。
 
-### 1. 真实仓库 AI 修 Bug 与排查配对实测（v0.10.0 vs. 无图谱）
+### 1. 真实仓库 AI 修 Bug 与排查配对实测（v0.11.0 vs. 无图谱）
 
-基于 **4 个编程 Agent 的 72 路真实仓库配对实测**（24 路修 Bug：6 个真实 Bug × 4 Agent + 48 路排查/审查）：
+基于 **4 个编程 Agent 的 72 路真实仓库配对实测**（`24` 路修 Bug：`6` 个真实 Bug × `4` Agent + `48` 路找 Bug/审查，含 `12` 路深度多文件审查）：
 
-| 指标 | 无图谱基线 | 装上 RustGraph v0.10.0 | 净收益 |
+| 指标 | 无图谱基线 | 装上 RustGraph v0.11.0 | 净收益 |
 |---|---:|---:|---|
 | **修 Bug 首答通过率（24 路配对）** | 基线（无图谱） | **`24/24`**（`140/140` 离线隐藏回归单测全绿） | 首答稳定全过 |
-| **修 Bug 总 Token（24 路）** | `12.80M` | **`6.88M`** | **`-46.3%`** |
-| **修 Bug 未缓存输入 Token（24 路）** | `1.14M` | **`0.73M`** | **`-35.8%`** |
-| **修 Bug 累计作答时间（24 路）** | `1,035 s` | **`812 s`** | **`-21.6%`**（含冷建仍 **`-16.0%`**） |
-| **盲目原生读文件 / grep 调用次数（24 路）** | `228` | **`36`** | **`-84.2%`** |
-| **合并 72 路（24 修 Bug + 48 排查/审查）** | `56/72` 通过 | **`57/72` 通过** | 总 Token **`-33.1%`**、总耗时 **`-11.3%`** |
-| **复杂多文件排查 P95 尾延迟** | 基线 P95 | 显著收敛 | **`-30.0%`** P95 尾延迟 |
+| **修 Bug 总 Token（24 路严控）** | `12.80M` | **`6.51M`** | **`-49.2%`**（7 代最优；较 `v0.10.0` 再降 **`-5.4%`**；完整计费 18 路子集 **`-48.7%`**，较 `v0.10.0` **`-15.1%`**） |
+| **修 Bug 未缓存输入 Token（24 路严控）** | `1.14M` | **`0.73M`** | **`-36.1%`** |
+| **修 Bug 累计作答时间（24 路严控）** | `1,035 s` | **`787 s`** | **`-24.0%`**（含冷建仍 **`-19.0%`**） |
+| **盲目原生读文件 / grep 调用次数（24 路严控）** | `228` | **`40`** | **`-82.5%`** |
+| **找 Bug 与排查（48 路严控）** | `57.56M` / P95 `260.9 s` | **`32.56M`** / P95 **`148.3 s`** | Token **`-43.4%`**（较 `v0.10.0` **`-19.0%`**）、未缓存 **`-21.1%`**、累计耗时 **`-11.1%`** / P95 尾延迟 **`-43.2%`** |
+| **深度多文件审查（12 路混合核验）** | `70.0%`（`7 TP / 3 FP`）、精确行号 `21/56`、`32.81M` Token | **`88.9%`**（`8 TP / 1 FP`）、精确行号 **`23/56`**、**`30.90M`** Token | 精确率 **`+18.9pp`**、误报 **`-67%`**、加权召回 **`30.0%`**（**`+4.6pp`**）、Token **`-5.8%`** |
+| **分型生产路由（72 路组合）** | 48 路审查精确率 `91.4%`（`74 TP / 7 FP`） | 48 路审查精确率 **`93.5%`**（`72 TP / 5 FP`） | 48 路精确率 **`+2.2pp`**；72 路合计总 Token **`-18.6%`**（全严控 **`-44.5%`**） |
 
-> **如实披露权衡：** 在严格只读模式下的多文件盲审场景中，如果仅依赖压缩图谱摘要而不通过 `read_evidence` 核对完整控制流前置守卫，存在一定误报权衡。建议复杂审查结合 `read_evidence` 逐条回读关键分支上下文。
+> **如实披露权衡：** 纯严控无原生回读模式下，深度多文件代码审查因缺少上游早退守卫与 `HEAD~1` 基线上下文，精确率为 `50.0%`（`6 TP / 6 FP`）；开启推荐的混合核验模式（图谱定位 + 原生源码守卫与基线核验）后升至 **`88.9%`（`8 TP / 1 FP`）**。严控 48 路全样本通过数为 `31/48`（完整计费 36 路子集 `25/36` 持平无图谱基线），全程零慢值过滤。
 
-### 2. 11 版同机引擎演进（v0.1.0 → v0.10.0）
+### 2. 12 版同机引擎演进（v0.1.0 → v0.11.0）
 
 同一台机器（**771 文件 Rust+TS 真实仓库**，零慢样本过滤）：
 
-| 工作负载（771 文件 Rust+TS） | v0.1.0 | v0.10.0 | 净提升 |
+| 工作负载（771 文件 Rust+TS） | v0.1.0 | v0.11.0 | 净提升 |
 |---|---:|---:|---|
 | **单词符号搜索** | `536.2 ms` | **`26.4 ms`** | **`20.3×`** |
-| **MCP 冷启首次查询** | `415.9 ms` | **`27.3 ms`** | **`15.3×`** |
+| **MCP 冷启首次查询** | `415.9 ms` | **`25.2 ms`** | **`16.5×`**（**`15.3×+`**） |
 | **4 词批量搜索** | `1,890 ms` | **`170.6 ms`** | **`11.1×`** |
-| **链接工作树混合 Hook** | `38.6 ms` | **`9.98 ms`** | **`3.9×`**（较 `v0.9.0` 快 **`6.2×`**） |
-| **常驻 MCP 峰值内存（RSS）** | `106.5 MiB` | **`46.7 MiB`** | **`-56%`**（**`2.3×`**） |
+| **链接工作树混合 Hook** | `38.6 ms` | **`6.6 ms`** | **`5.8×`**（较 `v0.9.0` `62.3 ms` 快 **`9.4×`**，`< 10 ms · 0 写入`） |
+| **常驻 MCP 峰值内存（RSS）** | `106.5 MiB` | **`46.6 MiB`** | **`-56%`**（**`2.3×`**） |
 | **抽取符号覆盖** | `18,897` | **`29,043`** | **`+53.7%`** |
-| **严格只读零写入安全** | — / 已验证 | **`26/26` 零写入** | **`100%`** 只读安全 |
+| **严格只读零写入安全** | — / 已验证 | **`100%`（`0` 写入）** | **`0` sidecar** |
 
-> **如实披露权衡：** 相比早期没有二进制 CSR 侧文件、抽取维度更少的 `v0.1.0`，冷建库与单文件增量在磁盘与构建时间上有明确权衡；但 `v0.10.0` 冷建库已较 `v0.7.0` 快 **`1.39×–2.00×`**，单文件增量已较 `v0.9.0` 快 **`-34.8%`**。
+> **如实披露权衡：** 相比早期没有二进制 CSR 侧文件、抽取维度更少的 `v0.1.0`，冷建库与单文件增量在磁盘与构建时间上有明确权衡；但 `v0.11.0` 冷建库已显著快于 `v0.7.0`，单文件增量较 `v0.10.0` 再降 **`-3.0%`**（`299.0 → 290.1 ms`）。
 
 ### 3. 主流代码图谱工具同仓横向对比
 
@@ -282,26 +283,26 @@ RUSTGRAPH_RESIDENT_BUDGET_MB=128 rustgraph --root /path/to/repo mcp --readonly
 2. 三档延迟严格分列不混报：**进程内 CSR** = 已加载进程内查表 P50（**非**冷启 CLI）；**MCP** = 持久 stdio MCP 端到端 P50；**冷 CLI** = 新进程墙钟 P50（与外部 CLI 工具同口径）。
 3. `codebase-memory-mcp` 使用后台守护进程；`/usr/bin/time -l` 仅测到 CLI 启动器，未计入守护进程 RSS。
 
-### 4. v0.10.0 vs. v0.9.0 同机三版 A/B
+### 4. v0.11.0 vs. v0.10.0 同机引擎零倒退 A/B
 
-同机串行交替三版 A/B（`v0.7.0` / `v0.9.0` / `v0.10.0`），基于匿名语料库（`Small-Rust`、`Large-RustTS` 含链接工作树 `P1a-wt`、`Large-Polyglot`、`Corpus503`，全量 `schema_version = 3`，零慢样本过滤）：
+同机串行交替 A/B（`v0.10.0` vs. `v0.11.0`），基于匿名语料库（`Small-Rust`、`Large-RustTS`、`Corpus503`，全量 `schema_version = 3`，零慢样本过滤）：
 
-| 工作负载 | v0.9.0 | v0.10.0 | 净提升 |
+| 工作负载 | v0.10.0 | v0.11.0 | 净提升 |
 |---|---:|---:|---|
-| `hook-mixed`（`Large-RustTS` 链接 wt, n=25） | P50 `59.475` / P95 `61.215 ms` | P50 `7.678` / P95 `8.294 ms` | `-87.1%` / `7.75×`（较 `v0.7.0` `5.97×`）；字节一致 |
-| `impact(depth=3)` Store RO（删 CSR, n=10） | `hot_sym_1` `293.258 / 300.908`；`hot_sym_2` `296.123 / 310.531 ms` | `238.711 / 247.721`；`239.475 / 251.941 ms` | P95 `-17.68%` / `-18.87%`（P50 `-18.60%` / `-19.13%`）；字节一致 |
-| 单文件增量 `index` P50（n=10） | RustTS `419.909`；Polyglot `320.135`；`P1a-wt` `627.568`；Small `153.188 ms` | `276.969`；`212.560`；`453.425`；`139.002 ms` | `-34.0%` / `-33.6%` / `-27.8%` / `-9.3%` |
-| P4 常驻 MCP `edit → search`（n=12） | 注释 `427.558`（P95 `440.965`）；`pub fn` `1,370.574 ms` | `258.347`（P95 `264.692`）；`1,297.670 ms` | 注释 `-39.6%`；新增 `pub fn` `-5.3%` |
-| 四词批量搜索 P50（n=10） | RustTS `220.658`；Small `37.547`；Polyglot `140.308 ms` | `181.807`；`34.917`；`132.558 ms` | `-17.6%`（较 `v0.7.0` `9.49×`）/ `-7.0%` / `-5.5%`；4/4 命中 |
-| 冷建库 P50（n=3） | RustTS `3,628.271`；Polyglot `1,389.292`；Small `370.552 ms` | `3,514.593`；`1,378.895`；`373.920 ms` | `-3.1%`（较 `v0.7.0` `-30.7%`）/ `-0.75%` / `+0.91%`（披露） |
-| 冷启只读 MCP 首查 + RSS（n=10） | `Large-RustTS` `25.333 ms`（RSS `46.375 MiB`） | `24.962 ms`（RSS `46.516 MiB` / max `48.578 MiB`） | `-1.46%`（`<= 35 ms`，零回退） |
-| `hook-bare` 墙钟（n=25） | Small `5.669`；RustTS `5.969 ms` | Small `5.464`（P95 `6.085`）；RustTS `5.843 ms`（P95 `6.604 ms`） | `P95(bare)-P95(ver)` = `0.737 ms` / `1.346 ms` |
-| 红线与等价守卫 | `Corpus503` 8 KB 链 `40/40` | `706/706` 测试；`13/13` 契约；L2a `0` 边差异；`Store == Resident` `0`；`40/40`；RO `34/34` | 4 组 `0` 语义差异；`0` 写入 |
+| `Corpus503` `8000 B` `context_pack_v3 → read_evidence`（10q） | `10/10`（`4/4 [ok]`） | `10/10`（`4/4 [ok]`） | `>=4 refs`、`4/4 [ok]` |
+| `Large-RustTS` `hook-mixed`（n=20） | P50 `6.78` / P95 `8.00 ms` | P50 `6.49` / P95 `7.45 ms`（终态 `6.63 / 7.23 ms`） | P50 `-4.3%` / P95 `-6.9%`；`0/20` 幻觉 |
+| `Corpus503` `hook` miss（n=20） | P50 `5.70 ms` | P50 `5.86 ms`（终态复核） | 零 `+20 ms` 倒退 |
+| 复合词跨字段召回 | `0` 命中 | `1` 命中 | `0 → 1`；防幻觉 `0/20` |
+| `Large-RustTS` 单文件增量 `index`（n=7） | P50 `299.0 ms` | P50 `290.1 ms` | `-3.0%`（`indexedFiles == 1`） |
+| 冷启只读 MCP 首查（n=7） | P50 `25.3 ms`（RAM `46.6 MiB`） | P50 `25.2 ms`（RAM `46.6 MiB`） | `-0.4%`，内存零倒退 |
+| `review-brief` Diff 载荷体积 | `10,381 B` / `8,839 B` | `8,165 B` / `6,150 B` | `-21.4%` ~ `-30.4%` + 清单与 `|>` 守卫 |
+| `search` 默认自动窗载荷体积 | `1,447 B` | `854 B` | `-41.0%` + 截断警示 |
+| `--readonly` 全树 SHA-256 零写入核验 | `100%` PASS（`0` 写入） | `100%` PASS（`0` 写入） | `100%` PASS（`0` sidecar） |
 
-三条如实披露：(1) 3 项 `.t3/goals.json` 长期目标（`220 / 180 / 250 ms`）当前实测 `277.0 / 212.6 / 258.3 ms`；(2) CLI `hook-bare` 墙钟（`5.46–5.84 ms`）包含 `~4.3–4.8 ms` macOS 进程启停底噪（Rust `main` 约 `1.02 ms`，不扣减系统常量）；(3) 链接工作树 `P1a-wt` 的 `cg_pagerank` 存在 `1-ULP` IEEE-754 `f64` 求和顺序微小差（`1.355e-20`），`fan_in` 与 `community_id` 零差异。
+三条如实披露：(1) 纯严控无原生回读模式下，深度多文件审查精确率为 `50.0%`（`6 TP / 6 FP`），开启推荐的混合核验模式（图谱定位 + 原生源码守卫与基线核验）后升至 **`88.9%`（`8 TP / 1 FP`）**；(2) 严控 48 路全样本通过数为 `31/48`（完整计费 36 路子集 `25/36` 持平无图谱基线），全程零慢值过滤；(3) `schema_version = 3`、`t3-rustgraph` `0.1.0` ABI、12 个 MCP 工具、`0` 新增 `unsafe` 与零写入只读保证全部未变。
 
 <details>
-<summary>仓内公开可复现回归测试夹具（10 组）</summary>
+<summary>仓内公开可复现回归测试夹具（14 组）</summary>
 
 - [crates/t3-rustgraph/tests/r7_hook_and_resolver_wave2.rs](crates/t3-rustgraph/tests/r7_hook_and_resolver_wave2.rs) — Wave 2 四语言 44 例跨文件调用与工作树 Hook 夹具
 - [crates/t3-rustgraph/tests/r11_diff_context_and_api_guard.rs](crates/t3-rustgraph/tests/r11_diff_context_and_api_guard.rs) — `git mv` 整文件重命名、`public_api_guard` 与 Diff 义务
@@ -313,6 +314,10 @@ RUSTGRAPH_RESIDENT_BUDGET_MB=128 rustgraph --root /path/to/repo mcp --readonly
 - [crates/t3-rustgraph/tests/r18_resident_health_and_inc_speedup.rs](crates/t3-rustgraph/tests/r18_resident_health_and_inc_speedup.rs) — 同代健康缓存、工作树增量提速与生产代码优先调用方
 - [crates/t3-rustgraph/tests/r19_core_markdown_and_ergonomics.rs](crates/t3-rustgraph/tests/r19_core_markdown_and_ergonomics.rs) — 紧凑 Markdown 格式器、实时 `read_evidence`、宽容别名与 `review_brief`
 - [crates/t3-rustgraph/tests/r20_fields_valuerefs_select_tests.rs](crates/t3-rustgraph/tests/r20_fields_valuerefs_select_tests.rs) — 四语言字段索引、值引用、多行调用、`select_tests` 与 `1/N` 共变更衰减
+- [crates/t3-rustgraph/tests/v011_pack_budget.rs](crates/t3-rustgraph/tests/v011_pack_budget.rs) — 紧凑预算下 `context_pack_v3 → read_evidence` 可读 `evidence_refs` 保留
+- [crates/t3-rustgraph/tests/v011_review_brief.rs](crates/t3-rustgraph/tests/v011_review_brief.rs) — Diff 图例、3 步核查清单与 `review-brief` 体积瘦身
+- [crates/t3-rustgraph/tests/v011_compound_recall.rs](crates/t3-rustgraph/tests/v011_compound_recall.rs) — 索引子词交集跨字段复合词召回与零幻觉守卫
+- [crates/rustgraph-mcp/tests/v011_search_and_callers.rs](crates/rustgraph-mcp/tests/v011_search_and_callers.rs) — `search` 紧凑自动窗截断警示与 `callers(<=8)` 1-hop `|>` 守卫窗
 
 </details>
 
@@ -323,7 +328,7 @@ RustGraph 是**基于静态 Tree-sitter AST + 导入/接收者/类型事实的�
 | RustGraph 擅长解决的问题 | RustGraph 刻意不猜的问题（交给编译器 / LSP） |
 |---|---|
 | 15 种语言毫秒级跨语言索引，无需构建或工作区预热 | 第三方 crate、外部包及复杂泛型/Trait 求解边界的完整类型推导 |
-| 严格的 Git 链接 worktree 叠加隔离与 `< 5 ms` 零写只读 Hook | 过程宏/声明宏展开与编译期代码生成 |
+| 严格的 Git 链接 worktree 叠加隔离与 `< 10 ms`（`6.6 ms`）零写只读 Hook | 过程宏/声明宏展开与编译期代码生成 |
 | 导入、重导出、别名与接收者引导的调用/影响图谱、有界上下文包、Diff 感知 `review_brief`（默认 `12 KiB`）与精准测试建议 | 动态派发/运行时反射目标、跨无关模块的尾名盲猜，或替代 `cargo check` / `tsc` / `go vet` / LSP 做编译期正确性检查 |
 
 ## 文档与许可证
