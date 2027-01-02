@@ -1129,6 +1129,17 @@ impl GraphSnapshot {
         kind: Option<&str>,
         limit: usize,
     ) -> Vec<SymbolHit> {
+        self.search_with_mode(query, lang, kind, limit, true)
+    }
+
+    pub(crate) fn search_with_mode(
+        &self,
+        query: &str,
+        lang: Option<&str>,
+        kind: Option<&str>,
+        limit: usize,
+        allow_compound_fallback: bool,
+    ) -> Vec<SymbolHit> {
         let q = query.trim();
         if q.is_empty() {
             return Vec::new();
@@ -1328,6 +1339,56 @@ impl GraphSnapshot {
                     for (i, (n, _, _)) in matches.into_iter().take(limit).enumerate() {
                         let v = scores.entry(n).or_default();
                         *v = v.max(if all { 40. } else { 10. } + 9. / (1 + i) as f64);
+                    }
+                }
+            }
+        }
+        if allow_compound_fallback
+            && !full
+            && self.has_fts
+            && scores.len() < limit
+            && let Some(subtokens) = crate::query::hybrid::compound_ascii_subtokens(q)
+        {
+            let mut lists: Vec<Vec<u32>> = Vec::with_capacity(subtokens.len());
+            let mut empty = false;
+            for t in &subtokens {
+                let mut posting = Vec::new();
+                if c.tokens
+                    && let Some(id) = c.find(t)
+                {
+                    posting.extend_from_slice(c.by_token.get(id));
+                }
+                for id in c.prefix(t) {
+                    posting.extend_from_slice(c.postings.get(id));
+                }
+                if posting.is_empty() {
+                    empty = true;
+                    break;
+                }
+                posting.sort_unstable();
+                posting.dedup();
+                lists.push(posting);
+            }
+            if !empty {
+                lists.sort_by_key(Vec::len);
+                if let Some((first, rest)) = lists.split_first() {
+                    for &n in first {
+                        if !accept(n) || !rest.iter().all(|v| v.binary_search(&n).is_ok()) {
+                            continue;
+                        }
+                        let s = &c.symbols[n as usize];
+                        let f = &c.files[s.file as usize];
+                        if let Some(score) = crate::query::hybrid::compound_score(
+                            &subtokens,
+                            c.text(s.name_str),
+                            c.text(s.qname_str),
+                            c.text(f.path_str),
+                            c.text(s.sig_str),
+                            c.tokens,
+                        ) {
+                            let entry = scores.entry(n).or_default();
+                            *entry = entry.max(score);
+                        }
                     }
                 }
             }

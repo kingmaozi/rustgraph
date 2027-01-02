@@ -96,6 +96,18 @@ impl RustGraph {
         limit: usize,
         rebindings: &LazyRebindings,
     ) -> T3Result<Vec<SymbolHit>> {
+        self.search_with_rebindings_mode(query, lang, kind, limit, rebindings, true)
+    }
+
+    pub(crate) fn search_with_rebindings_mode(
+        &self,
+        query: &str,
+        lang: Option<&str>,
+        kind: Option<&str>,
+        limit: usize,
+        rebindings: &LazyRebindings,
+        allow_compound_fallback: bool,
+    ) -> T3Result<Vec<SymbolHit>> {
         let trimmed = query.trim();
         if trimmed.is_empty() {
             return Ok(Vec::new());
@@ -306,7 +318,8 @@ impl RustGraph {
             let mut stmt = self
                 .conn
                 .prepare(&format!(
-                    "SELECT {id}, bm25(cg_symbols_fts, 8.0, 6.0, 2.0, 1.5) AS rank \
+                    "SELECT {id}, bm25(cg_symbols_fts, 8.0, 6.0, 2.0, 1.5) AS rank, \
+                     s.name, s.qualified_name, s.rel_path, s.signature \
                      FROM cg_symbols_fts f \
                      CROSS JOIN cg_symbols s ON {join} \
                      LEFT JOIN cg_files cf ON cf.worktree_id=s.worktree_id AND cf.rel_path=s.rel_path \
@@ -316,14 +329,51 @@ impl RustGraph {
                      LIMIT ?3",self.visible_scope(wt).symbol_visible("s",2)),
                 )
                 .map_err(sqlite_err)?;
-            let fetch = i64::try_from(clamped_limit.saturating_mul(4).max(30)).unwrap_or(60);
-            let rows = stmt
-                .query_map(params![fts_q, wt, fetch, lang_norm, kind_norm], |r| {
-                    Ok((r.get::<_, String>(0)?, r.get::<_, f64>(1)?))
-                })
-                .map_err(sqlite_err)?;
-            for (idx, row) in rows.enumerate() {
-                let (id, bm25_rank) = row.map_err(sqlite_err)?;
+            let fetch_limit = clamped_limit.saturating_mul(4).max(30);
+            let fetch = i64::try_from(fetch_limit).unwrap_or(60);
+            let mut fts_hits: Vec<(String, f64)> = Vec::with_capacity(fetch_limit);
+            for pass in 0..2 {
+                let sql_limit = if pass == 0 { fetch } else { -1 };
+                fts_hits.clear();
+                let mut rows = stmt
+                    .query(params![fts_q, wt, sql_limit, lang_norm, kind_norm])
+                    .map_err(sqlite_err)?;
+                let mut raw_rows = 0usize;
+                let mut skipped = 0usize;
+                while let Some(r) = rows.next().map_err(sqlite_err)? {
+                    raw_rows += 1;
+                    let field = |i: usize| {
+                        r.get_ref(i)
+                            .ok()
+                            .and_then(|v| v.as_str().ok())
+                            .unwrap_or_default()
+                    };
+                    let checked_fields = [
+                        field(2),
+                        field(3),
+                        if symbol_query { "" } else { field(4) },
+                        if exact_identifier { "" } else { field(5) },
+                    ];
+                    if !hybrid::fts_fields_match_query(trimmed, checked_fields) {
+                        skipped += 1;
+                        continue;
+                    }
+                    let id = r.get::<_, String>(0).map_err(sqlite_err)?;
+                    let bm25_rank = r.get::<_, f64>(1).map_err(sqlite_err)?;
+                    fts_hits.push((id, bm25_rank));
+                    if fts_hits.len() >= fetch_limit {
+                        break;
+                    }
+                }
+                if pass == 1
+                    || raw_rows < fetch_limit
+                    || skipped == 0
+                    || fts_hits.len() >= fetch_limit
+                {
+                    break;
+                }
+            }
+            for (idx, (id, bm25_rank)) in fts_hits.into_iter().enumerate() {
                 let fts_score = (30.0 / (1.0 + idx as f64)) + (-bm25_rank).clamp(0.0, 20.0);
                 let score = scored.entry(id).or_insert(0.0);
                 // Reserve disjoint score bands without changing legacy BM25 ordering.
@@ -339,10 +389,8 @@ impl RustGraph {
 
         if has_fts_tokens && !exact_page {
             let tokens = crate::store::split_identifier_tokens(trimmed);
-            let terms: Vec<_> = tokens
-                .split_whitespace()
-                .map(|t| format!(r#""{t}""#))
-                .collect();
+            let raw_terms: Vec<_> = tokens.split_whitespace().collect();
+            let terms: Vec<_> = raw_terms.iter().map(|t| format!(r#""{t}""#)).collect();
             // Keep single-token expansion off legacy searches. An exact miss
             // may still be a component of a new grammar's compound identifier.
             let component =
@@ -382,6 +430,12 @@ impl RustGraph {
                      ORDER BY distance,{id} LIMIT ?3",self.visible_scope(wt).symbol_visible("s",2))
                 };
                 let mut stmt = self.conn.prepare_cached(sql).map_err(sqlite_err)?;
+                let mut field_stmt = self
+                    .conn
+                    .prepare_cached(
+                        "SELECT name, qualified_name, rel_path FROM cg_symbols WHERE id = ?1",
+                    )
+                    .map_err(sqlite_err)?;
                 for op in [" AND ", " OR "] {
                     // Partial expansion only for multi-word input, never a code identifier.
                     if op == " OR "
@@ -391,30 +445,89 @@ impl RustGraph {
                     {
                         break;
                     }
-                    let rows = stmt
-                        .query_map(
-                            params![
-                                if symbol_query {
-                                    format!("name_tokens : ({})", terms.join(op))
-                                } else {
-                                    terms.join(op)
-                                },
+                    let tok_limit = i64::try_from(clamped_limit).unwrap_or(50);
+                    let match_expr = if symbol_query {
+                        format!("name_tokens : ({})", terms.join(op))
+                    } else {
+                        terms.join(op)
+                    };
+                    let mut tok_hits: Vec<String> = Vec::with_capacity(clamped_limit);
+                    for pass in 0..2 {
+                        let sql_limit = if pass == 0 { tok_limit } else { -1 };
+                        tok_hits.clear();
+                        let mut rows = stmt
+                            .query(params![
+                                &match_expr,
                                 wt,
-                                i64::try_from(clamped_limit).unwrap_or(50),
+                                sql_limit,
                                 lang_norm,
                                 kind_norm,
                                 component
-                            ],
-                            |r| r.get::<_, String>(0),
-                        )
-                        .map_err(sqlite_err)?;
-                    for (pos, row) in rows.enumerate() {
-                        let score = scored.entry(row.map_err(sqlite_err)?).or_insert(0.0);
-                        let tier = if op == " AND " { 40.0 } else { 10.0 };
+                            ])
+                            .map_err(sqlite_err)?;
+                        let mut raw_rows = 0usize;
+                        let mut skipped = 0usize;
+                        while let Some(r) = rows.next().map_err(sqlite_err)? {
+                            raw_rows += 1;
+                            let sym_id = r.get::<_, String>(0).map_err(sqlite_err)?;
+                            let matched = field_stmt
+                                .query_row([sym_id.as_str()], |fr| {
+                                    let f = |i: usize| {
+                                        fr.get_ref(i)
+                                            .ok()
+                                            .and_then(|v| v.as_str().ok())
+                                            .unwrap_or_default()
+                                    };
+                                    Ok(hybrid::token_fields_match_terms(
+                                        &raw_terms,
+                                        op == " AND ",
+                                        [f(0), f(1), if symbol_query { "" } else { f(2) }],
+                                    ))
+                                })
+                                .optional()
+                                .map_err(sqlite_err)?
+                                .unwrap_or(false);
+                            if !matched {
+                                skipped += 1;
+                                continue;
+                            }
+                            tok_hits.push(sym_id);
+                            if tok_hits.len() >= clamped_limit {
+                                break;
+                            }
+                        }
+                        if pass == 1
+                            || raw_rows < clamped_limit
+                            || skipped == 0
+                            || tok_hits.len() >= clamped_limit
+                        {
+                            break;
+                        }
+                    }
+                    let tier = if op == " AND " { 40.0 } else { 10.0 };
+                    for (pos, sym_id) in tok_hits.into_iter().enumerate() {
+                        let score = scored.entry(sym_id).or_insert(0.0);
                         *score = score.max(tier + 9.0 / (1 + pos) as f64);
                     }
                 }
             }
+        }
+
+        if allow_compound_fallback
+            && !exact_page
+            && self.has_fts()
+            && scored.len() < clamped_limit
+            && let Some(subtokens) = hybrid::compound_ascii_subtokens(trimmed)
+        {
+            self.apply_compound_fallback(
+                &subtokens,
+                has_fts_tokens,
+                wt,
+                &scope,
+                lang_norm.as_deref(),
+                kind_norm.as_deref(),
+                &mut scored,
+            )?;
         }
 
         if has_fts_tokens
@@ -477,6 +590,106 @@ impl RustGraph {
         }
         hits.extend(tests.into_iter().take(clamped_limit - hits.len()));
         Ok(hits)
+    }
+
+    #[allow(clippy::too_many_arguments, reason = "compound fallback helper")]
+    fn apply_compound_fallback(
+        &self,
+        subtokens: &[String],
+        has_fts_tokens: bool,
+        wt: &str,
+        scope: &VisibleScope,
+        lang_norm: Option<&str>,
+        kind_norm: Option<&str>,
+        scored: &mut HashMap<String, f64>,
+    ) -> T3Result<()> {
+        let fts_sql = if self.fts_external() {
+            "SELECT rowid FROM cg_symbols_fts WHERE cg_symbols_fts MATCH ?1"
+        } else {
+            "SELECT s.rowid FROM cg_symbols_fts f \
+             CROSS JOIN cg_symbols s ON s.id = f.symbol_id \
+             WHERE cg_symbols_fts MATCH ?1"
+        };
+        let tok_sql = if self.fts_tokens_contentless() {
+            "SELECT rowid FROM cg_symbols_fts_tokens WHERE cg_symbols_fts_tokens MATCH ?1"
+        } else {
+            "SELECT s.rowid FROM cg_symbols_fts_tokens f \
+             CROSS JOIN cg_symbols s ON s.id = f.symbol_id \
+             WHERE cg_symbols_fts_tokens MATCH ?1"
+        };
+        let mut fts_stmt = self.conn.prepare_cached(fts_sql).map_err(sqlite_err)?;
+        let mut tok_stmt = if has_fts_tokens {
+            Some(self.conn.prepare_cached(tok_sql).map_err(sqlite_err)?)
+        } else {
+            None
+        };
+
+        let mut candidates: Option<HashSet<i64>> = None;
+        for t in subtokens {
+            let fts_pat = format!("\"{t}\"*");
+            let tok_pat = format!("\"{t}\"");
+            let mut next = HashSet::new();
+            let mut insert = |rowid: i64| {
+                if candidates.as_ref().is_none_or(|prev| prev.contains(&rowid)) {
+                    next.insert(rowid);
+                }
+            };
+            {
+                let mut rows = fts_stmt.query([fts_pat.as_str()]).map_err(sqlite_err)?;
+                while let Some(row) = rows.next().map_err(sqlite_err)? {
+                    insert(row.get::<_, i64>(0).map_err(sqlite_err)?);
+                }
+            }
+            if let Some(stmt) = tok_stmt.as_mut() {
+                let mut rows = stmt.query([tok_pat.as_str()]).map_err(sqlite_err)?;
+                while let Some(row) = rows.next().map_err(sqlite_err)? {
+                    insert(row.get::<_, i64>(0).map_err(sqlite_err)?);
+                }
+            }
+            if next.is_empty() {
+                return Ok(());
+            }
+            candidates = Some(next);
+        }
+
+        let Some(matched) = candidates else {
+            return Ok(());
+        };
+        let ids_vec: Vec<i64> = matched.into_iter().collect();
+        let ids_json = serde_json::to_string(&ids_vec)
+            .map_err(|err| t3_core::T3Error::Other(err.to_string()))?;
+        let hydrate_sql = format!(
+            "WITH ids(id) AS (SELECT value FROM json_each(?1)) \
+             SELECT s.id, s.name, s.qualified_name, s.rel_path, s.signature \
+             FROM ids CROSS JOIN cg_symbols s ON s.rowid = ids.id \
+             LEFT JOIN cg_files cf ON cf.worktree_id = s.worktree_id AND cf.rel_path = s.rel_path \
+             WHERE (?3 IS NULL OR cf.lang = ?3) AND (?4 IS NULL OR s.kind = ?4) AND {}",
+            scope.symbol_visible("s", 2)
+        );
+        let mut stmt = self.conn.prepare_cached(&hydrate_sql).map_err(sqlite_err)?;
+        let mut rows = stmt
+            .query(params![ids_json, wt, lang_norm, kind_norm])
+            .map_err(sqlite_err)?;
+        while let Some(r) = rows.next().map_err(sqlite_err)? {
+            let field = |i: usize| {
+                r.get_ref(i)
+                    .ok()
+                    .and_then(|v| v.as_str().ok())
+                    .unwrap_or_default()
+            };
+            if let Some(score) = hybrid::compound_score(
+                subtokens,
+                field(1),
+                field(2),
+                field(3),
+                field(4),
+                has_fts_tokens,
+            ) {
+                let current = scored.entry(field(0).to_owned()).or_default();
+                *current = current.max(score);
+            }
+        }
+        Ok(())
     }
 
     /// Finds incoming callers / dependants of `target` (symbol ID, qualified name, or short name).

@@ -471,6 +471,29 @@ pub fn format_read_evidence_markdown(r: &crate::ReadEvidenceReport, max_bytes: u
 }
 
 pub const DEFAULT_TOOL_MARKDOWN_BUDGET_BYTES: usize = 12_288;
+pub const PREVIEW_ONLY_HINT: &str = "_Preview-only (enclosing guards/branches omitted): verify with read-evidence or --context N before claiming a bug or absence._";
+
+/// Cross-language heuristic for control-flow guard, filter, or early-return lines.
+pub fn is_guard_line(line: &str) -> bool {
+    let trimmed = line.trim();
+    if trimmed.is_empty()
+        || trimmed.starts_with("//")
+        || trimmed.starts_with('#')
+        || trimmed.starts_with("/*")
+        || trimmed.starts_with('*')
+    {
+        return false;
+    }
+    if trimmed.contains('?') {
+        return true;
+    }
+    const TOKENS: &[&str] = &[
+        "if", "match", "switch", "return", "None", "Err", "continue", "break", "filter", "guard",
+    ];
+    trimmed
+        .split(|c: char| !c.is_alphanumeric() && c != '_')
+        .any(|tok| TOKENS.contains(&tok))
+}
 
 pub fn format_status_markdown(s: &RustGraphStatus) -> String {
     let languages = s

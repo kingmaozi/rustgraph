@@ -578,6 +578,8 @@ pub struct Session {
     workspace: Option<WorkspaceStamp>,
     pool: ResidentGraphPool,
     stamp_limit: usize,
+    cli_stdout_compat: bool,
+    last_stderr_note: Option<&'static str>,
 }
 fn encode(v: impl Serialize) -> Result<String> {
     Ok(serde_json::to_string(&v)?)
@@ -598,6 +600,10 @@ fn size(n: Option<u32>, default: usize) -> usize {
 }
 const MAX_WINDOW_BODY_BYTES: usize = 599;
 const MAX_TOTAL_WINDOW_CHARGE_BYTES: usize = 2400;
+const AUTO_SINGLE_WINDOW_BODY_BYTES: usize = 400;
+const AUTO_MULTI_WINDOW_BODY_BYTES: usize = 260;
+const AUTO_MAX_TOTAL_WINDOW_CHARGE_BYTES: usize = 1200;
+const CALLER_WINDOWS_TOTAL_BUDGET: usize = 1800;
 const SHARED_BODY_JSON_BUDGET: usize = 6144 - 22;
 const MIN_BODY_BUDGET_BYTES: usize = 64;
 const WINDOWED_MARKDOWN_BUDGET_BYTES: usize = graph::format::DEFAULT_TOOL_MARKDOWN_BUDGET_BYTES - 1;
@@ -644,9 +650,13 @@ fn window_plan(
                 .collect(),
         )),
         None if with_body => None,
-        None if (1..=4).contains(&hits.len()) => {
+        None if hits.len() == 1 => {
             let centers: Vec<Option<u32>> = hits.iter().map(|h| h.match_line).collect();
             centers.iter().any(Option::is_some).then_some((5, centers))
+        }
+        None if (2..=4).contains(&hits.len()) => {
+            let centers: Vec<Option<u32>> = hits.iter().map(|h| h.match_line).collect();
+            centers.iter().any(Option::is_some).then_some((2, centers))
         }
         None => None,
     }
@@ -689,19 +699,35 @@ fn allocate_search_windows(
     if divisor == 0 {
         return Ok((has_plan, allocated));
     }
-    let mut remaining = MAX_TOTAL_WINDOW_CHARGE_BYTES;
+    let auto_mode = ctx.is_none() && !with_body;
+    let total_budget = if auto_mode {
+        AUTO_MAX_TOTAL_WINDOW_CHARGE_BYTES
+    } else {
+        MAX_TOTAL_WINDOW_CHARGE_BYTES
+    };
+    let body_cap_for = |hits_len: usize| {
+        if !auto_mode {
+            MAX_WINDOW_BODY_BYTES
+        } else if hits_len == 1 {
+            AUTO_SINGLE_WINDOW_BODY_BYTES
+        } else {
+            AUTO_MULTI_WINDOW_BODY_BYTES
+        }
+    };
+    let mut remaining = total_budget;
     if divisor == 1 {
         for qi in 0..queries.len() {
             if !eligible[qi].is_empty()
                 && let Some((radius, centers)) = &plans[qi]
             {
+                let cap = body_cap_for(per_hits[qi].len());
                 allocated[qi] = context::match_windows(
                     view,
                     &per_hits[qi],
                     centers,
                     *radius,
                     &queries[qi],
-                    MAX_WINDOW_BODY_BYTES,
+                    cap,
                     remaining,
                 )?;
                 break;
@@ -709,17 +735,9 @@ fn allocate_search_windows(
         }
         return Ok((has_plan, allocated));
     }
-    let share = MAX_TOTAL_WINDOW_CHARGE_BYTES / divisor;
+    let share = total_budget / divisor;
     for round in 0..max_ordinals {
         if remaining <= 1 {
-            break;
-        }
-        let round_cap = if round == 0 {
-            MAX_WINDOW_BODY_BYTES.min(share.saturating_sub(1))
-        } else {
-            MAX_WINDOW_BODY_BYTES
-        };
-        if round_cap == 0 {
             break;
         }
         for qi in 0..queries.len() {
@@ -732,6 +750,15 @@ fn allocate_search_windows(
             let Some((radius, centers)) = &plans[qi] else {
                 continue;
             };
+            let per_cap = body_cap_for(per_hits[qi].len());
+            let round_cap = if round == 0 {
+                per_cap.min(share.saturating_sub(1))
+            } else {
+                per_cap
+            };
+            if round_cap == 0 {
+                continue;
+            }
             let round_budget = if round == 0 {
                 share.min(remaining)
             } else {
@@ -947,7 +974,47 @@ fn render_search_markdown_body(
     text
 }
 
-fn run_search(view: ContextView<'_>, mut a: Args, limit: usize, markdown: bool) -> Result<String> {
+fn render_callers(
+    view: ContextView<'_>,
+    hits: &[graph::EdgeHit],
+    markdown: bool,
+) -> Result<String> {
+    if !markdown {
+        return encode(hits);
+    }
+    let base = format::callers(hits);
+    let total_budget = graph::format::DEFAULT_TOOL_MARKDOWN_BUDGET_BYTES;
+    let room = total_budget.saturating_sub(base.len());
+    let win_budget = CALLER_WINDOWS_TOTAL_BUDGET.min(room);
+    let row_windows = context::caller_guard_windows(view, hits, win_budget)?;
+    if row_windows.is_empty() {
+        return Ok(base);
+    }
+    let mut out = String::with_capacity(base.len() + win_budget);
+    for (idx, line) in base.split('\n').enumerate() {
+        if idx > 0 {
+            out.push('\n');
+        }
+        out.push_str(line);
+        for ((src, dst, path), win) in &row_windows {
+            let prefix = format!("- d1 {src} -> {dst} @ {path}:");
+            if line.starts_with(&prefix) {
+                out.push('\n');
+                out.push_str(win);
+                break;
+            }
+        }
+    }
+    Ok(graph::format::truncate_markdown(out, total_budget))
+}
+
+fn run_search(
+    view: ContextView<'_>,
+    mut a: Args,
+    limit: usize,
+    markdown: bool,
+    cli_stdout_compat: bool,
+) -> Result<(String, Option<&'static str>)> {
     let queries = std::mem::take(&mut a.search_queries);
     let lang = a.lang.as_deref();
     let kind = a.kind.as_deref();
@@ -960,23 +1027,39 @@ fn run_search(view: ContextView<'_>, mut a: Args, limit: usize, markdown: bool) 
             if queries.len() == 1 {
                 let hits = per.pop().unwrap_or_default();
                 let snippets = context::match_bodies(view, &hits, &queries[0])?;
-                return encode(json!({"hits":hits,"inlineSnippets":snippets}));
+                return Ok((
+                    encode(json!({"hits":hits,"inlineSnippets":snippets}))?,
+                    None,
+                ));
             }
             let buckets = shared_body_buckets(view, &per, &queries)?;
             let hits: Vec<SearchMatch> = per.into_iter().flatten().collect();
             let snippets: Vec<_> = buckets.into_iter().flatten().collect();
-            return encode(json!({"hits":hits,"inlineSnippets":snippets}));
+            return Ok((
+                encode(json!({"hits":hits,"inlineSnippets":snippets}))?,
+                None,
+            ));
         }
         if queries.len() == 1 {
             let hits = per.pop().unwrap_or_default();
-            return encode(&hits);
+            return Ok((encode(&hits)?, None));
         }
         let merged: Vec<SearchMatch> = per.into_iter().flatten().collect();
-        return encode(&merged);
+        return Ok((encode(&merged)?, None));
     }
     let explicit_win = a.context_lines.is_some_and(|n| n > 0);
     let (has_plan, allocated) =
         allocate_search_windows(view, &per, &queries, a.context_lines, a.with_body)?;
+    let any_hits = per.iter().any(|hits| !hits.is_empty());
+    let any_window = allocated
+        .iter()
+        .flatten()
+        .any(|w| w.as_ref().is_some_and(|s| !s.is_empty()));
+    let needs_preview_hint = !a.with_body && any_hits && !any_window;
+    let hint_to_stderr =
+        needs_preview_hint && cli_stdout_compat && queries.len() == 1 && a.context_lines.is_none();
+    let inline_hint = needs_preview_hint && !hint_to_stderr;
+    let stderr_note = hint_to_stderr.then_some(graph::format::PREVIEW_ONLY_HINT);
     if queries.len() == 1 {
         let windowed = explicit_win || has_plan.first().copied().unwrap_or(false);
         let snippets = if a.with_body {
@@ -984,7 +1067,7 @@ fn run_search(view: ContextView<'_>, mut a: Args, limit: usize, markdown: bool) 
         } else {
             Vec::new()
         };
-        let body = render_search_markdown_body(
+        let mut body = render_search_markdown_body(
             &per[0],
             a.with_body,
             windowed,
@@ -992,7 +1075,18 @@ fn run_search(view: ContextView<'_>, mut a: Args, limit: usize, markdown: bool) 
             snippets,
             None,
         );
-        return Ok(body);
+        if inline_hint {
+            let cap = if windowed {
+                WINDOWED_MARKDOWN_BUDGET_BYTES
+            } else {
+                graph::format::DEFAULT_TOOL_MARKDOWN_BUDGET_BYTES
+            };
+            if body.len() + 1 + graph::format::PREVIEW_ONLY_HINT.len() <= cap {
+                body.push('\n');
+                body.push_str(graph::format::PREVIEW_ONLY_HINT);
+            }
+        }
+        return Ok((body, stderr_note));
     }
     let mut buckets = if a.with_body {
         shared_body_buckets(view, &per, &queries)?
@@ -1000,7 +1094,12 @@ fn run_search(view: ContextView<'_>, mut a: Args, limit: usize, markdown: bool) 
         vec![Vec::new(); queries.len()]
     };
     let n = queries.len();
-    let usable = WINDOWED_MARKDOWN_BUDGET_BYTES;
+    let hint_reserve = if inline_hint {
+        1 + graph::format::PREVIEW_ONLY_HINT.len()
+    } else {
+        0
+    };
+    let usable = WINDOWED_MARKDOWN_BUDGET_BYTES.saturating_sub(hint_reserve);
     let section_cap = usable.saturating_sub(n - 1) / n;
     let mut sections = Vec::with_capacity(n);
     for i in 0..n {
@@ -1018,8 +1117,12 @@ fn run_search(view: ContextView<'_>, mut a: Args, limit: usize, markdown: bool) 
         );
         sections.push(format!("{heading}\n{body}"));
     }
-    let joined = sections.join("\n");
-    Ok(graph::format::truncate_markdown(joined, usable))
+    let mut joined = graph::format::truncate_markdown(sections.join("\n"), usable);
+    if inline_hint {
+        joined.push('\n');
+        joined.push_str(graph::format::PREVIEW_ONLY_HINT);
+    }
+    Ok((joined, stderr_note))
 }
 
 impl Session {
@@ -1034,7 +1137,16 @@ impl Session {
             workspace: None,
             stamp_limit: storage::DEFAULT_STAT_LIMIT,
             pool: ResidentGraphPool::default(),
+            cli_stdout_compat: false,
+            last_stderr_note: None,
         }
+    }
+    pub(crate) fn with_cli_stdout_compat(mut self, enabled: bool) -> Self {
+        self.cli_stdout_compat = enabled;
+        self
+    }
+    pub(crate) fn take_stderr_note(&mut self) -> Option<&'static str> {
+        self.last_stderr_note.take()
     }
     #[cfg(test)]
     pub(crate) fn with_stamp_limit(mut self, limit: usize) -> Self {
@@ -1042,6 +1154,7 @@ impl Session {
         self
     }
     pub fn call(&mut self, name: &str, mut a: Args) -> Result<String> {
+        self.last_stderr_note = None;
         if name == "search" {
             a.search_queries =
                 resolve_search_queries(&a.query, &a.queries).map_err(|e| hint(name, e))?;
@@ -1156,15 +1269,18 @@ impl Session {
                     },
                 )
             }
-            "search" => run_search(view, a, limit, markdown),
-            "callers" => render(
-                markdown,
-                format::callers,
-                &match view {
+            "search" => {
+                let (out, note) = run_search(view, a, limit, markdown, self.cli_stdout_compat)?;
+                self.last_stderr_note = note;
+                Ok(out)
+            }
+            "callers" => {
+                let hits = match view {
                     ContextView::Resident(g) => g.callers(&a.symbol, depth as usize, limit),
                     ContextView::Store(g) => g.callers(&a.symbol, depth, limit)?,
-                },
-            ),
+                };
+                render_callers(view, &hits, markdown)
+            }
             "callees" => render(
                 markdown,
                 format::callees,

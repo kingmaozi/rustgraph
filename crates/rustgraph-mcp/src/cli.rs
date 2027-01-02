@@ -175,7 +175,11 @@ pub fn run() -> Result<()> {
                 params["include_diff"] = true.into();
             }
             let args = tools::validate(name, params)?;
-            println!("{}", Session::new(root, data, readonly).call(name, args)?);
+            let mut session = Session::new(root, data, readonly).with_cli_stdout_compat(true);
+            println!("{}", session.call(name, args)?);
+            if let Some(note) = session.take_stderr_note() {
+                eprintln!("{note}");
+            }
         }
     }
     Ok(())

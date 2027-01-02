@@ -372,6 +372,52 @@ pub fn contract_peers(view: ContextView<'_>, target: &str) -> T3Result<Vec<Contr
         Ok(out.into_iter().collect())
     })
 }
+fn hook_recall_with(
+    a: &dyn ContextAdapter,
+    prompt: Option<&str>,
+    max_modules: usize,
+    max_hubs: usize,
+    max_hits: usize,
+    mut fast_search: impl FnMut(&str, usize) -> T3Result<Vec<SymbolHit>>,
+) -> T3Result<HookRecallPayload> {
+    let mut hits = Vec::new();
+    let mut seen = HashSet::new();
+    for token in extract_prompt_code_tokens(prompt.unwrap_or_default())
+        .into_iter()
+        .take(4)
+    {
+        if hits.len() >= max_hits {
+            break;
+        }
+        // Exact identifiers and paths need no FTS ranking or family expansion.
+        let mut matches = a.resolve(&token)?;
+        if matches.is_empty() {
+            matches = fast_search(&token, max_hits)?;
+        }
+        for s in matches {
+            if seen.insert(s.id.clone()) {
+                hits.push(HookSymbolHit {
+                    id: s.id,
+                    kind: s.kind,
+                    qualified_name: s.qualified_name,
+                    rel_path: s.rel_path,
+                    line_start: s.line_start,
+                    caller_count: s.caller_count,
+                    signature: s.signature,
+                });
+            }
+            if hits.len() >= max_hits {
+                break;
+            }
+        }
+    }
+    Ok(HookRecallPayload {
+        skeleton: a.skeleton(max_modules, max_hubs)?,
+        hits,
+        stale: a.snapshot_stale()?,
+    })
+}
+
 /// Recall from the indexed snapshot only, with at most four distinct prompt tokens.
 pub fn hook_recall_readonly(
     view: ContextView<'_>,
@@ -380,44 +426,53 @@ pub fn hook_recall_readonly(
     max_hubs: usize,
     max_hits: usize,
 ) -> T3Result<HookRecallPayload> {
-    with_adapter(view, |a| {
-        let mut hits = Vec::new();
-        let mut seen = HashSet::new();
-        for token in extract_prompt_code_tokens(prompt.unwrap_or_default())
-            .into_iter()
-            .take(4)
-        {
-            if hits.len() >= max_hits {
-                break;
-            }
-            // Exact identifiers and paths need no FTS ranking or family expansion.
-            let mut matches = a.resolve(&token)?;
-            if matches.is_empty() {
-                matches = a.search(&token, None, None, max_hits)?;
-            }
-            for s in matches {
-                if seen.insert(s.id.clone()) {
-                    hits.push(HookSymbolHit {
-                        id: s.id,
-                        kind: s.kind,
-                        qualified_name: s.qualified_name,
-                        rel_path: s.rel_path,
-                        line_start: s.line_start,
-                        caller_count: s.caller_count,
-                        signature: s.signature,
-                    });
+    match view {
+        ContextView::Resident(snap) => {
+            hook_recall_with(snap, prompt, max_modules, max_hubs, max_hits, |tok, lim| {
+                let mut hits = snap.search_with_mode(tok, None, None, lim, false);
+                if !snap.has_fts {
+                    for (index, hit) in hits.iter_mut().enumerate() {
+                        hit.score = Some(legacy_score(index));
+                    }
                 }
-                if hits.len() >= max_hits {
-                    break;
-                }
-            }
+                Ok(hits)
+            })
         }
-        Ok(HookRecallPayload {
-            skeleton: a.skeleton(max_modules, max_hubs)?,
-            hits,
-            stale: a.snapshot_stale()?,
-        })
-    })
+        ContextView::Store(store) => {
+            let _snap = store.read_snapshot()?;
+            let session = StoreContextSession::new(store);
+            hook_recall_with(
+                &session,
+                prompt,
+                max_modules,
+                max_hubs,
+                max_hits,
+                |tok, lim| {
+                    if !session.has_core_tables()? {
+                        return Ok(Vec::new());
+                    }
+                    if !session.graph.has_fts() {
+                        return legacy_search(
+                            session.graph,
+                            session.rebindings()?,
+                            tok,
+                            None,
+                            None,
+                            lim,
+                        );
+                    }
+                    session.graph.search_with_rebindings_mode(
+                        tok,
+                        None,
+                        None,
+                        lim,
+                        session.rebindings()?,
+                        false,
+                    )
+                },
+            )
+        }
+    }
 }
 
 /// Return advisory co-change peers without adding edges to static traversals.

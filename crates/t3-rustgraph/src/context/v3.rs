@@ -732,9 +732,11 @@ fn pack_with_limit(
         let preserve_evidence_refs = req.query.as_deref().is_some_and(|q| !q.trim().is_empty())
             || req.symbols.iter().any(|s| !s.trim().is_empty());
         let budget = req.budget_bytes.clamp(600, 32000);
-        fit(
+        let inline_reserve_pct = if budget <= 6000 { 25 } else { 35 };
+        fit_with_budget(
             &mut p,
-            inline::metadata_budget(budget, req.inline_snippets, 35),
+            inline::metadata_budget(budget, req.inline_snippets, inline_reserve_pct),
+            budget,
             preserve_evidence_refs,
         )?;
         if req.inline_snippets {
@@ -1055,7 +1057,16 @@ fn size(p: &mut ContextPackV3) -> T3Result<usize> {
     p.estimated_bytes = fixed_size(json_len(p)? - digits(p.estimated_bytes));
     Ok(p.estimated_bytes)
 }
+#[cfg(test)]
 fn fit(p: &mut ContextPackV3, budget: usize, preserve_evidence_refs: bool) -> T3Result<()> {
+    fit_with_budget(p, budget, budget, preserve_evidence_refs)
+}
+fn fit_with_budget(
+    p: &mut ContextPackV3,
+    budget: usize,
+    raw_budget: usize,
+    preserve_evidence_refs: bool,
+) -> T3Result<()> {
     p.unresolved_obligations
         .sort_by_key(|o| match o.priority.as_str() {
             "P0" | "critical" => 0,
@@ -1154,6 +1165,14 @@ fn fit(p: &mut ContextPackV3, budget: usize, preserve_evidence_refs: bool) -> T3
         trim!(p.test_plan.modules, 0);
     }
     if preserve_evidence_refs {
+        // Keep the direct-call core and gently tighten anchors before
+        // collapsing tiered items or shrinking anchors to four.
+        let direct_core = k1.max(2).min(p.tiered_items.len());
+        trim!(p.tiered_items, direct_core);
+        trim!(p.anchors, 6);
+        if raw_budget <= 6000 {
+            trim!(p.evidence_refs, 2);
+        }
         trim!(p.tiered_items, k1);
         trim!(p.tiered_items, 0);
         trim!(p.anchors, 4);

@@ -1,8 +1,8 @@
 {
   "schemaVersion": 1,
   "project": "rustgraph",
-  "phase": "v0.10.0-stage0",
-  "baselineVersion": "v0.9.0",
+  "phase": "v0.11.0-beat-r28",
+  "baselineVersion": "v0.10.0",
   "fixtures": [
     "small_rust",
     "large_linked_wt",
@@ -274,35 +274,127 @@
       "unit": "MiB",
       "scope": "all_fixtures",
       "note": "Resident set size at or below 64.0 MiB."
+    },
+    {
+      "id": "blind_review_precision",
+      "tier": "intelligence_core",
+      "direction": "higher",
+      "debtEligible": false,
+      "baseline": 0.50,
+      "target": 0.889,
+      "unit": "ratio",
+      "scope": "large_polyglot",
+      "note": "Blind-review precision at or above 0.889 on the review evaluation set."
+    },
+    {
+      "id": "blind_review_fp_max",
+      "tier": "intelligence_core",
+      "direction": "lower",
+      "debtEligible": false,
+      "baseline": 7,
+      "target": 1,
+      "unit": "count",
+      "scope": "large_polyglot",
+      "note": "Blind-review false positive count at or below 1 on the review evaluation set."
+    },
+    {
+      "id": "multi_task_strict_pass_rate",
+      "tier": "intelligence_core",
+      "direction": "higher",
+      "debtEligible": false,
+      "baseline": 0.792,
+      "target": 0.792,
+      "unit": "ratio",
+      "scope": "all_fixtures",
+      "note": "Strict pass rate at or above 0.792 across the multi-task evaluation set."
+    },
+    {
+      "id": "multi_task_full_precision",
+      "tier": "intelligence_core",
+      "direction": "higher",
+      "debtEligible": false,
+      "baseline": 0.880,
+      "target": 0.949,
+      "unit": "ratio",
+      "scope": "all_fixtures",
+      "note": "Full coding and review precision at or above 0.949 across the multi-task evaluation set."
+    },
+    {
+      "id": "multi_task_total_token_saving_pct",
+      "tier": "efficiency",
+      "direction": "higher",
+      "debtEligible": true,
+      "maxDebtPct": 3,
+      "baseline": 33.1,
+      "target": 49.5,
+      "unit": "percent",
+      "scope": "all_fixtures",
+      "note": "Total token saving at or above 49.5% relative to the no-graph baseline."
+    },
+    {
+      "id": "multi_task_complete_uncached_saving_pct",
+      "tier": "efficiency",
+      "direction": "higher",
+      "debtEligible": true,
+      "maxDebtPct": 3,
+      "baseline": 13.0,
+      "target": 28.5,
+      "unit": "percent",
+      "scope": "all_fixtures",
+      "note": "Complete uncached input saving at or above 28.5% relative to the no-graph baseline."
+    },
+    {
+      "id": "multi_task_wall_saving_pct",
+      "tier": "efficiency",
+      "direction": "higher",
+      "debtEligible": true,
+      "maxDebtPct": 3,
+      "baseline": 11.3,
+      "target": 19.3,
+      "unit": "percent",
+      "scope": "all_fixtures",
+      "note": "End-to-end cumulative wall-clock saving at or above 19.3% relative to the no-graph baseline."
+    },
+    {
+      "id": "multi_task_hunt_p95_s",
+      "tier": "efficiency",
+      "direction": "lower",
+      "debtEligible": true,
+      "maxDebtPct": 3,
+      "baseline": 182.6,
+      "target": 148.0,
+      "unit": "s",
+      "scope": "all_fixtures",
+      "note": "P95 tail latency for multi-task investigation at or below 148.0 s."
     }
   ],
   "milestones": [
     {
-      "id": "v010-stage0-charter-files",
+      "id": "v011-charter-and-cleanliness",
       "phase": 0,
-      "title": "Stage 0 charter files are present, valid, and free of public-cleanliness hits",
-      "verify": "Charter check reports ok and complete with valid dimensions; the cleanliness scan reports 0 hits over all text files under .t3/ and .agents/.",
+      "title": "v0.11.0 four-dimensional release charter files are valid and free of public-cleanliness hits",
+      "verify": "Charter check reports ok and complete with 30 valid dimensions; the cleanliness scan reports 0 hits over all text files under .t3/ and .agents/.",
       "passes": false
     },
     {
-      "id": "v010-stage0-arch-rules-executable",
-      "phase": 0,
-      "title": "Architecture rules deserialize into the real rule set and report zero violations on this tree",
-      "verify": "Deserialize .t3/arch-rules.toml into the graph engine rule set, run the architecture check on a fresh index, and confirm passed with an empty violation list; a reversed forbidden edge must be detected.",
-      "passes": false
-    },
-    {
-      "id": "v010-baseline-reproduction",
+      "id": "v011-pass-rate-and-precision-gate",
       "phase": 1,
-      "title": "Reproduce the v0.9.0 baseline over the three public fixtures before optimisation",
-      "verify": "For each fixture report n, P50, P95 nearest-rank, min and max together with the exact command; no filtered samples.",
+      "title": "Meet strict pass rate and blind-review precision gates with false positives at or below target",
+      "verify": "Evaluate the public multi-task and blind-review benchmark suites and confirm multi_task_strict_pass_rate, multi_task_full_precision, blind_review_precision, and blind_review_fp_max meet .t3/goals.json targets with no regression on hard redlines.",
       "passes": false
     },
     {
-      "id": "v010-efficiency-targets",
+      "id": "v011-token-efficiency-gate",
       "phase": 2,
-      "title": "Meet efficiency targets without deducting OS launch constants, filtering samples, or relaxing gates",
-      "verify": "Compare fresh raw samples against .t3/goals.json targets dimension by dimension; any regression on a hard redline or intelligence dimension fails the round.",
+      "title": "Meet total token and complete uncached input savings relative to the no-graph baseline",
+      "verify": "Compare unfiltered raw token counts across all tasks against the no-graph baseline and confirm multi_task_total_token_saving_pct and multi_task_complete_uncached_saving_pct meet .t3/goals.json targets.",
+      "passes": false
+    },
+    {
+      "id": "v011-latency-and-tail-gate",
+      "phase": 3,
+      "title": "Meet end-to-end cumulative wall-clock savings and P95 tail latency targets",
+      "verify": "Report n, P50, P95 nearest-rank, min, and max with the exact command and confirm multi_task_wall_saving_pct and multi_task_hunt_p95_s meet .t3/goals.json targets without subtracting OS launch constants or filtering slow samples.",
       "passes": false
     }
   ]
