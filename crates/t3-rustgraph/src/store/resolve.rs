@@ -76,6 +76,201 @@ fn prefer_definitions(candidates: &mut Vec<&Symbol>) {
     }
 }
 #[derive(Default)]
+struct LazyMisses {
+    names: HashSet<String>,
+    cpp_ids: HashSet<String>,
+    import_files: HashSet<String>,
+    parents: HashMap<String, Option<String>>,
+    sql_defs: bool,
+    rpc_providers: bool,
+}
+struct LazyState {
+    wt: String,
+    scope: VisibleScope,
+    manifest: ManifestIndex,
+    loaded_names: HashSet<String>,
+    loaded_symbol_ids: HashSet<String>,
+    loaded_cpp_ids: HashSet<String>,
+    loaded_import_files: HashSet<String>,
+    resolved_parent_ids: HashSet<String>,
+    default_loaded: bool,
+    sql_defs_loaded: bool,
+    rpc_providers_loaded: bool,
+    // Mutex keeps Index Sync for rayon parallel resolution in resolve/cold.rs
+    // (where lazy is always None and the lock is never touched).
+    misses: std::sync::Mutex<LazyMisses>,
+}
+impl LazyState {
+    fn new(wt: &str, has_shares: bool, manifest: ManifestIndex, dirty: &HashSet<String>) -> Self {
+        Self {
+            wt: wt.to_owned(),
+            scope: VisibleScope::with_shares(wt, has_shares),
+            manifest,
+            loaded_names: HashSet::new(),
+            loaded_symbol_ids: HashSet::new(),
+            loaded_cpp_ids: HashSet::new(),
+            loaded_import_files: dirty.clone(),
+            resolved_parent_ids: HashSet::new(),
+            default_loaded: false,
+            sql_defs_loaded: false,
+            rpc_providers_loaded: false,
+            misses: std::sync::Mutex::new(LazyMisses::default()),
+        }
+    }
+    fn with_misses(&self, f: impl FnOnce(&mut LazyMisses)) {
+        if let Ok(mut guard) = self.misses.lock() {
+            f(&mut guard);
+        }
+    }
+    fn record_missed_name(&self, name: &str) {
+        self.with_misses(|m| {
+            m.names.insert(name.to_owned());
+        });
+    }
+    fn record_missed_cpp_id(&self, id: &str) {
+        self.with_misses(|m| {
+            m.cpp_ids.insert(id.to_owned());
+        });
+    }
+    fn record_missed_import(&self, path: &str) {
+        self.with_misses(|m| {
+            m.import_files.insert(path.to_owned());
+        });
+    }
+    fn record_missed_parent(&self, id: &str, objc_name: Option<&str>) {
+        self.with_misses(|m| {
+            m.parents
+                .entry(id.to_owned())
+                .or_insert_with(|| objc_name.map(str::to_owned));
+        });
+    }
+    fn record_missed_contracts(&self, need_sql: bool, need_rpc: bool) {
+        self.with_misses(|m| {
+            m.sql_defs |= need_sql;
+            m.rpc_providers |= need_rpc;
+        });
+    }
+    fn take_misses(&self) -> LazyMisses {
+        self.misses
+            .lock()
+            .map(|mut g| std::mem::take(&mut *g))
+            .unwrap_or_default()
+    }
+}
+struct RawImportRow {
+    id: i64,
+    src: String,
+    name: String,
+    local: String,
+    scope: String,
+    owned: bool,
+    old_file: Option<String>,
+    old_symbol: Option<String>,
+}
+struct RawParentRow {
+    src_symbol_id: String,
+    src_rel_path: String,
+    edge_kind: String,
+    dst_name: String,
+    dst_qualifier: String,
+}
+struct DirtyEdgeRow {
+    id: i64,
+    src_rel_path: String,
+    edge_kind: String,
+    dst_name: String,
+    dst_qualifier: String,
+    dst_scope_rel: String,
+    dst_symbol_id: Option<String>,
+    src_symbol_id: String,
+    dst_rel_path: Option<String>,
+}
+struct ResolvedTarget {
+    id: String,
+    file: String,
+    kind: String,
+}
+struct OwnedImportRef {
+    src: String,
+    idx: usize,
+    id: i64,
+    old_symbol: Option<String>,
+    old_file: Option<String>,
+}
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum LoadMode {
+    Auto,
+    #[cfg(test)]
+    ForceEager,
+    #[cfg(test)]
+    ForceLazy,
+}
+
+const SYMBOL_SELECT: &str = "SELECT cg_symbols.id,cg_symbols.rel_path,cg_symbols.name,cg_symbols.qualified_name,cg_symbols.kind,cg_symbols.is_exported,cg_symbols.signature LIKE 'export default %',replace(cg_symbols.signature,' ','') LIKE '%):this',cg_symbols.visibility='declaration',CASE WHEN cg_symbols.kind='class' THEN cg_symbols.signature LIKE '@implementation %' ELSE 0 END,t.target,t.factory,cg_symbols.signature GLOB '#[[]macro_export] macro_rules! *' FROM cg_symbols LEFT JOIN cg_type_facts t ON t.symbol_id=cg_symbols.id";
+const SYMBOL_SELECT_COLS: &str = "cg_symbols.id,cg_symbols.rel_path,cg_symbols.name,cg_symbols.qualified_name,cg_symbols.kind,cg_symbols.is_exported,cg_symbols.signature LIKE 'export default %',replace(cg_symbols.signature,' ','') LIKE '%):this',cg_symbols.visibility='declaration',CASE WHEN cg_symbols.kind='class' THEN cg_symbols.signature LIKE '@implementation %' ELSE 0 END,t.target,t.factory,cg_symbols.signature GLOB '#[[]macro_export] macro_rules! *'";
+
+fn symbol_from_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<Symbol> {
+    Ok(Symbol {
+        id: r.get(0)?,
+        file: r.get(1)?,
+        name: r.get(2)?,
+        qualified: r.get(3)?,
+        kind: r.get(4)?,
+        exported: r.get(5)?,
+        default: r.get(6)?,
+        returns_self: r.get(7)?,
+        declaration: r.get(8)?,
+        objc_impl: r.get(9)?,
+        macro_export: r.get(12)?,
+        result: r.get::<_, Option<String>>(10)?.zip(r.get(11)?),
+    })
+}
+
+fn push_seed_parts(seeds: &mut HashSet<String>, raw: &str) {
+    if raw.is_empty() || raw == "*" {
+        return;
+    }
+    let s = raw.strip_prefix("export:").unwrap_or(raw);
+    let s = s.strip_suffix('!').unwrap_or(s);
+    seeds.insert(s.to_owned());
+    let tail = member_name(s);
+    if !tail.is_empty() && tail != "*" {
+        seeds.insert(tail.to_owned());
+    }
+    if s.contains("::") {
+        for part in s.split("::") {
+            if !part.is_empty() && part != "*" {
+                seeds.insert(part.to_owned());
+            }
+        }
+    }
+    if s.contains('.') {
+        for part in s.split('.') {
+            if !part.is_empty() && part != "*" {
+                seeds.insert(part.to_owned());
+            }
+        }
+    }
+}
+
+fn push_scope_seeds(seeds: &mut HashSet<String>, scope: &str) {
+    let rest = if let Some(v) = scope.strip_prefix("@factory:") {
+        v
+    } else if let Some(v) = scope.strip_prefix("@variant:") {
+        v
+    } else if let Some(v) = scope.strip_prefix("@field:") {
+        v
+    } else {
+        return;
+    };
+    for tok in rest.split(|c: char| !c.is_alphanumeric() && c != '_' && c != '$') {
+        if !tok.is_empty() {
+            seeds.insert(tok.to_owned());
+        }
+    }
+}
+
+#[derive(Default)]
 struct Index {
     providers: HashMap<String, Vec<Symbol>>,
     sql_defs: HashMap<String, Vec<Symbol>>,
@@ -89,6 +284,7 @@ struct Index {
     rust_children: HashMap<String, Option<String>>,
     rust_parents: HashMap<String, Option<String>>,
     cpp_scopes: HashMap<String, String>,
+    lazy: Option<LazyState>,
 }
 #[derive(Default)]
 struct Binding {
@@ -230,6 +426,27 @@ impl Index {
         manifest: &ManifestIndex,
         local: Option<&HashSet<String>>,
     ) -> T3Result<Self> {
+        Ok(Self::load_with_mode(tx, wt, manifest, local, LoadMode::Auto)?.0)
+    }
+
+    fn load_with_mode(
+        tx: &Connection,
+        wt: &str,
+        manifest: &ManifestIndex,
+        local: Option<&HashSet<String>>,
+        mode: LoadMode,
+    ) -> T3Result<(Self, Option<Vec<DirtyEdgeRow>>)> {
+        let use_lazy = match mode {
+            LoadMode::Auto => local.is_some_and(|d| !d.is_empty() && d.len() <= 16),
+            #[cfg(test)]
+            LoadMode::ForceEager => false,
+            #[cfg(test)]
+            LoadMode::ForceLazy => local.is_some(),
+        };
+        if use_lazy && let Some(dirty) = local {
+            let (index, dirty_edges) = Self::load_lazy(tx, wt, manifest, dirty)?;
+            return Ok((index, Some(dirty_edges)));
+        }
         let mut index = Self {
             rust_crates: manifest.rust_crates().clone(),
             ..Self::default()
@@ -246,26 +463,14 @@ impl Index {
             .map_err(sqlite_err)?
             .collect::<rusqlite::Result<_>>()
             .map_err(sqlite_err)?;
-        let mut stmt=tx.prepare(&format!(
-            "SELECT id,cg_symbols.rel_path,name,qualified_name,kind,is_exported,signature LIKE 'export default %',replace(signature,' ','') LIKE '%):this',visibility='declaration',CASE WHEN kind='class' THEN signature LIKE '@implementation %' ELSE 0 END,t.target,t.factory,signature GLOB '#[[]macro_export] macro_rules! *'
- FROM cg_symbols LEFT JOIN cg_type_facts t ON t.symbol_id=cg_symbols.id WHERE {}",scope.symbol_visible("cg_symbols",1))).map_err(sqlite_err)?;
+        let mut stmt = tx
+            .prepare(&format!(
+                "{SYMBOL_SELECT} WHERE {}",
+                scope.symbol_visible("cg_symbols", 1)
+            ))
+            .map_err(sqlite_err)?;
         let rows = stmt
-            .query_map([wt], |r| {
-                Ok(Symbol {
-                    id: r.get(0)?,
-                    file: r.get(1)?,
-                    name: r.get(2)?,
-                    qualified: r.get(3)?,
-                    kind: r.get(4)?,
-                    exported: r.get(5)?,
-                    default: r.get(6)?,
-                    returns_self: r.get(7)?,
-                    declaration: r.get(8)?,
-                    objc_impl: r.get(9)?,
-                    macro_export: r.get(12)?,
-                    result: r.get::<_, Option<String>>(10)?.zip(r.get(11)?),
-                })
-            })
+            .query_map([wt], symbol_from_row)
             .map_err(sqlite_err)?;
         for row in rows {
             let s = row.map_err(sqlite_err)?;
@@ -355,7 +560,141 @@ impl Index {
             );
         }
         index.copy_objc_parents();
-        Ok(index)
+        Ok((index, None))
+    }
+
+    fn load_lazy(
+        tx: &Connection,
+        wt: &str,
+        manifest: &ManifestIndex,
+        dirty: &HashSet<String>,
+    ) -> T3Result<(Self, Vec<DirtyEdgeRow>)> {
+        let has_shares = !wt.is_empty()
+            && has_table(tx, "cg_wt_shares")?
+            && tx
+                .query_row(
+                    "SELECT EXISTS(SELECT 1 FROM cg_wt_shares WHERE worktree_id=?1)",
+                    [wt],
+                    |r| r.get::<_, bool>(0),
+                )
+                .map_err(sqlite_err)?;
+        let scope = VisibleScope::with_shares(wt, has_shares);
+        let mut index = Self {
+            rust_crates: manifest.rust_crates().clone(),
+            lazy: Some(LazyState::new(wt, has_shares, manifest.clone(), dirty)),
+            ..Self::default()
+        };
+        let mut stmt = tx
+            .prepare(&format!(
+                "SELECT rel_path FROM cg_files WHERE {}",
+                scope.file_visible("cg_files", 1, true)
+            ))
+            .map_err(sqlite_err)?;
+        index.files = stmt
+            .query_map([wt], |r| r.get(0))
+            .map_err(sqlite_err)?
+            .collect::<rusqlite::Result<_>>()
+            .map_err(sqlite_err)?;
+        index.prepare_package_maps();
+
+        let dirty_json = json!(dirty).to_string();
+        let has_dirty_rs = dirty.iter().any(|p| p.ends_with(".rs"));
+        if has_dirty_rs {
+            let visible = if scope.is_overlay() {
+                scope.edge_visible("cg_edges", 1)
+            } else {
+                "+cg_edges.worktree_id=?1".to_owned()
+            };
+            let mut paths = tx
+                .prepare(&format!(
+                    "SELECT src_rel_path,dst_scope_rel,dst_qualifier FROM cg_edges
+                 WHERE edge_kind='imports' AND edge_kind <> 'calls'
+                 AND dst_scope_rel GLOB 'mod:*' AND {visible}"
+                ))
+                .map_err(sqlite_err)?;
+            let mut rows = paths.query([wt]).map_err(sqlite_err)?;
+            while let Some(row) = rows.next().map_err(sqlite_err)? {
+                let parent = text_field(row, 0)?;
+                index.add_module(parent, text_field(row, 1)?, text_field(row, 2)?);
+            }
+        }
+
+        // Materialize dirty non-import edges once; reuse them in resolve_edges.
+        let mut seed_names = HashSet::new();
+        let mut seed_cpp_ids = HashSet::new();
+        let mut need_sql = false;
+        let mut need_rpc = false;
+        let mut dirty_edges = Vec::new();
+        {
+            let mut stmt = tx
+                .prepare_cached(
+                    "SELECT cg_edges.id,cg_edges.src_rel_path,cg_edges.edge_kind,cg_edges.dst_name,cg_edges.dst_qualifier,cg_edges.dst_scope_rel,cg_edges.dst_symbol_id,cg_edges.src_symbol_id,cg_edges.dst_rel_path \
+                     FROM json_each(?2) j \
+                     CROSS JOIN cg_edges ON cg_edges.worktree_id=?1 AND cg_edges.src_rel_path=j.value \
+                     WHERE cg_edges.edge_kind<>'imports'",
+                )
+                .map_err(sqlite_err)?;
+            let mut rows = stmt
+                .query(params![wt, &dirty_json])
+                .map_err(sqlite_err)?;
+            while let Some(r) = rows.next().map_err(sqlite_err)? {
+                let src_rel_path = text_field(r, 1)?.to_owned();
+                let edge_kind = text_field(r, 2)?.to_owned();
+                let dst_name = text_field(r, 3)?.to_owned();
+                let dst_qualifier = text_field(r, 4)?.to_owned();
+                let dst_scope_rel = text_field(r, 5)?.to_owned();
+                let dst_symbol_id: Option<String> = r.get(6).map_err(sqlite_err)?;
+                let src_symbol_id = text_field(r, 7)?.to_owned();
+                let dst_rel_path: Option<String> = r.get(8).map_err(sqlite_err)?;
+                push_seed_parts(&mut seed_names, &dst_name);
+                push_seed_parts(&mut seed_names, &dst_qualifier);
+                push_scope_seeds(&mut seed_names, &dst_scope_rel);
+                if edge_kind == "sql_table" {
+                    need_sql = true;
+                } else if edge_kind == "rpc_dispatch" {
+                    need_rpc = true;
+                }
+                if lang_family(&src_rel_path) == LangFamily::CCpp {
+                    seed_cpp_ids.insert(src_symbol_id.clone());
+                }
+                dirty_edges.push(DirtyEdgeRow {
+                    id: r.get(0).map_err(sqlite_err)?,
+                    src_rel_path,
+                    edge_kind,
+                    dst_name,
+                    dst_qualifier,
+                    dst_scope_rel,
+                    dst_symbol_id,
+                    src_symbol_id,
+                    dst_rel_path,
+                });
+            }
+        }
+
+        // Load only dirty files' own import edges; other files load lazily on demand.
+        let dirty_imports = index.fetch_import_rows(tx, &dirty_json)?;
+        for row in &dirty_imports {
+            push_seed_parts(&mut seed_names, &row.name);
+            push_seed_parts(&mut seed_names, &row.local);
+            let fam = lang_family(&row.src);
+            if fam == LangFamily::JsTs && (row.name == "default" || (row.name == "*" && !row.local.is_empty())) {
+                seed_names.insert("default".to_owned());
+            } else if fam == LangFamily::Jvm {
+                push_seed_parts(&mut seed_names, &row.scope);
+            }
+        }
+
+        if !seed_names.is_empty() {
+            index.load_symbols_by_names(tx, &seed_names)?;
+        }
+        if !seed_cpp_ids.is_empty() {
+            index.load_cpp_scopes_by_ids(tx, &seed_cpp_ids)?;
+        }
+        if need_sql || need_rpc {
+            index.load_contracts_lazy(tx, need_sql, need_rpc)?;
+        }
+        index.add_import_rows_lazy(tx, dirty_imports)?;
+        Ok((index, dirty_edges))
     }
 
     fn add_symbol(&mut self, s: Symbol) {
@@ -372,7 +711,524 @@ impl Index {
         }
         self.symbols.entry(s.name.clone()).or_default().push(s);
     }
-    fn prepare_files(&mut self, tx: &Connection, wt: &str, scope: &VisibleScope) -> T3Result<()> {
+    fn add_symbol_lazy(&mut self, s: Symbol) {
+        if let Some(lazy) = &mut self.lazy {
+            lazy.loaded_cpp_ids.insert(s.id.clone());
+            if !lazy.loaded_symbol_ids.insert(s.id.clone()) {
+                return;
+            }
+        }
+        self.add_symbol(s);
+    }
+    fn load_symbols_by_names(&mut self, tx: &Connection, names: &HashSet<String>) -> T3Result<()> {
+        let mut to_load = Vec::new();
+        let mut load_default = false;
+        let (wt, sym_vis) = {
+            let Some(lazy) = self.lazy.as_mut() else {
+                return Ok(());
+            };
+            for name in names {
+                if lazy.loaded_names.insert(name.clone()) {
+                    if name == "default" && !lazy.default_loaded {
+                        load_default = true;
+                        lazy.default_loaded = true;
+                    }
+                    to_load.push(name.as_str());
+                }
+            }
+            (lazy.wt.clone(), lazy.scope.symbol_visible("cg_symbols", 1))
+        };
+        if to_load.is_empty() && !load_default {
+            return Ok(());
+        }
+        let mut rows_out = Vec::new();
+        if !to_load.is_empty() {
+            let sql = format!(
+                "SELECT {SYMBOL_SELECT_COLS} FROM json_each(?2) j \
+                 CROSS JOIN cg_symbols ON cg_symbols.name=j.value \
+                 LEFT JOIN cg_type_facts t ON t.symbol_id=cg_symbols.id \
+                 WHERE {sym_vis}"
+            );
+            let mut stmt = tx.prepare_cached(&sql).map_err(sqlite_err)?;
+            let json_names = json!(to_load).to_string();
+            let rows = stmt
+                .query_map(params![wt, json_names], symbol_from_row)
+                .map_err(sqlite_err)?;
+            for r in rows {
+                rows_out.push(r.map_err(sqlite_err)?);
+            }
+        }
+        if load_default {
+            let sql = format!(
+                "{SYMBOL_SELECT} WHERE cg_symbols.signature LIKE 'export default %' AND {sym_vis}"
+            );
+            let mut stmt = tx.prepare_cached(&sql).map_err(sqlite_err)?;
+            let rows = stmt
+                .query_map([&wt], symbol_from_row)
+                .map_err(sqlite_err)?;
+            for r in rows {
+                rows_out.push(r.map_err(sqlite_err)?);
+            }
+        }
+        for s in rows_out {
+            self.add_symbol_lazy(s);
+        }
+        Ok(())
+    }
+    fn load_cpp_scopes_by_ids(&mut self, tx: &Connection, ids: &HashSet<String>) -> T3Result<()> {
+        let mut to_load = Vec::new();
+        let (wt, sym_vis) = {
+            let Some(lazy) = self.lazy.as_mut() else {
+                return Ok(());
+            };
+            for id in ids {
+                if lazy.loaded_cpp_ids.insert(id.clone()) {
+                    to_load.push(id.as_str());
+                }
+            }
+            (lazy.wt.clone(), lazy.scope.symbol_visible("cg_symbols", 1))
+        };
+        if to_load.is_empty() {
+            return Ok(());
+        }
+        let sql = format!(
+            "SELECT cg_symbols.id,cg_symbols.rel_path,cg_symbols.qualified_name \
+             FROM json_each(?2) j \
+             CROSS JOIN cg_symbols ON cg_symbols.id=j.value \
+             WHERE {sym_vis}"
+        );
+        let mut stmt = tx.prepare_cached(&sql).map_err(sqlite_err)?;
+        let json_ids = json!(to_load).to_string();
+        let mut rows = stmt
+            .query(params![wt, json_ids])
+            .map_err(sqlite_err)?;
+        while let Some(r) = rows.next().map_err(sqlite_err)? {
+            let file = text_field(r, 1)?;
+            if lang_family(file) == LangFamily::CCpp {
+                let qual = text_field(r, 2)?;
+                if let Some((scope, _)) = qual.rsplit_once("::") {
+                    self.cpp_scopes
+                        .insert(text_field(r, 0)?.to_owned(), scope.to_owned());
+                }
+            }
+        }
+        Ok(())
+    }
+    fn load_contracts_lazy(
+        &mut self,
+        tx: &Connection,
+        need_sql: bool,
+        need_rpc: bool,
+    ) -> T3Result<()> {
+        let (wt, sym_vis, do_sql, do_rpc) = {
+            let Some(lazy) = self.lazy.as_mut() else {
+                return Ok(());
+            };
+            let do_sql = need_sql && !lazy.sql_defs_loaded;
+            let do_rpc = need_rpc && !lazy.rpc_providers_loaded;
+            if do_sql {
+                lazy.sql_defs_loaded = true;
+            }
+            if do_rpc {
+                lazy.rpc_providers_loaded = true;
+            }
+            (
+                lazy.wt.clone(),
+                lazy.scope.symbol_visible("cg_symbols", 1),
+                do_sql,
+                do_rpc,
+            )
+        };
+        if !do_sql && !do_rpc {
+            return Ok(());
+        }
+        if !tx
+            .query_row("SELECT EXISTS(SELECT 1 FROM cg_contract_sites)", [], |r| {
+                r.get::<_, bool>(0)
+            })
+            .map_err(sqlite_err)?
+        {
+            return Ok(());
+        }
+        let c_vis = self
+            .lazy
+            .as_ref()
+            .map(|l| l.scope.symbol_visible("c", 1))
+            .unwrap_or_default();
+        if do_sql {
+            let sql = format!(
+                "{SYMBOL_SELECT} WHERE cg_symbols.kind IN ('table','view') AND cg_symbols.is_exported=1 AND {sym_vis}"
+            );
+            let mut stmt = tx.prepare_cached(&sql).map_err(sqlite_err)?;
+            let rows = stmt
+                .query_map([&wt], symbol_from_row)
+                .map_err(sqlite_err)?;
+            for r in rows {
+                let sym = r.map_err(sqlite_err)?;
+                self.sql_defs
+                    .entry(sym.name.to_ascii_lowercase())
+                    .or_default()
+                    .push(sym);
+            }
+        }
+        let filter = match (do_sql, do_rpc) {
+            (true, true) => "(contract_key GLOB 'rpc:*' OR evidence_kind='sql_ddl')",
+            (true, false) => "evidence_kind='sql_ddl'",
+            (false, true) => "contract_key GLOB 'rpc:*'",
+            (false, false) => return Ok(()),
+        };
+        let mut keys = HashMap::<String, HashSet<String>>::new();
+        let mut stmt = tx
+            .prepare(&format!(
+                "SELECT owner_symbol_id,contract_key FROM cg_contract_sites c WHERE role='provider' AND {filter} AND {c_vis}"
+            ))
+            .map_err(sqlite_err)?;
+        let mut sites = stmt.query([&wt]).map_err(sqlite_err)?;
+        while let Some(row) = sites.next().map_err(sqlite_err)? {
+            keys.entry(text_field(row, 0)?.into())
+                .or_default()
+                .insert(text_field(row, 1)?.into());
+        }
+        drop(sites);
+        drop(stmt);
+        if !keys.is_empty() {
+            let owner_ids: Vec<&str> = keys.keys().map(String::as_str).collect();
+            let json_ids = json!(owner_ids).to_string();
+            let sql = format!(
+                "SELECT {SYMBOL_SELECT_COLS} FROM json_each(?2) j \
+                 CROSS JOIN cg_symbols ON cg_symbols.id=j.value \
+                 LEFT JOIN cg_type_facts t ON t.symbol_id=cg_symbols.id \
+                 WHERE {sym_vis}"
+            );
+            let mut stmt = tx.prepare_cached(&sql).map_err(sqlite_err)?;
+            let rows = stmt
+                .query_map(params![wt, json_ids], symbol_from_row)
+                .map_err(sqlite_err)?;
+            for r in rows {
+                let sym = r.map_err(sqlite_err)?;
+                if let Some(owned) = keys.remove(&sym.id) {
+                    for key in owned {
+                        self.providers.entry(key).or_default().push(sym.clone());
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+    fn fetch_import_rows(&self, tx: &Connection, files_json: &str) -> T3Result<Vec<RawImportRow>> {
+        let Some(lazy) = &self.lazy else {
+            return Ok(Vec::new());
+        };
+        let sql = if lazy.scope.is_overlay() {
+            let vis = lazy.scope.edge_visible("cg_edges", 1);
+            let scopes = lazy.scope.file_scopes(1);
+            format!(
+                "SELECT cg_edges.id,cg_edges.src_rel_path,cg_edges.dst_name,cg_edges.dst_qualifier,cg_edges.dst_scope_rel,cg_edges.worktree_id=?1,cg_edges.dst_rel_path,cg_edges.dst_symbol_id \
+                 FROM json_each(?2) j \
+                 CROSS JOIN cg_edges ON cg_edges.worktree_id IN ({scopes}) AND cg_edges.src_rel_path=j.value \
+                 WHERE +cg_edges.edge_kind='imports' AND {vis}"
+            )
+        } else {
+            "SELECT cg_edges.id,cg_edges.src_rel_path,cg_edges.dst_name,cg_edges.dst_qualifier,cg_edges.dst_scope_rel,cg_edges.worktree_id=?1,cg_edges.dst_rel_path,cg_edges.dst_symbol_id \
+             FROM json_each(?2) j \
+             CROSS JOIN cg_edges ON cg_edges.worktree_id=?1 AND cg_edges.src_rel_path=j.value \
+             WHERE +cg_edges.edge_kind='imports'"
+                .to_owned()
+        };
+        let mut stmt = tx.prepare_cached(&sql).map_err(sqlite_err)?;
+        let mut rows = stmt
+            .query(params![lazy.wt, files_json])
+            .map_err(sqlite_err)?;
+        let mut out = Vec::new();
+        while let Some(r) = rows.next().map_err(sqlite_err)? {
+            out.push(RawImportRow {
+                id: r.get(0).map_err(sqlite_err)?,
+                src: text_field(r, 1)?.to_owned(),
+                name: text_field(r, 2)?.to_owned(),
+                local: r.get(3).map_err(sqlite_err)?,
+                scope: text_field(r, 4)?.to_owned(),
+                owned: r.get(5).map_err(sqlite_err)?,
+                old_file: r.get(6).map_err(sqlite_err)?,
+                old_symbol: r.get(7).map_err(sqlite_err)?,
+            });
+        }
+        Ok(out)
+    }
+    fn flush_names_only(&mut self, tx: &Connection) -> T3Result<bool> {
+        let names = {
+            let Some(lazy) = self.lazy.as_ref() else {
+                return Ok(false);
+            };
+            lazy.misses
+                .lock()
+                .map(|mut g| std::mem::take(&mut g.names))
+                .unwrap_or_default()
+        };
+        if names.is_empty() {
+            return Ok(false);
+        }
+        self.load_symbols_by_names(tx, &names)?;
+        Ok(true)
+    }
+    fn add_import_rows_lazy(&mut self, tx: &Connection, rows: Vec<RawImportRow>) -> T3Result<()> {
+        let manifest = match self.lazy.as_ref() {
+            Some(l) => l.manifest.clone(),
+            None => return Ok(()),
+        };
+        for row in rows {
+            let (mut files, mut original) = loop {
+                let res = self.targets(&row.src, &row.name, &row.scope);
+                if !self.flush_names_only(tx)? {
+                    break res;
+                }
+            };
+            let family = lang_family(&row.src);
+            if ((files.is_empty() && family != LangFamily::Rust) || family == LangFamily::Go)
+                && let Some(path) = manifest.resolve(&row.src, &row.scope, family, &self.files)
+            {
+                if family == LangFamily::Go {
+                    original = "*".to_owned();
+                    files = self
+                        .packages
+                        .get(dir(&path))
+                        .into_iter()
+                        .flatten()
+                        .filter(|p| p.ends_with(".go") && dir(p) == dir(&path))
+                        .cloned()
+                        .collect();
+                } else {
+                    files = vec![path];
+                }
+            }
+            if family == LangFamily::Go && !is_test_rel_path(&row.src) {
+                files.retain(|file| !is_test_rel_path(file));
+            }
+            let reexport = row.name.starts_with("export:");
+            self.imports.entry(row.src).or_default().push(Binding {
+                id: row.id,
+                local: row.local,
+                original,
+                scope: row.scope,
+                files,
+                reexport,
+                owned: row.owned,
+                old_file: row.old_file,
+                old_symbol: row.old_symbol,
+            });
+        }
+        Ok(())
+    }
+    fn load_imports_for_files(
+        &mut self,
+        tx: &Connection,
+        files: &HashSet<String>,
+    ) -> T3Result<()> {
+        let to_load: Vec<String> = {
+            let Some(lazy) = self.lazy.as_mut() else {
+                return Ok(());
+            };
+            files
+                .iter()
+                .filter(|f| lazy.loaded_import_files.insert((*f).clone()))
+                .cloned()
+                .collect()
+        };
+        if to_load.is_empty() {
+            return Ok(());
+        }
+        let json_files = json!(to_load).to_string();
+        let rows = self.fetch_import_rows(tx, &json_files)?;
+        self.add_import_rows_lazy(tx, rows)
+    }
+    fn fetch_raw_parents(
+        &self,
+        tx: &Connection,
+        ids: &[String],
+    ) -> T3Result<HashMap<String, Vec<RawParentRow>>> {
+        let Some(lazy) = &self.lazy else {
+            return Ok(HashMap::new());
+        };
+        if ids.is_empty() {
+            return Ok(HashMap::new());
+        }
+        let sql = if lazy.scope.is_overlay() {
+            let vis = lazy.scope.edge_visible("cg_edges", 1);
+            let scopes = lazy.scope.file_scopes(1);
+            format!(
+                "SELECT cg_edges.src_symbol_id,cg_edges.src_rel_path,cg_edges.edge_kind,cg_edges.dst_name,cg_edges.dst_qualifier \
+                 FROM json_each(?2) j \
+                 CROSS JOIN cg_edges ON cg_edges.worktree_id IN ({scopes}) AND cg_edges.src_symbol_id=j.value \
+                 WHERE +cg_edges.edge_kind IN ('extends','implements') AND {vis} \
+                 ORDER BY cg_edges.edge_kind,cg_edges.id"
+            )
+        } else {
+            "SELECT cg_edges.src_symbol_id,cg_edges.src_rel_path,cg_edges.edge_kind,cg_edges.dst_name,cg_edges.dst_qualifier \
+             FROM json_each(?2) j \
+             CROSS JOIN cg_edges ON cg_edges.worktree_id=?1 AND cg_edges.src_symbol_id=j.value \
+             WHERE +cg_edges.edge_kind IN ('extends','implements') \
+             ORDER BY cg_edges.edge_kind,cg_edges.id"
+                .to_owned()
+        };
+        let mut stmt = tx.prepare_cached(&sql).map_err(sqlite_err)?;
+        let json_ids = json!(ids).to_string();
+        let mut rows = stmt
+            .query(params![lazy.wt, json_ids])
+            .map_err(sqlite_err)?;
+        let mut grouped: HashMap<String, Vec<RawParentRow>> = HashMap::new();
+        while let Some(r) = rows.next().map_err(sqlite_err)? {
+            let src_symbol_id = text_field(r, 0)?.to_owned();
+            grouped.entry(src_symbol_id.clone()).or_default().push(RawParentRow {
+                src_symbol_id,
+                src_rel_path: text_field(r, 1)?.to_owned(),
+                edge_kind: text_field(r, 2)?.to_owned(),
+                dst_name: text_field(r, 3)?.to_owned(),
+                dst_qualifier: text_field(r, 4)?.to_owned(),
+            });
+        }
+        Ok(grouped)
+    }
+    fn load_parents_for_symbols(
+        &mut self,
+        tx: &Connection,
+        reqs: &HashMap<String, Option<String>>,
+    ) -> T3Result<()> {
+        let mut pending: Vec<(String, Option<String>)> = {
+            let Some(lazy) = self.lazy.as_ref() else {
+                return Ok(());
+            };
+            reqs.iter()
+                .filter(|(id, _)| !lazy.resolved_parent_ids.contains(*id))
+                .map(|(id, name)| (id.clone(), name.clone()))
+                .collect()
+        };
+        if pending.is_empty() {
+            return Ok(());
+        }
+        // For ObjC @implementation symbols, load the full name group so we match
+        // Eager copy_objc_parents semantics identically.
+        let objc_names: HashSet<String> = pending
+            .iter()
+            .filter_map(|(_, name)| name.clone())
+            .collect();
+        if !objc_names.is_empty() {
+            self.load_symbols_by_names(tx, &objc_names)?;
+        }
+        let mut query_ids: Vec<String> = pending.iter().map(|(id, _)| id.clone()).collect();
+        let mut objc_ifaces: HashMap<String, Vec<String>> = HashMap::new();
+        for (id, objc_name) in &pending {
+            if let Some(name) = objc_name
+                && let Some(group) = self.symbols.get(name)
+                && let Some(imp) = unique(group.iter().filter(|s| s.objc_impl))
+                && imp.id == *id
+            {
+                let ifaces: Vec<String> = group
+                    .iter()
+                    .filter(|s| {
+                        s.kind == "class"
+                            && s.declaration
+                            && lang_family(&s.file) == LangFamily::CCpp
+                    })
+                    .map(|s| s.id.clone())
+                    .collect();
+                for iface_id in &ifaces {
+                    query_ids.push(iface_id.clone());
+                }
+                objc_ifaces.insert(id.clone(), ifaces);
+            }
+        }
+        query_ids.sort_unstable();
+        query_ids.dedup();
+        let mut grouped = self.fetch_raw_parents(tx, &query_ids)?;
+        let mut raw_by_target: Vec<(String, Vec<RawParentRow>)> = Vec::with_capacity(pending.len());
+        for (id, _) in pending.drain(..) {
+            let mut rows = grouped.remove(&id).unwrap_or_default();
+            if let Some(ifaces) = objc_ifaces.get(&id) {
+                for iface_id in ifaces {
+                    if let Some(iface_rows) = grouped.get(iface_id) {
+                        for r in iface_rows {
+                            rows.push(RawParentRow {
+                                src_symbol_id: r.src_symbol_id.clone(),
+                                src_rel_path: r.src_rel_path.clone(),
+                                edge_kind: r.edge_kind.clone(),
+                                dst_name: r.dst_name.clone(),
+                                dst_qualifier: r.dst_qualifier.clone(),
+                            });
+                        }
+                    }
+                }
+            }
+            raw_by_target.push((id, rows));
+        }
+        for (id, rows) in raw_by_target {
+            if rows.is_empty() {
+                if let Some(lazy) = &mut self.lazy {
+                    lazy.resolved_parent_ids.insert(id);
+                }
+                continue;
+            }
+            loop {
+                let mut resolved = Vec::with_capacity(rows.len());
+                for r in &rows {
+                    let kind = if is_swift_base(&r.src_rel_path, &r.edge_kind) {
+                        "extends"
+                    } else {
+                        r.edge_kind.as_str()
+                    };
+                    let name = self
+                        .cpp_type(&r.src_symbol_id, &r.dst_name)
+                        .unwrap_or(&r.dst_name);
+                    if let Some(parent) = self
+                        .pick(&r.src_rel_path, kind, name, &r.dst_qualifier)
+                        .cloned()
+                    {
+                        resolved.push(parent);
+                    }
+                }
+                if !self.flush_misses(tx)? {
+                    if !resolved.is_empty() {
+                        self.parents.insert(id.clone(), resolved);
+                    }
+                    if let Some(lazy) = &mut self.lazy {
+                        lazy.resolved_parent_ids.insert(id);
+                    }
+                    break;
+                }
+            }
+        }
+        Ok(())
+    }
+    fn flush_misses(&mut self, tx: &Connection) -> T3Result<bool> {
+        let missed = match self.lazy.as_ref() {
+            Some(lazy) => lazy.take_misses(),
+            None => return Ok(false),
+        };
+        if missed.names.is_empty()
+            && missed.cpp_ids.is_empty()
+            && missed.import_files.is_empty()
+            && missed.parents.is_empty()
+            && !missed.sql_defs
+            && !missed.rpc_providers
+        {
+            return Ok(false);
+        }
+        if !missed.names.is_empty() {
+            self.load_symbols_by_names(tx, &missed.names)?;
+        }
+        if !missed.cpp_ids.is_empty() {
+            self.load_cpp_scopes_by_ids(tx, &missed.cpp_ids)?;
+        }
+        if missed.sql_defs || missed.rpc_providers {
+            self.load_contracts_lazy(tx, missed.sql_defs, missed.rpc_providers)?;
+        }
+        if !missed.import_files.is_empty() {
+            self.load_imports_for_files(tx, &missed.import_files)?;
+        }
+        if !missed.parents.is_empty() {
+            self.load_parents_for_symbols(tx, &missed.parents)?;
+        }
+        Ok(true)
+    }
+    fn prepare_package_maps(&mut self) {
         for file in &self.files {
             if !matches!(
                 lang_family(file),
@@ -398,6 +1254,9 @@ impl Index {
                     .push(file.clone());
             }
         }
+    }
+    fn prepare_files(&mut self, tx: &Connection, wt: &str, scope: &VisibleScope) -> T3Result<()> {
+        self.prepare_package_maps();
         // Site ownership is physical (base, overlay or shared revision).
         // Resolve only owners from this scope's visible symbol census.
         if tx
@@ -865,7 +1724,43 @@ impl Index {
         )
     }
     fn named(&self, name: &str) -> impl Iterator<Item = &Symbol> {
-        self.symbols.get(name).into_iter().flatten()
+        if let Some(lazy) = &self.lazy
+            && !lazy.loaded_names.contains(name)
+        {
+            lazy.record_missed_name(name);
+            return [].iter();
+        }
+        self.symbols
+            .get(name)
+            .map_or(&[][..], Vec::as_slice)
+            .iter()
+    }
+    fn imports_of(&self, path: &str) -> &[Binding] {
+        if let Some(lazy) = &self.lazy
+            && !lazy.loaded_import_files.contains(path)
+        {
+            lazy.record_missed_import(path);
+            return &[];
+        }
+        self.imports.get(path).map_or(&[][..], Vec::as_slice)
+    }
+    fn cpp_scope(&self, src_id: &str) -> Option<&str> {
+        if let Some(lazy) = &self.lazy
+            && !lazy.loaded_cpp_ids.contains(src_id)
+        {
+            lazy.record_missed_cpp_id(src_id);
+            return None;
+        }
+        self.cpp_scopes.get(src_id).map(String::as_str)
+    }
+    fn parents_of(&self, sym: &Symbol) -> &[Symbol] {
+        if let Some(lazy) = &self.lazy
+            && !lazy.resolved_parent_ids.contains(&sym.id)
+        {
+            lazy.record_missed_parent(&sym.id, sym.objc_impl.then_some(sym.name.as_str()));
+            return &[];
+        }
+        self.parents.get(&sym.id).map_or(&[][..], Vec::as_slice)
     }
     // The source symbol already records both namespace and class scopes.
     // Try the innermost scope first, without rewriting explicit qualification.
@@ -873,7 +1768,7 @@ impl Index {
         if name.is_empty() || name.contains("::") {
             return None;
         }
-        let mut scope = self.cpp_scopes.get(src_id)?.as_str();
+        let mut scope = self.cpp_scope(src_id)?;
         loop {
             let qualified = format!("{scope}::{name}");
             if let Some(s) = self.named(name).find(|s| {
@@ -928,7 +1823,7 @@ impl Index {
                     rest.push(hit);
                 }
             }
-            for b in self.imports.get(path).into_iter().flatten().filter(|b| {
+            for b in self.imports_of(path).iter().filter(|b| {
                 b.reexport
                     || (inherit && path == file && b.scope != "mod" && !b.scope.starts_with("mod:"))
             }) {
@@ -987,10 +1882,8 @@ impl Index {
                 && accepts("type_ref", &s.kind)
         });
         let imports = self
-            .imports
-            .get(src)
-            .into_iter()
-            .flatten()
+            .imports_of(src)
+            .iter()
             .filter(|b| b.local == path || (b.local.is_empty() && b.original == "*"));
         let mut found = HashMap::new();
         for ty in local {
@@ -1118,9 +2011,9 @@ impl Index {
                     .find(|(key, _)| *key == tail)?;
                 if !value.contains('.')
                     && self
-                        .imports
-                        .get(&current.file)
-                        .is_some_and(|bs| bs.iter().any(|b| !b.reexport && b.local == value))
+                        .imports_of(&current.file)
+                        .iter()
+                        .any(|b| !b.reexport && b.local == value)
                 {
                     return self.pick(&current.file, "calls", value, "");
                 }
@@ -1178,10 +2071,8 @@ impl Index {
                 deps.push(entry.as_str());
             }
             for b in self
-                .imports
-                .get(src)
-                .into_iter()
-                .flatten()
+                .imports_of(src)
+                .iter()
                 .filter(|b| b.local == root && b.original == "*")
             {
                 if let Some((file, _)) = self.rust_module_member(b, rest)
@@ -1203,10 +2094,8 @@ impl Index {
     fn rust_type_target(&self, src: &str, target: &str) -> Option<&Symbol> {
         if let Some((root, rest)) = target.split_once("::") {
             let mut modules = self
-                .imports
-                .get(src)
-                .into_iter()
-                .flatten()
+                .imports_of(src)
+                .iter()
                 .filter(|b| b.local == root && b.original == "*");
             if let Some(binding) = modules.next() {
                 if modules.next().is_some() {
@@ -1236,8 +2125,7 @@ impl Index {
             return Some(ty);
         }
         // Require a real import witness, even in partial trees without manifests.
-        self.imports
-            .get(src)?
+        self.imports_of(src)
             .iter()
             .any(|b| {
                 let item = if b.local == target {
@@ -1433,10 +2321,8 @@ impl Index {
         }
         if !prefix.contains("::") && prefix != "crate" {
             let files: Vec<_> = self
-                .imports
-                .get(src)
-                .into_iter()
-                .flatten()
+                .imports_of(src)
+                .iter()
                 .filter(|b| b.local == prefix && b.original == "*")
                 .flat_map(|b| b.files.iter().cloned())
                 .collect();
@@ -1474,7 +2360,7 @@ impl Index {
             );
         }
         let mut found = HashMap::new();
-        for b in self.imports.get(src).into_iter().flatten() {
+        for b in self.imports_of(src) {
             let target;
             let (files, item) = if b.local == tail && b.original == "*" {
                 let Some(pair) = self.rust_macro_target(src, &b.scope) else {
@@ -1537,10 +2423,8 @@ impl Index {
             .named(name)
             .any(|s| lang_family(&s.file) == lang && accepts("type_ref", &s.kind))
             && !self
-                .imports
-                .get(src)
-                .into_iter()
-                .flatten()
+                .imports_of(src)
+                .iter()
                 .any(|b| b.local == name && !(lang == LangFamily::Rust && rust_std(&b.scope)))
     }
 
@@ -1583,9 +2467,9 @@ impl Index {
                     && (family != LangFamily::Rust
                         || self.crate_root_for(src) == self.crate_root_for(&s.file)
                         || self
-                            .imports
-                            .get(src)
-                            .is_some_and(|bs| bs.iter().any(|b| b.files.contains(&s.file))))
+                            .imports_of(src)
+                            .iter()
+                            .any(|b| b.files.contains(&s.file)))
             }));
         }
         if kind == "references" && qual == "@value" {
@@ -1649,6 +2533,14 @@ impl Index {
             return self.pick(src, kind, tail, "");
         }
         if matches!(kind, "rpc_dispatch" | "sql_table") {
+            if let Some(lazy) = &self.lazy {
+                let need_sql = kind == "sql_table" && !lazy.sql_defs_loaded;
+                let need_rpc = kind == "rpc_dispatch" && !lazy.rpc_providers_loaded;
+                if need_sql || need_rpc {
+                    lazy.record_missed_contracts(need_sql, need_rpc);
+                    return None;
+                }
+            }
             let (key, defs) = if kind == "sql_table" {
                 let lower = name.to_ascii_lowercase();
                 (format!("sql:{lower}"), self.sql_defs.get(&lower))
@@ -1707,8 +2599,7 @@ impl Index {
                 ty.to_owned()
             };
             return unique(
-                self.imports
-                    .get(src)?
+                self.imports_of(src)
                     .iter()
                     .filter(|b| b.local == pkg)
                     .flat_map(|b| &b.files)
@@ -1720,10 +2611,8 @@ impl Index {
             // named source file. Do not retry a missing member in another crate.
             let (alias, rest) = scope.split_once("::").unwrap_or((scope, ""));
             let mut modules = self
-                .imports
-                .get(src)
-                .into_iter()
-                .flatten()
+                .imports_of(src)
+                .iter()
                 .filter(|b| b.local == alias && b.original == "*");
             if let Some(binding) = modules.next() {
                 if modules.next().is_some() {
@@ -1869,7 +2758,7 @@ impl Index {
                         return unique(methods.into_iter());
                     }
                 }
-                for parent in self.parents.get(&ty.id).into_iter().flatten() {
+                for parent in self.parents_of(ty) {
                     if !(super_call && parent.kind == "interface") && seen.insert(&parent.id) {
                         next.push(parent);
                     }
@@ -1887,7 +2776,7 @@ impl Index {
             return None;
         }
         let tail = member_name(name);
-        let bindings = self.imports.get(src).map_or(&[][..], Vec::as_slice);
+        let bindings = self.imports_of(src);
         if lang_family(src) == LangFamily::JsTs
             && let Some((namespace, ty)) = qual.split_once('.')
         {
@@ -2044,9 +2933,10 @@ impl Index {
                 && let Some(def) = unique(candidates.iter().copied().filter(|s| {
                     bindings.iter().flat_map(|b| &b.files).any(|file| {
                         Path::new(file).file_stem() == Path::new(&s.file).file_stem()
-                            || self.imports.get(&s.file).is_some_and(|imports| {
-                                imports.iter().any(|b| b.files.contains(file))
-                            })
+                            || self
+                                .imports_of(&s.file)
+                                .iter()
+                                .any(|b| b.files.contains(file))
                     })
                 }))
             {
@@ -2705,6 +3595,58 @@ impl Index {
             .or_else(|| b.files.iter().min().map(String::as_str));
         (sym, path)
     }
+
+    fn import_target_owned(
+        &mut self,
+        tx: &Connection,
+        src: &str,
+        idx: usize,
+    ) -> T3Result<(Option<String>, Option<String>)> {
+        loop {
+            let res = {
+                let b = &self.imports[src][idx];
+                let (sym, path) = self.import_target(src, b);
+                (sym.map(|s| s.id.clone()), path.map(str::to_owned))
+            };
+            if !self.flush_misses(tx)? {
+                return Ok(res);
+            }
+        }
+    }
+
+    #[allow(
+        clippy::too_many_arguments,
+        reason = "mirrors Index::resolve arguments plus original edge kind"
+    )]
+    fn resolve_and_check_suppress(
+        &mut self,
+        tx: &Connection,
+        src: &str,
+        src_id: &str,
+        resolve_kind: &str,
+        orig_kind: &str,
+        name: &str,
+        qual: &str,
+        scope_rel: &str,
+    ) -> T3Result<(Option<ResolvedTarget>, bool)> {
+        loop {
+            let res = {
+                let sym = self.resolve(src, src_id, resolve_kind, name, qual, scope_rel);
+                let suppressed = self.suppress_edge(src, src_id, orig_kind, name, qual, sym);
+                (
+                    sym.map(|s| ResolvedTarget {
+                        id: s.id.clone(),
+                        file: s.file.clone(),
+                        kind: s.kind.clone(),
+                    }),
+                    suppressed,
+                )
+            };
+            if !self.flush_misses(tx)? {
+                return Ok(res);
+            }
+        }
+    }
 }
 
 // Qualified Rust references can bypass imports entirely. A re-export or
@@ -2987,11 +3929,38 @@ pub(super) fn resolve_edges(
     full: bool,
     local: bool,
 ) -> T3Result<usize> {
+    resolve_edges_with_mode(
+        tx,
+        (manifest, guard, aliases),
+        wt,
+        (dirty, reused),
+        removed_names,
+        full,
+        local,
+        LoadMode::Auto,
+    )
+}
+
+#[allow(
+    clippy::too_many_arguments,
+    reason = "internal wrapper adding LoadMode for eager-vs-lazy differential tests"
+)]
+fn resolve_edges_with_mode(
+    tx: &Connection,
+    (manifest, guard, aliases): (&ManifestIndex, &SafePathGuard, &mut InheritedRebindings),
+    wt: &str,
+    (dirty, reused): (&HashSet<String>, &HashSet<String>),
+    removed_names: &HashSet<String>,
+    full: bool,
+    local: bool,
+    mode: LoadMode,
+) -> T3Result<usize> {
     let mut pruned = 0;
     if !wt.is_empty() && full {
         pruned=tx.execute("DELETE FROM cg_edges WHERE worktree_id=?1 AND src_rel_path NOT IN (SELECT rel_path FROM cg_files WHERE worktree_id=?1)",[wt]).map_err(sqlite_err)?;
     }
-    let mut index = Index::load(tx, wt, manifest, local.then_some(dirty))?;
+    let (mut index, preloaded_dirty_edges) =
+        Index::load_with_mode(tx, wt, manifest, local.then_some(dirty), mode)?;
     let restored =
         if local || (full && wt.is_empty() && index.files.iter().all(|p| dirty.contains(p))) {
             Vec::new()
@@ -3202,113 +4171,191 @@ pub(super) fn resolve_edges(
     }
     // Resolve against a stable snapshot. Do not mutate indexes under a live
     // cursor. Only changed destinations need a write on the incremental path.
-    let mut bindings_to_write = Vec::new();
+    let mut bindings_to_write: Vec<(i64, Option<String>, Option<String>)> = Vec::new();
     let mut suppressed = Vec::<i64>::new();
     let mut spellings = Vec::<(i64, String)>::new();
     let mut kinds = Vec::<(i64, &str)>::new();
-    for (src, bindings) in &index.imports {
-        if !full && !affected.contains(src) {
-            continue;
+    if index.lazy.is_some() {
+        let mut owned_imports: Vec<OwnedImportRef> = Vec::new();
+        for src in dirty {
+            if let Some(bindings) = index.imports.get(src) {
+                for (idx, b) in bindings.iter().enumerate() {
+                    if b.owned {
+                        owned_imports.push(OwnedImportRef {
+                            src: src.clone(),
+                            idx,
+                            id: b.id,
+                            old_symbol: b.old_symbol.clone(),
+                            old_file: b.old_file.clone(),
+                        });
+                    }
+                }
+            }
         }
-        for b in bindings.iter().filter(|b| b.owned) {
-            let (sym, path) = index.import_target(src, b);
-            let id = sym.map(|s| s.id.as_str());
-            if (id, path) != (b.old_symbol.as_deref(), b.old_file.as_deref()) {
-                bindings_to_write.push((b.id, id, path));
+        for imp in owned_imports {
+            let (id, path) = index.import_target_owned(tx, &imp.src, imp.idx)?;
+            if id != imp.old_symbol || path != imp.old_file {
+                bindings_to_write.push((imp.id, id, path));
+            }
+        }
+    } else {
+        for (src, bindings) in &index.imports {
+            if !full && !affected.contains(src) {
+                continue;
+            }
+            for b in bindings.iter().filter(|b| b.owned) {
+                let (sym, path) = index.import_target(src, b);
+                let id = sym.map(|s| s.id.as_str());
+                if (id, path) != (b.old_symbol.as_deref(), b.old_file.as_deref()) {
+                    bindings_to_write.push((b.id, id.map(str::to_owned), path.map(str::to_owned)));
+                }
             }
         }
     }
     // The incremental branch probes indexed source, previous destination and exact
     // name keys. Materialize IDs before updating the destination index.
-
-    let select =
-        "SELECT id,src_rel_path,edge_kind,dst_name,dst_qualifier,dst_scope_rel,dst_symbol_id,src_symbol_id,dst_rel_path FROM cg_edges
-                WHERE worktree_id=?1 AND edge_kind<>'imports'";
-    let probes = incremental_probes("id", !descendant_quals.is_empty(), !modules.is_empty());
-    let incremental = format!("{select} AND id IN ({probes})");
-    let local_sql = format!("{select} AND src_rel_path IN (SELECT value FROM json_each(?2))");
-    let mut stmt = tx
-        .prepare(if full {
-            select
-        } else if local {
-            &local_sql
-        } else {
-            &incremental
-        })
-        .map_err(sqlite_err)?;
-    let mut rows = if full {
-        stmt.query([wt])
-    } else if local {
-        stmt.query(params![wt, json!(dirty).to_string()])
-    } else {
-        let args = params![
-            wt,
-            json!(affected).to_string(),
-            json!(dirty).to_string(),
-            json!(changed_names).to_string(),
-            json!(descendant_quals).to_string(),
-            json!(modules).to_string()
-        ];
-        let n = stmt.parameter_count();
-        stmt.query(&args[..n])
-    }
-    .map_err(sqlite_err)?;
-    while let Some(r) = rows.next().map_err(sqlite_err)? {
-        let text = |i| text_field(r, i);
-        // Swift lists a possible superclass and protocol conformances in
-        // the same syntactic position. A peer file can disambiguate them.
-        let src = text(1)?;
-        let kind = text(2)?;
-        let swift_base = is_swift_base(src, kind);
-        let sym = index.resolve(
-            src,
-            text(7)?,
-            if swift_base { "extends" } else { kind },
-            text(3)?,
-            text(4)?,
-            text(5)?,
-        );
-        let src_id = text(7)?;
-        if index.suppress_edge(src, src_id, kind, text(3)?, text(4)?, sym) {
-            suppressed.push(r.get(0).map_err(sqlite_err)?);
-            continue;
-        }
-        // Unresolved bare macro calls must not participate in lexical
-        // function lookup. Keep the invocation suffix until a binding exists.
-        if kind == "calls" && text(5)? == "@macro" && text(4)?.is_empty() {
-            let name = text(3)?;
-            if sym.is_none() != name.ends_with('!') {
+    if let Some(dirty_edges) = preloaded_dirty_edges {
+        for e in dirty_edges {
+            let swift_base = is_swift_base(&e.src_rel_path, &e.edge_kind);
+            let resolve_kind = if swift_base { "extends" } else { &e.edge_kind };
+            let (sym, is_suppressed) = index.resolve_and_check_suppress(
+                tx,
+                &e.src_rel_path,
+                &e.src_symbol_id,
+                resolve_kind,
+                &e.edge_kind,
+                &e.dst_name,
+                &e.dst_qualifier,
+                &e.dst_scope_rel,
+            )?;
+            if is_suppressed {
+                suppressed.push(e.id);
+                continue;
+            }
+            if e.edge_kind == "calls" && e.dst_scope_rel == "@macro" && e.dst_qualifier.is_empty()
+                && sym.is_none() != e.dst_name.ends_with('!')
+            {
                 let spelling = if sym.is_none() {
-                    format!("{name}!")
+                    format!("{}!", e.dst_name)
                 } else {
-                    name.trim_end_matches('!').to_owned()
+                    e.dst_name.trim_end_matches('!').to_owned()
                 };
-                spellings.push((r.get(0).map_err(sqlite_err)?, spelling));
+                spellings.push((e.id, spelling));
             }
-        }
-        if swift_base && let Some(base) = sym {
-            let actual = if base.kind == "interface" {
-                "implements"
-            } else {
-                "extends"
+            if swift_base
+                && let Some(ref base) = sym
+            {
+                let actual = if base.kind == "interface" {
+                    "implements"
+                } else {
+                    "extends"
+                };
+                if actual != e.edge_kind {
+                    kinds.push((e.id, actual));
+                }
+            }
+            let (id, path) = match sym {
+                Some(t) => (Some(t.id), Some(t.file)),
+                None => (None, None),
             };
-            if actual != kind {
-                kinds.push((r.get(0).map_err(sqlite_err)?, actual));
+            if id != e.dst_symbol_id || path != e.dst_rel_path {
+                bindings_to_write.push((e.id, id, path));
             }
         }
-        let id = sym.map(|s| s.id.as_str());
-        let path = sym.map(|s| s.file.as_str());
-        let old = |i| {
-            r.get_ref(i)
-                .map_err(sqlite_err)?
-                .as_str_or_null()
-                .map_err(|e| T3Error::Sqlite(e.to_string()))
-        };
-        if id != old(6)? || path != old(8)? {
-            bindings_to_write.push((r.get::<_, i64>(0).map_err(sqlite_err)?, id, path));
+    } else {
+        let select =
+            "SELECT id,src_rel_path,edge_kind,dst_name,dst_qualifier,dst_scope_rel,dst_symbol_id,src_symbol_id,dst_rel_path FROM cg_edges
+                WHERE worktree_id=?1 AND edge_kind<>'imports'";
+        let probes = incremental_probes("id", !descendant_quals.is_empty(), !modules.is_empty());
+        let incremental = format!("{select} AND id IN ({probes})");
+        let local_sql = format!("{select} AND src_rel_path IN (SELECT value FROM json_each(?2))");
+        let mut stmt = tx
+            .prepare(if full {
+                select
+            } else if local {
+                &local_sql
+            } else {
+                &incremental
+            })
+            .map_err(sqlite_err)?;
+        let mut rows = if full {
+            stmt.query([wt])
+        } else if local {
+            stmt.query(params![wt, json!(dirty).to_string()])
+        } else {
+            let args = params![
+                wt,
+                json!(affected).to_string(),
+                json!(dirty).to_string(),
+                json!(changed_names).to_string(),
+                json!(descendant_quals).to_string(),
+                json!(modules).to_string()
+            ];
+            let n = stmt.parameter_count();
+            stmt.query(&args[..n])
         }
+        .map_err(sqlite_err)?;
+        while let Some(r) = rows.next().map_err(sqlite_err)? {
+            let text = |i| text_field(r, i);
+            // Swift lists a possible superclass and protocol conformances in
+            // the same syntactic position. A peer file can disambiguate them.
+            let src = text(1)?;
+            let kind = text(2)?;
+            let swift_base = is_swift_base(src, kind);
+            let sym = index.resolve(
+                src,
+                text(7)?,
+                if swift_base { "extends" } else { kind },
+                text(3)?,
+                text(4)?,
+                text(5)?,
+            );
+            let src_id = text(7)?;
+            if index.suppress_edge(src, src_id, kind, text(3)?, text(4)?, sym) {
+                suppressed.push(r.get(0).map_err(sqlite_err)?);
+                continue;
+            }
+            // Unresolved bare macro calls must not participate in lexical
+            // function lookup. Keep the invocation suffix until a binding exists.
+            if kind == "calls" && text(5)? == "@macro" && text(4)?.is_empty() {
+                let name = text(3)?;
+                if sym.is_none() != name.ends_with('!') {
+                    let spelling = if sym.is_none() {
+                        format!("{name}!")
+                    } else {
+                        name.trim_end_matches('!').to_owned()
+                    };
+                    spellings.push((r.get(0).map_err(sqlite_err)?, spelling));
+                }
+            }
+            if swift_base && let Some(base) = sym {
+                let actual = if base.kind == "interface" {
+                    "implements"
+                } else {
+                    "extends"
+                };
+                if actual != kind {
+                    kinds.push((r.get(0).map_err(sqlite_err)?, actual));
+                }
+            }
+            let id = sym.map(|s| s.id.as_str());
+            let path = sym.map(|s| s.file.as_str());
+            let old = |i| {
+                r.get_ref(i)
+                    .map_err(sqlite_err)?
+                    .as_str_or_null()
+                    .map_err(|e| T3Error::Sqlite(e.to_string()))
+            };
+            if id != old(6)? || path != old(8)? {
+                bindings_to_write.push((
+                    r.get::<_, i64>(0).map_err(sqlite_err)?,
+                    id.map(str::to_owned),
+                    path.map(str::to_owned),
+                ));
+            }
+        }
+        drop(rows);
     }
-    drop(rows);
     apply_batches(
         tx,
         "DELETE FROM cg_edges WHERE id IN (SELECT value FROM json_each(?1))",
@@ -3433,3 +4480,561 @@ fn rebuild_module_deps(
 
 mod cold;
 pub(super) use cold::{PendingFile, insert_cold};
+
+#[cfg(test)]
+mod l2a_diff_tests {
+    use super::*;
+    use rusqlite::OpenFlags;
+    use std::fs;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::time::Instant;
+    use t3_core::VerifiedProjectIdentity as Identity;
+
+    type EdgeTuple = (
+        String,
+        String,
+        String,
+        String,
+        String,
+        String,
+        i64,
+        Option<String>,
+        Option<String>,
+        f64,
+    );
+
+    fn temp_dir(tag: &str) -> PathBuf {
+        static SEQ: AtomicUsize = AtomicUsize::new(0);
+        let dir = std::env::temp_dir().join(format!(
+            "l2a-unit-{tag}-{}-{}",
+            std::process::id(),
+            SEQ.fetch_add(1, Ordering::Relaxed)
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).expect("mkdir temp");
+        dir
+    }
+
+    fn write(root: &Path, rel: &str, content: &str) {
+        let p = root.join(rel);
+        if let Some(parent) = p.parent() {
+            fs::create_dir_all(parent).expect("mkdir parent");
+        }
+        fs::write(p, content).expect("write fixture");
+    }
+
+    fn dump_edges(conn: &Connection) -> Vec<EdgeTuple> {
+        let mut stmt = conn
+            .prepare(
+                "SELECT src_symbol_id,src_rel_path,dst_name,dst_qualifier,dst_scope_rel,edge_kind,line,dst_symbol_id,dst_rel_path,confidence \
+                 FROM cg_edges ORDER BY worktree_id,src_symbol_id,src_rel_path,dst_name,dst_qualifier,dst_scope_rel,edge_kind,line",
+            )
+            .expect("prepare dump");
+        stmt.query_map([], |r| {
+            Ok((
+                r.get(0)?,
+                r.get(1)?,
+                r.get(2)?,
+                r.get(3)?,
+                r.get(4)?,
+                r.get(5)?,
+                r.get(6)?,
+                r.get(7)?,
+                r.get(8)?,
+                r.get(9)?,
+            ))
+        })
+        .expect("query dump")
+        .map(|r| r.expect("row"))
+        .collect()
+    }
+
+    fn run_both_modes(
+        db_path: &Path,
+        repo: &Path,
+        wt: &str,
+        dirty: &HashSet<String>,
+        label: &str,
+    ) {
+        let dir = db_path.parent().expect("parent");
+        let eager_db = dir.join(format!("{label}-eager.db"));
+        let lazy_db = dir.join(format!("{label}-lazy.db"));
+        fs::copy(db_path, &eager_db).expect("copy eager");
+        fs::copy(db_path, &lazy_db).expect("copy lazy");
+
+        let guard = SafePathGuard::open_existing_dir_no_follow(repo).expect("guard");
+        let manifest = ManifestIndex::load(repo);
+
+        let run = |path: &Path, mode: LoadMode| -> (Vec<EdgeTuple>, std::time::Duration) {
+            let conn = Connection::open_with_flags(
+                path,
+                OpenFlags::SQLITE_OPEN_READ_WRITE,
+            )
+            .expect("open rw");
+            // Scramble dst bindings on dirty rows so resolve_edges must re-derive them!
+            let dirty_json = json!(dirty).to_string();
+            conn.execute(
+                "UPDATE cg_edges SET dst_symbol_id=NULL, dst_rel_path=NULL \
+                 WHERE worktree_id=?1 AND src_rel_path IN (SELECT value FROM json_each(?2))",
+                params![wt, dirty_json],
+            )
+            .expect("clear dirty bindings");
+            let mut aliases = InheritedRebindings::load(&conn, wt).expect("load aliases");
+            let reused = HashSet::new();
+            let removed = HashSet::new();
+            let t0 = Instant::now();
+            resolve_edges_with_mode(
+                &conn,
+                (&manifest, &guard, &mut aliases),
+                wt,
+                (dirty, &reused),
+                &removed,
+                false,
+                true,
+                mode,
+            )
+            .expect("resolve");
+            let dt = t0.elapsed();
+            (dump_edges(&conn), dt)
+        };
+
+        let (eager_edges, t_eager) = run(&eager_db, LoadMode::ForceEager);
+        let (lazy_edges, t_lazy) = run(&lazy_db, LoadMode::ForceLazy);
+        assert_eq!(eager_edges.len(), lazy_edges.len(), "[{label}] edge count mismatch");
+        for (i, (e, l)) in eager_edges.iter().zip(lazy_edges.iter()).enumerate() {
+            assert_eq!(e, l, "[{label}] edge mismatch at idx {i}");
+        }
+        eprintln!(
+            "[{label}] PASS edges={} eager={:.2}ms lazy={:.2}ms",
+            eager_edges.len(),
+            t_eager.as_secs_f64() * 1000.0,
+            t_lazy.as_secs_f64() * 1000.0
+        );
+    }
+
+    #[test]
+    fn force_eager_vs_force_lazy_exact_equivalence_and_speed() {
+        let base = temp_dir("exact");
+        let repo = base.join("repo");
+        let hub = base.join("hub");
+        fs::create_dir_all(&repo).expect("mkdir repo");
+
+        // Rust: mod:*, pub use, type_alias, enum variant, macro_export
+        write(&repo, "Cargo.toml", "[workspace]\nmembers = [\"crates/a\"]\n");
+        write(&repo, "crates/a/Cargo.toml", "[package]\nname = \"a\"\nversion = \"0.1.0\"\n");
+        write(&repo, "crates/a/src/lib.rs", "pub mod inner;\n#[path = \"alt_mod.rs\"]\npub mod alt;\npub use inner::Target as Renamed;\npub type TargetAlias = inner::Target;\n#[macro_export]\nmacro_rules! ping_mac { () => { 1 }; }\n");
+        write(&repo, "crates/a/src/inner.rs", "pub struct Target;\nimpl Target { pub fn fire(&self) {} }\npub enum Ev { Go(Target) }\n");
+        write(&repo, "crates/a/src/alt_mod.rs", "pub fn alt_fn() {}\n");
+        write(&repo, "crates/a/src/consumer.rs", "use crate::{Renamed, TargetAlias, alt::alt_fn, ping_mac};\nuse crate::inner::*;\npub fn run(x: TargetAlias, r: Renamed) { x.fire(); r.fire(); alt_fn(); ping_mac!(); let _ = Ev::Go(x); }\n");
+
+        // TS / TSX / JS: default export, re-export chain, namespace wildcard, inheritance
+        write(&repo, "web/leaf.ts", "export class Base { greet() {} }\nexport function helper() {}\nexport default function defFn() {}\n");
+        write(&repo, "web/mid.ts", "export { Base as MidBase, helper as h } from './leaf';\nexport * from './leaf';\nexport { default } from './leaf';\n");
+        write(&repo, "web/app.tsx", "import defFn, * as ns from './mid';\nimport { MidBase, h } from './mid';\nclass Child extends MidBase { run() { this.greet(); } }\nexport function App() { defFn(); h(); ns.helper(); const c = new Child(); c.greet(); return <div/>; }\n");
+        write(&repo, "web/plain.js", "import defFn from './mid';\nexport function j() { defFn(); }\n");
+
+        // Python: alias import + inheritance
+        write(&repo, "py/base.py", "class PyBase:\n    def ping(self):\n        pass\n");
+        write(&repo, "py/sub.py", "from base import PyBase as B\nclass PyChild(B):\n    def call(self):\n        self.ping()\n");
+
+        // Go: package import
+        write(&repo, "go/pkg/util.go", "package pkg\ntype Box struct{}\nfunc (b Box) Run() {}\nfunc Helper() {}\n");
+        write(&repo, "go/app/main.go", "package app\nimport \"go/pkg\"\nfunc Main() { pkg.Helper(); var b pkg.Box; b.Run() }\n");
+
+        // Java + Kotlin
+        write(&repo, "jvm/com/ex/Base.java", "package com.ex;\npublic class Base { public void baseMethod() {} }\n");
+        write(&repo, "jvm/com/ex/Child.java", "package com.ex;\nimport com.ex.*;\npublic class Child extends Base { public void go() { this.baseMethod(); } }\n");
+        write(&repo, "jvm/com/ex/K.kt", "package com.ex\nclass K : Base() { fun run() { baseMethod() } }\n");
+
+        // C / C++ / ObjC
+        write(&repo, "native/foo.hpp", "namespace ns { struct Cls { void work(); }; }\n");
+        write(&repo, "native/foo.cpp", "#include \"foo.hpp\"\nnamespace ns { void Cls::work() {} }\n");
+        write(&repo, "native/main.cpp", "#include \"foo.hpp\"\nnamespace ns { void caller(Cls c) { c.work(); } }\n");
+        write(&repo, "native/c_hdr.h", "int c_add(int a, int b);\n");
+        write(&repo, "native/c_src.c", "#include \"c_hdr.h\"\nint c_add(int a, int b) { return a + b; }\nint c_main() { return c_add(1, 2); }\n");
+        write(&repo, "native/Base.h", "@interface ObjBase : NSObject\n- (void)say;\n@end\n@interface ObjChild : ObjBase\n@end\n");
+        write(&repo, "native/Child.m", "#import \"Base.h\"\n@implementation ObjBase\n- (void)say {}\n@end\n@implementation ObjChild\n- (void)run { [self say]; }\n@end\n");
+
+        // Swift, Shell, PowerShell, Zig, SQL
+        write(&repo, "swift/Proto.swift", "protocol Speak { func hi() }\nclass SwBase { func yo() {} }\n");
+        write(&repo, "swift/Sub.swift", "class SwSub: SwBase, Speak { func hi() { self.yo() } }\n");
+        write(&repo, "sh/lib.sh", "sh_helper() { echo ok; }\n");
+        write(&repo, "sh/run.sh", "source ./lib.sh\nsh_helper\n");
+        write(&repo, "ps/Util.psm1", "function Invoke-Util { }\n");
+        write(&repo, "ps/Run.ps1", "Import-Module ./Util.psm1\nInvoke-Util\n");
+        write(&repo, "zig/util.zig", "pub fn zadd(a: i32, b: i32) i32 { return a + b; }\n");
+        write(&repo, "zig/main.zig", "const util = @import(\"util.zig\");\npub fn zrun() i32 { return util.zadd(1, 2); }\n");
+        write(&repo, "db/schema.sql", "CREATE TABLE users (id INT PRIMARY KEY);\nCREATE VIEW active_users AS SELECT id FROM users;\n");
+        write(&repo, "db/query.sql", "SELECT id FROM users;\nSELECT id FROM active_users;\n");
+
+        // Add bulk noise files to exercise lazy pruning & measure speedup (200 files * ~15 symbols = ~3K symbols)
+        for i in 0..200 {
+            let mut body = String::new();
+            for j in 0..15 {
+                body.push_str(&format!("pub fn filler_{i}_{j}(x: i32) -> i32 {{ x + {j} }}\n"));
+            }
+            write(&repo, &format!("crates/a/src/filler_{i}.rs"), &body);
+        }
+
+        let id = Identity::bind(&repo).expect("bind");
+        let (graph, _) = RustGraph::open_or_sync(&hub, &id).expect("sync");
+        let db_path = graph.db_path().to_path_buf();
+        drop(graph);
+
+        for (label, files) in [
+            ("rust_consumer", vec!["crates/a/src/consumer.rs"]),
+            ("ts_app", vec!["web/app.tsx"]),
+            ("js_plain", vec!["web/plain.js"]),
+            ("py_sub", vec!["py/sub.py"]),
+            ("go_main", vec!["go/app/main.go"]),
+            ("java_child", vec!["jvm/com/ex/Child.java"]),
+            ("kt_k", vec!["jvm/com/ex/K.kt"]),
+            ("cpp_main", vec!["native/main.cpp"]),
+            ("c_src", vec!["native/c_src.c"]),
+            ("objc_child", vec!["native/Child.m"]),
+            ("swift_sub", vec!["swift/Sub.swift"]),
+            ("sh_run", vec!["sh/run.sh"]),
+            ("ps_run", vec!["ps/Run.ps1"]),
+            ("zig_main", vec!["zig/main.zig"]),
+            ("sql_query", vec!["db/query.sql"]),
+            (
+                "multi_batch_15",
+                vec![
+                    "crates/a/src/consumer.rs",
+                    "web/app.tsx",
+                    "web/plain.js",
+                    "py/sub.py",
+                    "go/app/main.go",
+                    "jvm/com/ex/Child.java",
+                    "jvm/com/ex/K.kt",
+                    "native/main.cpp",
+                    "native/c_src.c",
+                    "native/Child.m",
+                    "swift/Sub.swift",
+                    "sh/run.sh",
+                    "ps/Run.ps1",
+                    "zig/main.zig",
+                    "db/query.sql",
+                ],
+            ),
+        ] {
+            let dirty: HashSet<String> = files.into_iter().map(str::to_owned).collect();
+            run_both_modes(&db_path, &repo, "", &dirty, label);
+        }
+
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn force_eager_vs_force_lazy_high_risk_overlay_shares_and_eqp() {
+        use std::process::Command;
+
+        let base = temp_dir("highrisk");
+        let repo = base.join("repo");
+        let wt1 = base.join("wt1");
+        let wt2 = base.join("wt2");
+        let hub = base.join("hub");
+        fs::create_dir_all(&repo).expect("mkdir repo");
+
+        // Rust: multi-hop re-export, alias chain, enum variant, field_method, macro_export, super::*, builtin shadow
+        write(&repo, "Cargo.toml", "[workspace]\nmembers = [\"crates/m\"]\n");
+        write(&repo, "crates/m/Cargo.toml", "[package]\nname = \"m\"\nversion = \"0.1.0\"\n");
+        write(
+            &repo,
+            "crates/m/src/lib.rs",
+            "pub mod a;\npub mod b;\npub use b::reexp;\n#[macro_export]\nmacro_rules! shared_mac { () => { 42 }; }\n",
+        );
+        write(
+            &repo,
+            "crates/m/src/a.rs",
+            "pub struct Inner;\nimpl Inner { pub fn ping(&self) {} }\npub type Alias1 = Inner;\npub type Alias2 = Alias1;\npub struct Holder { pub inner: Inner }\npub enum Choice { Wrap(Inner) }\npub struct Option;\npub fn make_inner() -> Inner { Inner }\npub fn a_fn() {}\n",
+        );
+        write(
+            &repo,
+            "crates/m/src/b.rs",
+            "pub use super::a::{Alias2 as PublicAlias, Holder, Choice, make_inner, a_fn};\npub mod reexp { pub use crate::a::*; }\n",
+        );
+        write(
+            &repo,
+            "crates/m/src/use_all.rs",
+            "use super::*;\nuse crate::b::reexp::*;\nuse crate::shared_mac;\npub fn drive(h: Holder, x: PublicAlias, o: Option) { h.inner.ping(); x.ping(); make_inner().ping(); a_fn(); shared_mac!(); let _ = Choice::Wrap(x); let _ = o; }\n",
+        );
+
+        // TS: multi-level inheritance + default re-export chain + Promise builtin
+        write(
+            &repo,
+            "ts/grand.ts",
+            "export class Grand { root() {} }\nexport default class DefCls { greet() {} }\n",
+        );
+        write(
+            &repo,
+            "ts/mid.ts",
+            "import { Grand } from './grand';\nexport class Mid extends Grand { middle() {} }\nexport { default } from './grand';\n",
+        );
+        write(
+            &repo,
+            "ts/leaf.ts",
+            "import DefCls, { Mid } from './mid';\nexport class Leaf extends Mid { run() { this.root(); this.middle(); const d = new DefCls(); d.greet(); return Promise.resolve(1); } }\n",
+        );
+
+        // C++: header disambiguation across peer .cpp files + nested ns::Class::method
+        write(
+            &repo,
+            "cc/api.hpp",
+            "namespace outer { namespace inner { struct Svc { void exec(); }; } }\n",
+        );
+        write(
+            &repo,
+            "cc/api_impl.cpp",
+            "#include \"api.hpp\"\nnamespace outer { namespace inner { void Svc::exec() {} } }\n",
+        );
+        write(
+            &repo,
+            "cc/other.cpp",
+            "namespace alt { struct Svc { void exec() {} }; }\n",
+        );
+        write(
+            &repo,
+            "cc/caller.cpp",
+            "#include \"api.hpp\"\nnamespace outer { namespace inner { void go(Svc s) { s.exec(); } } }\n",
+        );
+
+        // ObjC: @interface in .h + @implementation in .m
+        write(
+            &repo,
+            "objc/Base.h",
+            "@interface OBase : NSObject\n- (void)baseOp;\n@end\n@interface OChild : OBase\n@end\n",
+        );
+        write(
+            &repo,
+            "objc/Impl.m",
+            "#import \"Base.h\"\n@implementation OBase\n- (void)baseOp {}\n@end\n@implementation OChild\n- (void)run { [self baseOp]; }\n@end\n",
+        );
+
+        // SQL + RPC contracts
+        write(
+            &repo,
+            "sql/schema.sql",
+            "CREATE TABLE items (id INT PRIMARY KEY);\nCREATE VIEW active_items AS SELECT id FROM items;\n",
+        );
+        write(
+            &repo,
+            "sql/app.sql",
+            "SELECT id FROM items;\nSELECT id FROM active_items;\n",
+        );
+        write(
+            &repo,
+            "ts/srv.ts",
+            "app.post('/api/items', function createItem() { return 1; });\n",
+        );
+        write(
+            &repo,
+            "ts/cli.ts",
+            "export function callCreate() { return fetch('/api/items', { method: 'POST' }); }\n",
+        );
+
+        // Commit base and create two linked worktrees to trigger cg_wt_shares
+        for args in [
+            vec!["init", "-q"],
+            vec!["add", "-A"],
+            vec![
+                "-c",
+                "user.name=l2a",
+                "-c",
+                "user.email=l2a@example.invalid",
+                "-c",
+                "commit.gpgsign=false",
+                "commit",
+                "-qm",
+                "init",
+            ],
+        ] {
+            assert!(Command::new("git").current_dir(&repo).args(args).status().expect("git").success());
+        }
+        assert!(
+            Command::new("git")
+                .current_dir(&repo)
+                .args(["worktree", "add", "--detach", "-q", wt1.to_str().expect("wt1")])
+                .status()
+                .expect("wt1")
+                .success()
+        );
+        assert!(
+            Command::new("git")
+                .current_dir(&repo)
+                .args(["worktree", "add", "--detach", "-q", wt2.to_str().expect("wt2")])
+                .status()
+                .expect("wt2")
+                .success()
+        );
+
+        let (g_base, _) = RustGraph::open_or_sync(&hub, &Identity::bind(&repo).expect("id")).expect("sync base");
+        let db_path = g_base.db_path().to_path_buf();
+        drop(g_base);
+
+        // Identical edit in wt1 and wt2 triggers cg_wt_shares in v3!
+        let shared_edit = "\npub fn shared_extra() {}\n";
+        for wt in [&wt1, &wt2] {
+            let orig = fs::read_to_string(wt.join("crates/m/src/a.rs")).expect("read");
+            fs::write(wt.join("crates/m/src/a.rs"), format!("{orig}{shared_edit}")).expect("write");
+            // Also tombstone a file in wt2? Keep wt2 clean except shared edit + local edit
+        }
+        let wt2_orig = fs::read_to_string(wt2.join("ts/leaf.ts")).expect("read leaf");
+        fs::write(wt2.join("ts/leaf.ts"), format!("{wt2_orig}\n// edit\n")).expect("write leaf");
+        fs::remove_file(wt2.join("cc/other.cpp")).expect("remove");
+
+        let _ = RustGraph::open_or_sync(&hub, &Identity::bind(&wt1).expect("id")).expect("sync wt1");
+        let _ = RustGraph::open_or_sync(&hub, &Identity::bind(&wt2).expect("id")).expect("sync wt2");
+
+        let conn = Connection::open_with_flags(&db_path, OpenFlags::SQLITE_OPEN_READ_ONLY).expect("open ro");
+        let share_count: i64 = conn
+            .query_row("SELECT count(*) FROM cg_wt_shares", [], |r| r.get(0))
+            .expect("shares");
+        let contract_count: i64 = conn
+            .query_row("SELECT count(*) FROM cg_contract_sites", [], |r| r.get(0))
+            .expect("contracts");
+        let wt2_id: String = conn
+            .query_row(
+                "SELECT DISTINCT worktree_id FROM cg_wt_shares LIMIT 1",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap_or_default();
+        assert!(contract_count > 0, "expected cg_contract_sites rows");
+        assert!(share_count > 0 && !wt2_id.is_empty(), "expected cg_wt_shares rows, got {share_count}");
+
+        // Verify EXPLAIN QUERY PLAN uses indexes for lazy symbol/cpp/import/parent lookups.
+        let eqp_name: Vec<String> = conn
+            .prepare(&format!(
+                "EXPLAIN QUERY PLAN SELECT {SYMBOL_SELECT_COLS} FROM json_each(?2) j \
+                 CROSS JOIN cg_symbols ON cg_symbols.name=j.value \
+                 LEFT JOIN cg_type_facts t ON t.symbol_id=cg_symbols.id \
+                 WHERE cg_symbols.worktree_id=?1"
+            ))
+            .expect("prepare eqp")
+            .query_map(params!["", "[\"foo\"]"], |r| r.get::<_, String>(3))
+            .expect("query eqp")
+            .map(|r| r.expect("row"))
+            .collect();
+        eprintln!("[EQP name lookup] {eqp_name:?}");
+        assert!(
+            eqp_name.iter().any(|d| d.contains("idx_cg_symbols_name")),
+            "expected idx_cg_symbols_name in EQP: {eqp_name:?}"
+        );
+        let eqp_imp: Vec<String> = conn
+            .prepare(
+                "EXPLAIN QUERY PLAN SELECT cg_edges.id FROM json_each(?2) j \
+                 CROSS JOIN cg_edges ON cg_edges.worktree_id=?1 AND cg_edges.src_rel_path=j.value \
+                 WHERE +cg_edges.edge_kind='imports'",
+            )
+            .expect("prepare eqp imp")
+            .query_map(params!["", "[\"a.rs\"]"], |r| r.get::<_, String>(3))
+            .expect("query eqp imp")
+            .map(|r| r.expect("row"))
+            .collect();
+        eprintln!("[EQP import lookup] {eqp_imp:?}");
+        assert!(
+            eqp_imp.iter().any(|d| d.contains("idx_cg_edges_wt_file")),
+            "expected idx_cg_edges_wt_file in EQP: {eqp_imp:?}"
+        );
+        let eqp_par: Vec<String> = conn
+            .prepare(
+                "EXPLAIN QUERY PLAN SELECT cg_edges.src_symbol_id FROM json_each(?2) j \
+                 CROSS JOIN cg_edges ON cg_edges.worktree_id=?1 AND cg_edges.src_symbol_id=j.value \
+                 WHERE +cg_edges.edge_kind IN ('extends','implements')",
+            )
+            .expect("prepare eqp par")
+            .query_map(params!["", "[\"s1\"]"], |r| r.get::<_, String>(3))
+            .expect("query eqp par")
+            .map(|r| r.expect("row"))
+            .collect();
+        eprintln!("[EQP parent lookup] {eqp_par:?}");
+        assert!(
+            eqp_par.iter().any(|d| d.contains("idx_cg_edges_wt_src")),
+            "expected idx_cg_edges_wt_src in EQP: {eqp_par:?}"
+        );
+        drop(conn);
+
+        // Diff ForceEager vs ForceLazy on base AND on wt with cg_wt_shares!
+        for (label, root, wt, files) in [
+            ("base_rust_all", repo.as_path(), "", vec!["crates/m/src/use_all.rs"]),
+            ("base_ts_leaf", repo.as_path(), "", vec!["ts/leaf.ts"]),
+            ("base_cc_caller", repo.as_path(), "", vec!["cc/caller.cpp"]),
+            ("base_objc_impl", repo.as_path(), "", vec!["objc/Impl.m"]),
+            ("base_sql_app", repo.as_path(), "", vec!["sql/app.sql"]),
+            ("base_rpc_cli", repo.as_path(), "", vec!["ts/cli.ts"]),
+            ("wt_shares_rust", wt2.as_path(), wt2_id.as_str(), vec!["crates/m/src/use_all.rs"]),
+            ("wt_shares_ts", wt2.as_path(), wt2_id.as_str(), vec!["ts/leaf.ts"]),
+            ("wt_shares_cc", wt2.as_path(), wt2_id.as_str(), vec!["cc/caller.cpp"]),
+            ("wt_shares_objc", wt2.as_path(), wt2_id.as_str(), vec!["objc/Impl.m"]),
+            ("wt_shares_sql", wt2.as_path(), wt2_id.as_str(), vec!["sql/app.sql"]),
+            ("wt_shares_rpc", wt2.as_path(), wt2_id.as_str(), vec!["ts/cli.ts"]),
+        ] {
+            let dirty: HashSet<String> = files.into_iter().map(str::to_owned).collect();
+            run_both_modes(&db_path, root, wt, &dirty, label);
+        }
+
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    #[ignore = "25K-symbol benchmark; run manually with --ignored --nocapture"]
+    fn bench_25k_symbols_eager_vs_lazy() {
+        let base = temp_dir("bench25k");
+        let repo = base.join("repo");
+        let hub = base.join("hub");
+        fs::create_dir_all(&repo).expect("mkdir repo");
+        write(&repo, "Cargo.toml", "[workspace]\nmembers = [\"crates/big\"]\n");
+        write(&repo, "crates/big/Cargo.toml", "[package]\nname = \"big\"\nversion = \"0.1.0\"\n");
+        write(&repo, "crates/big/src/lib.rs", "pub fn root_helper() -> i32 { 7 }\n");
+        // 1000 files * 26 symbols = 26,000+ symbols
+        for i in 0..1000 {
+            let mut body = String::new();
+            for j in 0..26 {
+                body.push_str(&format!("pub fn f_{i}_{j}(x: i32) -> i32 {{ x + {j} }}\n"));
+            }
+            write(&repo, &format!("crates/big/src/m_{i}.rs"), &body);
+        }
+        // Plus a TS file & a Python file
+        write(&repo, "web/helper.ts", "export function tsHelp() { return 1; }\nexport default function tsDef() {}\n");
+        write(&repo, "web/main.ts", "import tsDef, { tsHelp } from './helper';\nexport function run() { tsHelp(); tsDef(); }\n");
+        write(&repo, "py/util.py", "def py_help():\n    return 1\n");
+        write(&repo, "py/main.py", "from util import py_help\ndef run():\n    return py_help()\n");
+
+        let (g, _) = RustGraph::open_or_sync(&hub, &Identity::bind(&repo).expect("id")).expect("sync");
+        let db_path = g.db_path().to_path_buf();
+        drop(g);
+
+        let sym_count: i64 = Connection::open_with_flags(&db_path, OpenFlags::SQLITE_OPEN_READ_ONLY)
+            .expect("open")
+            .query_row("SELECT count(*) FROM cg_symbols", [], |r| r.get(0))
+            .expect("count");
+        eprintln!("[bench25k] total cg_symbols={sym_count}");
+
+        let _guard = SafePathGuard::open_existing_dir_no_follow(&repo).expect("guard");
+        let manifest = ManifestIndex::load(&repo);
+        for (label, file) in [
+            ("bench_py_main", "py/main.py"),
+            ("bench_ts_main", "web/main.ts"),
+            ("bench_rs_m0", "crates/big/src/m_0.rs"),
+        ] {
+            let dirty: HashSet<String> = [file.to_owned()].into_iter().collect();
+            let measure = |mode: LoadMode| -> f64 {
+                let conn = Connection::open_with_flags(&db_path, OpenFlags::SQLITE_OPEN_READ_ONLY)
+                    .expect("open ro");
+                let t0 = Instant::now();
+                let (mut idx, _) =
+                    Index::load_with_mode(&conn, "", &manifest, Some(&dirty), mode).expect("load");
+                let dt = t0.elapsed().as_secs_f64() * 1000.0;
+                let _ = idx.flush_misses(&conn);
+                dt
+            };
+            // Warm OS page cache first
+            let _ = measure(LoadMode::ForceEager);
+            let e_ms = measure(LoadMode::ForceEager);
+            let l_ms = measure(LoadMode::ForceLazy);
+            eprintln!("[{label}] index_load eager={e_ms:.2}ms lazy={l_ms:.2}ms speedup={:.1}x", e_ms / l_ms.max(0.01));
+        }
+        let _ = fs::remove_dir_all(&base);
+    }
+}
